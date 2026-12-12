@@ -24,6 +24,7 @@
 
 const std = @import("std");
 const config = @import("../core/config.zig");
+const platform = @import("../platform.zig");
 const Model = config.Config.Model;
 
 pub const PROVIDER_ID = "llama.cpp";
@@ -90,6 +91,215 @@ pub const Client = struct {
         _ = try self.doRequest(.POST, uri, body);
     }
 
+    /// `GET /props[?model=&autoload=false]` → the router's `models_autoload`
+    /// flag and `chat_template` (pi client.js props). Both fields are `null`
+    /// when the server omits them.
+    pub fn props(self: *Client, model_id: ?[]const u8) !struct { models_autoload: ?bool, chat_template: ?[]const u8 } {
+        var path_buf: [512]u8 = undefined;
+        var path: []const u8 = "/props";
+        if (model_id) |m| {
+            const p = std.fmt.bufPrint(&path_buf, "/props?model={s}&autoload=false", .{m}) catch "/props";
+            path = p;
+        }
+        const uri = try std.Uri.parse(try self.url(path));
+        defer self.alloc.free(uri.data);
+        const body = try self.doRequest(.GET, uri, "");
+        defer self.alloc.free(body);
+        var result = struct { models_autoload: ?bool = null, chat_template: ?[]const u8 = null }{};
+        const parsed = std.json.parseFromSlice(std.json.Value, self.alloc, body, .{}) catch return result;
+        switch (parsed.value) {
+            .object => |o| {
+                if (o.get("models_autoload")) |v| switch (v) {
+                    .bool => |b| result.models_autoload = b,
+                    else => {},
+                };
+                if (o.get("chat_template")) |v| switch (v) {
+                    .string => |s| result.chat_template = try self.alloc.dupe(u8, s),
+                    else => {},
+                };
+            },
+            else => {},
+        }
+        return result;
+    }
+
+    /// `POST /models` with `{"model": id}` — start a download (pi client.js
+    /// download). Progress is observed via `watch` / `downloadAndWait`.
+    pub fn download(self: *Client, model_id: []const u8) !void {
+        const uri = try std.Uri.parse(try self.url("/models"));
+        defer self.alloc.free(uri.data);
+        var buf: [1024]u8 = undefined;
+        const body = jsonModelBody(&buf, model_id);
+        _ = try self.doRequest(.POST, uri, body);
+    }
+
+    /// An atomic cancellation flag shared between a wait loop and its caller.
+    /// `true` = cancelled (pi `AbortSignal`).
+    pub const Abort = std.atomic.Value(bool);
+
+    /// A progress callback invoked from the wait loop's thread. `progress`
+    /// is valid only for the duration of the call (the wait loop frees it).
+    pub const ProgressFn = *const fn (progress: Progress, user: ?*anyopaque) void;
+
+    /// `GET /models/sse` — open the long-lived SSE stream and pump `data:` JSON
+    /// payloads to `onEvent` (pi client.js watch). The caller frees `uri`.
+    /// Returns when the stream closes or `abort` is set.
+    pub fn watch(self: *Client, onEvent: *const fn (event: SseEvent, user: ?*anyopaque) void, user: ?*anyopaque, abort: *const Abort) !void {
+        const uri = try std.Uri.parse(try self.url("/models/sse"));
+        defer self.alloc.free(uri.data);
+        var extra = std.array_list.Managed(std.http.Header).init(self.alloc);
+        defer extra.deinit();
+        if (self.api_key.len > 0) {
+            const auth = try std.fmt.allocPrint(self.alloc, "Bearer {s}", .{self.api_key});
+            defer self.alloc.free(auth);
+            extra.append(.{ .name = "Authorization", .value = auth }) catch return error.OutOfMemory;
+        }
+        extra.append(.{ .name = "Accept", .value = "text/event-stream" }) catch return error.OutOfMemory;
+        var request = self.client.request(.GET, uri, .{
+            .extra_headers = extra.items,
+            .keep_alive = false,
+        }) catch return error.Transport;
+        if (request.connection) |conn| conn.closing = true;
+        defer request.deinit();
+        request.sendBodyComplete(&[_]u8{}) catch return error.Transport;
+        var response = request.receiveHead(&[_]u8{}) catch return error.Transport;
+        var rbuf: [16384]u8 = undefined;
+        var reader = response.reader(&rbuf);
+        while (true) {
+            if (abort.read()) break;
+            const line = reader.takeDelimiterInclusive('\n') catch {
+                break;
+            };
+            const trimmed = std.mem.trim(u8, line, " \r\n");
+            if (trimmed.len == 0 or !std.mem.startsWith(u8, trimmed, "data:")) continue;
+            const data = std.mem.trim(u8, trimmed["data:".len..], " \r\n");
+            if (data.len == 0) continue;
+            // data aliases the line buffer; parseSseEvent aliases `data`, so
+            // the event is only valid inside this callback.
+            if (parseSseEvent(data)) |ev| onEvent(ev, user);
+        }
+    }
+
+    /// `load` then poll `list` (plus an SSE watcher) until the model is
+    /// `loaded` (pi client.js loadAndWait). `onProgress` may be null. The
+    /// returned entry is owned by the caller (free the id string + deinit the
+    /// rest, or just free the id when built synthetically). Returns
+    /// `error.Cancelled` when `abort` is set.
+    pub fn loadAndWait(self: *Client, model_id: []const u8, onProgress: ?ProgressFn, user: ?*anyopaque, abort: *const Abort) !RouterModel {
+        // Watcher thread: a separate http.Client (std's client is not
+        // thread-safe) streaming /models/sse and forwarding load progress.
+        var watcher_client = std.http.Client{ .allocator = self.alloc, .io = self.io };
+        defer watcher_client.deinit();
+        var watcher_self = Client{
+            .alloc = self.alloc,
+            .io = self.io,
+            .server_url = self.server_url,
+            .api_key = self.api_key,
+            .client = watcher_client,
+        };
+        var watcher = std.Thread.spawn(.{}, watchThread, .{ &watcher_self, model_id, onProgress, user, abort }) catch return error.ThreadSpawnFailed;
+        defer {
+            abort.write(true);
+            watcher.join();
+        }
+        try self.load(model_id);
+        if (onProgress) |cb| cb(Progress{ .message = "Loading model" }, user);
+        while (true) {
+            if (abort.read()) return error.Cancelled;
+            const catalog = try self.list();
+            defer freeCatalog(catalog, self.alloc);
+            var entry: ?*const RouterModel = null;
+            for (catalog) |*m| {
+                if (std.mem.eql(u8, m.id, model_id)) entry = m;
+            }
+            if (entry) |e| {
+                if (e.statusEq("loaded")) {
+                    var copy = e.*;
+                    copy.id = try self.alloc.dupe(u8, e.id);
+                    return copy;
+                }
+            }
+            std.Thread.sleep(std.time.ms * 250);
+        }
+    }
+
+    /// `download` then poll `list` (plus an SSE watcher) until the model stops
+    /// being `downloading` (pi client.js downloadAndWait). Returns the fresh
+    /// catalog (owned by the caller; free with `freeCatalog`).
+    pub fn downloadAndWait(self: *Client, model_id: []const u8, onProgress: ?ProgressFn, user: ?*anyopaque, abort: *const Abort) ![]RouterModel {
+        var watcher_client = std.http.Client{ .allocator = self.alloc, .io = self.io };
+        defer watcher_client.deinit();
+        var watcher_self = Client{
+            .alloc = self.alloc,
+            .io = self.io,
+            .server_url = self.server_url,
+            .api_key = self.api_key,
+            .client = watcher_client,
+        };
+        var watcher = std.Thread.spawn(.{}, watchThread, .{ &watcher_self, model_id, onProgress, user, abort }) catch return error.ThreadSpawnFailed;
+        defer {
+            abort.write(true);
+            watcher.join();
+        }
+        try self.download(model_id);
+        if (onProgress) |cb| cb(Progress{ .message = "Downloading model" }, user);
+        var saw_downloading = false;
+        var polls: u32 = 0;
+        while (true) {
+            if (abort.read()) return error.Cancelled;
+            const catalog = try self.list();
+            defer freeCatalog(catalog, self.alloc);
+            polls += 1;
+            var entry: ?*const RouterModel = null;
+            for (catalog) |*m| {
+                if (std.mem.eql(u8, m.id, model_id)) entry = m;
+            }
+            if (entry) |e| {
+                if (e.statusEq("downloading")) {
+                    saw_downloading = true;
+                    if (onProgress) |cb| {
+                        if (e.status_progress) |sp| {
+                            if (std.json.parseFromSlice(std.json.Value, self.alloc, sp, .{})) |parsed| {
+                                if (parseDownloadProgress(self.alloc, parsed.value)) |p| {
+                                    cb(p, user);
+                                    p.free(self.alloc);
+                                }
+                            }
+                        }
+                    }
+                } else if (saw_downloading or polls >= 2) {
+                    const fresh = try self.list();
+                    return fresh;
+                }
+            } else if (polls >= 2) {
+                const fresh = try self.list();
+                return fresh;
+            }
+            std.Thread.sleep(std.time.ms * 500);
+        }
+    }
+
+    /// `unload` then poll `list` until the model is `unloaded` (pi client.js
+    /// unloadAndWait).
+    pub fn unloadAndWait(self: *Client, model_id: []const u8, abort: *const Abort) !void {
+        try self.unload(model_id);
+        while (true) {
+            if (abort.read()) return error.Cancelled;
+            const catalog = try self.list();
+            defer freeCatalog(catalog, self.alloc);
+            var found = false;
+            for (catalog) |m| {
+                if (std.mem.eql(u8, m.id, model_id)) {
+                    found = true;
+                    if (!m.statusEq("unloaded")) continue;
+                    return;
+                }
+            }
+            if (!found) return;
+            std.Thread.sleep(std.time.ms * 100);
+        }
+    }
+
     /// Send a request and return the full response body (drained into memory).
     /// Errors on a non-2xx status (the body is freed; the status is reported
     /// via the error union). The caller frees the returned body.
@@ -129,6 +339,51 @@ pub const Client = struct {
         return out.toOwnedSlice() catch return error.OutOfMemory;
     }
 };
+
+/// The SSE watcher thread body (spawned by `loadAndWait` / `downloadAndWait`).
+/// Streams `/models/sse` and forwards load/download progress for `model_id`
+/// to `onProgress`. The event data aliases the read buffer, so the progress is
+/// parsed and delivered inside the callback. Errors are swallowed — the
+/// catalog polling in the wait loop remains authoritative (pi client.js).
+/// State passed to the SSE watcher's event callback (one per wait call).
+const WatchState = struct {
+    self: *Client,
+    model_id: []const u8,
+    on_progress: ?Client.ProgressFn,
+    user: ?*anyopaque,
+};
+
+fn watchEventCb(ev: SseEvent, u: ?*anyopaque) void {
+    const p = @as(*const WatchState, @ptrCast(@alignCast(u orelse return)));
+    if (ev.model == null or ev.event == null) return;
+    if (!std.mem.eql(u8, ev.model.?, p.model_id)) return;
+    const evn = ev.event.?;
+    if (std.mem.eql(u8, evn, "model_status") or std.mem.eql(u8, evn, "status_change")) {
+        if (p.on_progress) |cb| {
+            if (parseLoadProgress(p.self.alloc, ev.data)) |pr| {
+                cb(pr, p.user);
+                pr.free(p.self.alloc);
+            }
+        }
+    } else if (std.mem.eql(u8, evn, "download_progress")) {
+        if (p.on_progress) |cb| {
+            if (parseDownloadProgress(p.self.alloc, ev.data)) |pr| {
+                cb(pr, p.user);
+                pr.free(p.self.alloc);
+            }
+        }
+    }
+}
+
+/// The SSE watcher thread body (spawned by `loadAndWait` / `downloadAndWait`).
+/// Streams `/models/sse` and forwards load/download progress for `model_id`
+/// to `onProgress`. The event data aliases the read buffer, so the progress is
+/// parsed and delivered inside the callback. Errors are swallowed — the
+/// catalog polling in the wait loop remains authoritative (pi client.js).
+fn watchThread(self: *Client, model_id: []const u8, onProgress: ?Client.ProgressFn, user: ?*anyopaque, abort: *const Client.Abort) void {
+    var state = WatchState{ .self = self, .model_id = model_id, .on_progress = onProgress, .user = user };
+    self.watch(watchEventCb, &state, abort) catch {};
+}
 
 /// Free a catalog produced by `parseCatalog` (each model's strings + the
 /// array).
@@ -176,6 +431,9 @@ pub const RouterModel = struct {
     input_modalities: []const []const u8 = &.{},
     /// Current status value: "loaded" | "sleeping" | "unloaded" | "downloading".
     status_value: ?[]const u8 = null,
+    /// The `status.progress` subtree, serialized to JSON (downloading models
+    /// only). Parsed by `parseDownloadProgress` when rendering progress.
+    status_progress: ?[]const u8 = null,
     /// Runtime context (loaded models only).
     meta_n_ctx: ?usize = null,
     /// Trained context (loaded models only).
@@ -204,6 +462,7 @@ pub const RouterModel = struct {
             alloc.free(m.input_modalities);
         }
         if (m.status_value) |s| alloc.free(s);
+        if (m.status_progress) |s| alloc.free(s);
         if (m.chat_template) |s| alloc.free(s);
         if (m.args.len > 0) {
             for (m.args) |s| alloc.free(s);
@@ -460,6 +719,9 @@ pub fn parseCatalog(alloc: std.mem.Allocator, json: []const u8) ![]RouterModel {
                 .object => |st| {
                     m.status_value = try jsonStr(alloc, st.get("value"));
                     m.args = try jsonStrArray(alloc, st.get("args"));
+                    if (st.get("progress")) |pp| {
+                        m.status_progress = std.json.Stringify.valueAlloc(alloc, pp, .{}) catch null;
+                    }
                 },
                 else => {},
             }
@@ -513,6 +775,566 @@ fn jsonStrArray(alloc: std.mem.Allocator, v: ?std.json.Value) ![]const []const u
         }
     }
     return &.{};
+}
+
+// ---------------------------------------------------------------------------
+// SSE progress (pi client.js): parseLoadProgress / parseDownloadProgress /
+// formatBytes, plus the `/models/sse` event shape.
+// ---------------------------------------------------------------------------
+
+/// A parsed `/models/sse` `data:` payload. `model`/`event` are the two
+/// discriminator fields; `data` is the event-specific object (load progress,
+/// download progress, status). String fields point into the input buffer and
+/// are only valid for the duration of the parsing call.
+pub const SseEvent = struct {
+    model: ?[]const u8 = null,
+    event: ?[]const u8 = null,
+    /// The event.data subtree (valid only while the input JSON buffer lives).
+    data: std.json.Value = .null,
+};
+
+/// Parse one SSE `data:` JSON payload into an `SseEvent`. Returns `null` when
+/// the payload is not a `{model,event}` object (malformed events are ignored,
+/// pi client.js). The returned strings alias `json`; keep `json` alive for the
+/// lifetime of the event.
+pub fn parseSseEvent(json: []const u8) ?SseEvent {
+    // Leaky parse: the event's strings alias the input buffer (no arena to
+    // free), and the input is a short SSE line.
+    const value = std.json.parseFromSliceLeaky(std.json.Value, std.heap.page_allocator, json, .{}) catch return null;
+    var ev = SseEvent{};
+    switch (value) {
+        .object => |o| {
+            if (o.get("model")) |v| switch (v) {
+                .string => |s| ev.model = s,
+                else => {},
+            };
+            if (o.get("event")) |v| switch (v) {
+                .string => |s| ev.event = s,
+                else => {},
+            };
+            if (o.get("data")) |v| ev.data = v;
+        },
+        else => {},
+    }
+    if (ev.model == null and ev.event == null) return null;
+    return ev;
+}
+
+/// A load/download progress sample. `message` and `detail` are allocated and
+/// owned by the caller (free with `Progress.free`).
+pub const Progress = struct {
+    message: []const u8,
+    ratio: ?f64 = null,
+    detail: ?[]const u8 = null,
+
+    pub fn free(p: *const Progress, alloc: std.mem.Allocator) void {
+        alloc.free(p.message);
+        if (p.detail) |d| alloc.free(d);
+    }
+};
+
+/// pi client.js `formatBytes`: `<1024` → `"N B"`; else KiB/MiB/GiB/TiB with one
+/// decimal (≥10) or two decimals (<10). The caller frees the result.
+pub fn formatBytes(alloc: std.mem.Allocator, bytes: u64) ![]u8 {
+    if (bytes < 1024) return std.fmt.allocPrint(alloc, "{d} B", .{bytes});
+    const units = [_][]const u8{ "KiB", "MiB", "GiB", "TiB" };
+    var value: f64 = @as(f64, @floatFromInt(bytes)) / 1024;
+    var unit = units[0];
+    var i: usize = 1;
+    while (i < units.len and value >= 1024) {
+        value /= 1024;
+        unit = units[i];
+        i += 1;
+    }
+    if (value >= 10) {
+        const r10 = @as(u64, @intFromFloat(std.math.round(value * 10)));
+        return std.fmt.allocPrint(alloc, "{d}.{d} {s}", .{ r10 / 10, r10 % 10, unit });
+    } else {
+        const r100 = @as(u64, @intFromFloat(std.math.round(value * 100)));
+        return std.fmt.allocPrint(alloc, "{d}.{d:0>2} {s}", .{ r100 / 100, r100 % 100, unit });
+    }
+}
+
+/// pi client.js `parseLoadProgress`: reads `data.progress` (current/stage +
+/// stages[] + value) and folds it into a 0..1 ratio plus a human message.
+pub fn parseLoadProgress(alloc: std.mem.Allocator, data: std.json.Value) !?Progress {
+    const parsed = blk: {
+        switch (data) {
+            .object => |o| {
+                const p = o.get("progress") orelse break :blk null;
+                switch (p) {
+                    .object => |po| break :blk po,
+                    else => break :blk null,
+                }
+            },
+            else => break :blk null,
+        }
+    } orelse return null;
+
+    var stage: ?[]const u8 = null;
+    if (parsed.get("current")) |v| switch (v) {
+        .string => |s| stage = s,
+        else => {},
+    };
+    if (stage == null) {
+        if (parsed.get("stage")) |v| switch (v) {
+            .string => |s| stage = s,
+            else => {},
+        };
+    }
+    var stages: []const std.json.Value = &.{};
+    if (parsed.get("stages")) |v| switch (v) {
+        .array => |arr| stages = arr.items,
+        else => {},
+    };
+    var stage_ratio: ?f64 = null;
+    if (parsed.get("value")) |v| switch (v) {
+        .float => |f| stage_ratio = f,
+        .integer => |i| stage_ratio = @as(f64, @floatFromInt(i)),
+        else => {},
+    };
+    if (stage_ratio) |r| stage_ratio = @max(0, @min(1, r));
+    var ratio: ?f64 = stage_ratio;
+    if (stage) |st| {
+        if (stages.len > 0) {
+            var idx: ?usize = null;
+            for (stages, 0..) |s, i| {
+                switch (s) {
+                    .string => |str| {
+                        if (std.mem.eql(u8, str, st)) idx = i;
+                    },
+                    else => {},
+                }
+            }
+            if (idx) |k| {
+                const frac = stage_ratio orelse 0;
+                ratio = (@as(f64, @floatFromInt(k)) + frac) / @as(f64, @floatFromInt(stages.len));
+            }
+        }
+    }
+    const msg = if (stage) |st| blk: {
+        const replaced = replaceUnderscores(alloc, st) catch return error.OutOfMemory;
+        defer alloc.free(replaced);
+        break :blk std.fmt.allocPrint(alloc, "Loading {s}", .{replaced}) catch return error.OutOfMemory;
+    } else blk: {
+        break :blk std.fmt.allocPrint(alloc, "Loading model", .{}) catch return error.OutOfMemory;
+    };
+    return Progress{ .message = msg, .ratio = ratio };
+}
+
+/// pi client.js `parseDownloadProgress`: sums `done`/`total` across the
+/// per-file entries in `data.progress` (falling back to `data` itself).
+pub fn parseDownloadProgress(alloc: std.mem.Allocator, data: std.json.Value) !?Progress {
+    const files = blk: {
+        switch (data) {
+            .object => |o| {
+                const nested = o.get("progress") orelse break :blk o;
+                switch (nested) {
+                    .object => |no| break :blk no,
+                    else => break :blk o,
+                }
+            },
+            else => return null,
+        }
+    };
+    var done: u64 = 0;
+    var total: u64 = 0;
+    for (files.keys(), files.values()) |_, v| {
+        switch (v) {
+            .object => |entry| {
+                const d = entry.get("done") orelse continue;
+                const t = entry.get("total") orelse continue;
+                const dn = switch (d) {
+                    .integer => |i| @as(u64, @intCast(i)),
+                    .float => |f| @as(u64, @intFromFloat(f)),
+                    else => continue,
+                };
+                const tn = switch (t) {
+                    .integer => |i| @as(u64, @intCast(i)),
+                    .float => |f| @as(u64, @intFromFloat(f)),
+                    else => continue,
+                };
+                done += dn;
+                total += tn;
+            },
+            else => {},
+        }
+    }
+    if (total <= 0) return null;
+    const done_s = try formatBytes(alloc, done);
+    defer alloc.free(done_s);
+    const total_s = try formatBytes(alloc, total);
+    defer alloc.free(total_s);
+    const detail = std.fmt.allocPrint(alloc, "{s} / {s}", .{ done_s, total_s }) catch return error.OutOfMemory;
+    const message = std.fmt.allocPrint(alloc, "Downloading model", .{}) catch return error.OutOfMemory;
+    return Progress{ .message = message, .ratio = @as(f64, @floatFromInt(done)) / @as(f64, @floatFromInt(total)), .detail = detail };
+}
+
+/// `replace` `_` → ` ` (pi `stage.replaceAll("_", " ")`).
+fn replaceUnderscores(alloc: std.mem.Allocator, s: []const u8) ![]u8 {
+    var out = std.array_list.Managed(u8).init(alloc);
+    defer out.deinit();
+    for (s) |c| {
+        try out.append(if (c == '_') ' ' else c);
+    }
+    return out.toOwnedSlice();
+}
+
+/// `owner/name[:quant]` — the `--hf-repo` / download model id form.
+pub const HfModel = struct {
+    owner: []const u8,
+    name: []const u8,
+    quant: ?[]const u8 = null,
+
+    pub fn free(m: *const HfModel, alloc: std.mem.Allocator) void {
+        alloc.free(m.owner);
+        alloc.free(m.name);
+        if (m.quant) |q| alloc.free(q);
+    }
+};
+
+/// Parse `owner/name[:quant]`. Returns `null` when there is no `/` or either
+/// side is empty. pi client.js `parseHuggingFaceModel`.
+pub fn parseHuggingFaceModel(alloc: std.mem.Allocator, s: []const u8) !?HfModel {
+    const slash = std.mem.indexOfScalar(u8, s, '/') orelse return null;
+    const owner = s[0..slash];
+    var rest = s[slash + 1 ..];
+    var quant: ?[]const u8 = null;
+    if (std.mem.lastIndexOfScalar(u8, rest, ':')) |c| {
+        quant = rest[c + 1 ..];
+        rest = rest[0..c];
+    }
+    if (owner.len == 0 or rest.len == 0) return null;
+    return HfModel{
+        .owner = try alloc.dupe(u8, owner),
+        .name = try alloc.dupe(u8, rest),
+        .quant = if (quant) |q| try alloc.dupe(u8, q) else null,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Hugging Face (pi huggingface.js): token discovery + search/details.
+// ---------------------------------------------------------------------------
+
+/// Find a Hugging Face token: `HF_TOKEN` env, `HF_TOKEN_PATH`, `$HF_HOME/token`,
+/// `$XDG_CACHE_HOME/huggingface/token`, `~/.cache/huggingface/token`. The
+/// returned string is owned by the caller.
+pub fn findHfToken(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ) !?[]u8 {
+    if (platform.envGet(environ, "HF_TOKEN")) |t| {
+        const trimmed = std.mem.trim(u8, t, " \t\r\n");
+        if (trimmed.len > 0) return alloc.dupe(u8, trimmed) catch null;
+    }
+    var paths: [4]?[]const u8 = .{ null, null, null, null };
+    var n: usize = 0;
+    if (platform.envGet(environ, "HF_TOKEN_PATH")) |p| {
+        paths[n] = p;
+        n += 1;
+    }
+    if (platform.envGet(environ, "HF_HOME")) |h| {
+        paths[n] = std.fmt.allocPrint(alloc, "{s}/token", .{h}) catch return null;
+        n += 1;
+    }
+    if (platform.envGet(environ, "XDG_CACHE_HOME")) |x| {
+        paths[n] = std.fmt.allocPrint(alloc, "{s}/huggingface/token", .{x}) catch return null;
+        n += 1;
+    }
+    if (platform.envGet(environ, "HOME")) |home| {
+        paths[n] = std.fmt.allocPrint(alloc, "{s}/.cache/huggingface/token", .{home}) catch return null;
+        n += 1;
+    }
+    for (paths[0..n]) |p| {
+        if (p == null) continue;
+        const content = std.Io.Dir.cwd().readFileAlloc(io, p.?, alloc, .limited(1 << 16)) catch continue;
+        const trimmed = std.mem.trim(u8, content, " \t\r\n");
+        if (trimmed.len > 0) return alloc.dupe(u8, trimmed) catch null;
+    }
+    return null;
+}
+
+/// A Hugging Face search hit (pi huggingface.js search).
+pub const HfSearchHit = struct {
+    id: []const u8,
+    downloads: u64,
+};
+
+/// A quantization entry from `details` (pi huggingface.js details).
+pub const HfQuant = struct {
+    name: []const u8,
+    size: ?u64 = null,
+};
+
+/// A Hugging Face model's details (pi huggingface.js details).
+pub const HfDetails = struct {
+    id: []const u8,
+    gated: bool,
+    quantizations: []const HfQuant,
+
+    pub fn free(d: *const HfDetails, alloc: std.mem.Allocator) void {
+        alloc.free(d.id);
+        for (d.quantizations) |q| {
+            alloc.free(q.name);
+        }
+        if (d.quantizations.len > 0) alloc.free(d.quantizations);
+    }
+};
+
+/// The Hugging Face API client (pi huggingface.js HuggingFaceClient).
+pub const HfClient = struct {
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    token: []const u8,
+    base_url: []const u8, // no trailing slash
+    client: std.http.Client,
+
+    pub const DEFAULT_BASE_URL = "https://huggingface.co";
+
+    pub fn init(alloc: std.mem.Allocator, io: std.Io, token: []const u8, base_url: []const u8) !HfClient {
+        return .{
+            .alloc = alloc,
+            .io = io,
+            .token = token,
+            .base_url = std.mem.trimRight(u8, base_url, "/"),
+            .client = .{ .allocator = alloc, .io = io },
+        };
+    }
+
+    pub fn deinit(self: *HfClient) void {
+        std.http.Client.deinit(&self.client);
+    }
+
+    /// `GET /api/models?search=&filter=gguf&sort=downloads&direction=-1&limit=20`
+    /// → the top GGUF repos by downloads (pi huggingface.js search).
+    pub fn search(self: *HfClient, query: []const u8) ![]HfSearchHit {
+        const q = std.Uri.encode(query, .query);
+        const body = try self.get("/api/models?search=" ++ q ++ "&filter=gguf&sort=downloads&direction=-1&limit=20");
+        defer self.alloc.free(body);
+        const parsed = std.json.parseFromSlice(std.json.Value, self.alloc, body, .{}) catch return &.{};
+        const arr = switch (parsed.value) {
+            .array => |a| a,
+            else => return &.{},
+        };
+        var out = std.array_list.Managed(HfSearchHit).init(self.alloc);
+        defer out.deinit();
+        for (arr.items) |v| {
+            switch (v) {
+                .object => |o| {
+                    if (o.get("id")) |iv| switch (iv) {
+                        .string => |id| {
+                            var dl: u64 = 0;
+                            if (o.get("downloads")) |dv| switch (dv) {
+                                .integer => |i| dl = @as(u64, @intCast(i)),
+                                .float => |f| dl = @as(u64, @intFromFloat(f)),
+                                else => {},
+                            };
+                            out.append(HfSearchHit{ .id = try self.alloc.dupe(u8, id), .downloads = dl }) catch return error.OutOfMemory;
+                        },
+                        else => {},
+                    };
+                },
+                else => {},
+            }
+        }
+        return out.toOwnedSlice();
+    }
+
+    /// `GET /api/models/<id>?blobs=true` → the repo's GGUF quantizations with
+    /// sizes (pi huggingface.js details). Q4_K_M sorts first, then by size.
+    pub fn details(self: *HfClient, id: []const u8) !HfDetails {
+        const enc = std.Uri.encode(id, .path);
+        const body = try self.get("/api/models/" ++ enc ++ "?blobs=true");
+        defer self.alloc.free(body);
+        const parsed = std.json.parseFromSlice(std.json.Value, self.alloc, body, .{}) catch return HfDetails{ .id = try self.alloc.dupe(u8, id), .gated = false, .quantizations = &.{} };
+        var out_id = try self.alloc.dupe(u8, id);
+        var gated = false;
+        var quants = std.array_list.Managed(HfQuant).init(self.alloc);
+        defer quants.deinit();
+        switch (parsed.value) {
+            .object => |o| {
+                if (o.get("id")) |iv| switch (iv) {
+                    .string => |s| {
+                        self.alloc.free(out_id);
+                        out_id = try self.alloc.dupe(u8, s);
+                    },
+                    else => {},
+                };
+                if (o.get("gated")) |gv| switch (gv) {
+                    .string => |s| gated = std.mem.eql(u8, s, "auto") or std.mem.eql(u8, s, "manual"),
+                    else => {},
+                };
+                if (o.get("siblings")) |sv| switch (sv) {
+                    .array => |arr| {
+                        // Aggregate per-quantization sizes across shards.
+                        var names = std.array_list.Managed([]const u8).init(self.alloc);
+                        defer names.deinit();
+                        var totals = std.array_list.Managed(u64).init(self.alloc);
+                        defer totals.deinit();
+                        var complete = std.array_list.Managed(bool).init(self.alloc);
+                        defer complete.deinit();
+                        for (arr.items) |file_v| {
+                            switch (file_v) {
+                                .object => |f| {
+                                    if (f.get("rfilename")) |rv| switch (rv) {
+                                        .string => |rf| {
+                                            if (isMmproj(rf)) continue;
+                                            const quant = quantOfFilename(self.alloc, rf) orelse continue;
+                                            defer self.alloc.free(quant);
+                                            var found: ?usize = null;
+                                            for (names.items, 0..) |n, i| {
+                                                if (std.mem.eql(u8, n, quant)) found = i;
+                                            }
+                                            if (found) |idx| {
+                                                if (f.get("size")) |szv| switch (szv) {
+                                                    .integer => |i| totals.items[idx] += @as(u64, @intCast(i)),
+                                                    .float => |f2| totals.items[idx] += @as(u64, @intFromFloat(f2)),
+                                                    else => complete.items[idx] = false,
+                                                };
+                                            } else {
+                                                names.append(try self.alloc.dupe(u8, quant)) catch continue;
+                                                var total: u64 = 0;
+                                                var ok = true;
+                                                if (f.get("size")) |szv| switch (szv) {
+                                                    .integer => |i| total = @as(u64, @intCast(i)),
+                                                    .float => |f2| total = @as(u64, @intFromFloat(f2)),
+                                                    else => ok = false,
+                                                };
+                                                totals.append(total) catch continue;
+                                                complete.append(ok) catch continue;
+                                            }
+                                        },
+                                        else => {},
+                                    };
+                                },
+                                else => {},
+                            }
+                        }
+                        // Build the quant list, Q4_K_M first, then by size.
+                        for (names.items, 0..) |name, i| {
+                            quants.append(HfQuant{ .name = name, .size = if (complete.items[i]) totals.items[i] else null }) catch return error.OutOfMemory;
+                        }
+                        sortQuants(quants.items);
+                    },
+                    else => {},
+                };
+            },
+            else => {},
+        }
+        return HfDetails{ .id = out_id, .gated = gated, .quantizations = quants.toOwnedSlice() catch return error.OutOfMemory };
+    }
+
+    fn get(self: *HfClient, path: []const u8) ![]u8 {
+        const url = std.fmt.allocPrint(self.alloc, "{s}{s}", .{ self.base_url, path }) catch return error.OutOfMemory;
+        defer self.alloc.free(url);
+        const uri = std.Uri.parse(url) catch return error.UriParse;
+        defer self.alloc.free(uri.data);
+        var extra = std.array_list.Managed(std.http.Header).init(self.alloc);
+        defer extra.deinit();
+        if (self.token.len > 0) {
+            const auth = std.fmt.allocPrint(self.alloc, "Bearer {s}", .{self.token}) catch return error.OutOfMemory;
+            defer self.alloc.free(auth);
+            extra.append(.{ .name = "Authorization", .value = auth }) catch return error.OutOfMemory;
+        }
+        var request = self.client.request(.GET, uri, .{
+            .extra_headers = extra.items,
+            .keep_alive = false,
+        }) catch return error.Transport;
+        if (request.connection) |conn| conn.closing = true;
+        defer request.deinit();
+        request.sendBodyComplete(&[_]u8{}) catch return error.Transport;
+        var response = request.receiveHead(&[_]u8{}) catch return error.Transport;
+        const status = @as(u16, @intFromEnum(response.head.status));
+        var rbuf: [8192]u8 = undefined;
+        var reader = response.reader(&rbuf);
+        var out = std.array_list.Managed(u8).init(self.alloc);
+        defer out.deinit();
+        var ebuf: [8192]u8 = undefined;
+        while (true) {
+            const n = reader.readSliceShort(&ebuf) catch return error.Transport;
+            if (n == 0) break;
+            out.appendSlice(ebuf[0..n]) catch return error.OutOfMemory;
+        }
+        if (status < 200 or status >= 300) {
+            self.alloc.free(out.toOwnedSlice() catch &[_]u8{});
+            return error.HttpStatus;
+        }
+        return out.toOwnedSlice() catch return error.OutOfMemory;
+    }
+};
+
+/// Extract the quantization tag from a GGUF filename's stem (pi
+/// huggingface.js QUANTIZATION_PATTERN). Returns a pointer into `rf` (the
+/// matched suffix), or null when there is no recognisable quantization.
+fn quantOfFilename(alloc: std.mem.Allocator, rf: []const u8) !?[]u8 {
+    // Strip the .gguf extension.
+    var stem = rf;
+    if (std.mem.endsWith(u8, rf, ".gguf")) stem = rf[0 .. rf.len - 5];
+    // Strip a shard suffix `-NNNNN-of-MMMM`.
+    if (std.mem.lastIndexOf(u8, stem, "-of-")) |of| {
+        var i = of;
+        while (i > 0 and stem[i - 1] >= '0' and stem[i - 1] <= '9') i -= 1;
+        if (i > 0 and stem[i - 1] == '-') stem = stem[0 .. i - 1];
+    }
+    // The quant token begins after a `-` or `.` (it may itself contain `_`).
+    var start = stem.len;
+    var j = stem.len;
+    while (j > 0) {
+        const c = stem[j - 1];
+        if (c == '-' or c == '.') {
+            start = j;
+            break;
+        }
+        j -= 1;
+    }
+    const token = stem[start..];
+    if (token.len == 0) return null;
+    if (!isQuantToken(token)) return null;
+    return alloc.dupe(u8, token) catch null;
+}
+
+/// Case-insensitive check for a trailing quantization token (pi
+/// QUANTIZATION_PATTERN, simplified: Q\d, IQ\d, UD-IQ\d, MXFP\d, BF16/F16/F32).
+fn isQuantToken(token: []const u8) bool {
+    const eq = blk: {
+        var b: [16]u8 = undefined;
+        const n = @min(token.len, b.len);
+        for (token[0..n], 0..) |c, i| b[i] = switch (c) {
+            'a'...'z' => 'A' + (c - 'a'),
+            else => c,
+        };
+        break :blk b[0..n];
+    };
+    if (std.mem.eql(u8, eq, "BF16") or std.mem.eql(u8, eq, "F16") or std.mem.eql(u8, eq, "F32")) return true;
+    if (eq.len > 1 and eq[0] == 'Q' and eq[1] >= '0' and eq[1] <= '9') return true;
+    if (eq.len > 2 and eq[0] == 'I' and eq[1] == 'Q' and eq[2] >= '0' and eq[2] <= '9') return true;
+    if (eq.len > 5 and std.mem.startsWith(u8, eq, "UD-IQ") and eq[5] >= '0' and eq[5] <= '9') return true;
+    if (eq.len > 4 and std.mem.startsWith(u8, eq, "MXFP") and eq[4] >= '0' and eq[4] <= '9') return true;
+    return false;
+}
+
+/// True when the filename is a multimodal projection file (skipped by pi).
+fn isMmproj(rf: []const u8) bool {
+    var lower: [16]u8 = undefined;
+    const n = @min(rf.len, lower.len);
+    for (rf[0..n], 0..) |c, i| lower[i] = switch (c) {
+        'A'...'Z' => 'a' + (c - 'A'),
+        else => c,
+    };
+    return std.mem.indexOf(u8, lower[0..n], "mmproj") != null;
+}
+
+fn quantLessThan(_: void, a: HfQuant, b: HfQuant) bool {
+    const a_q4 = std.mem.eql(u8, a.name, "Q4_K_M");
+    const b_q4 = std.mem.eql(u8, b.name, "Q4_K_M");
+    if (a_q4 and !b_q4) return true;
+    if (!a_q4 and b_q4) return false;
+    const as = a.size orelse std.math.maxInt(u64);
+    const bs = b.size orelse std.math.maxInt(u64);
+    if (as != bs) return as < bs;
+    return std.mem.lessThan(u8, a.name, b.name);
+}
+
+/// Sort quants: Q4_K_M first, then by size (unknown sizes last), then name.
+fn sortQuants(quants: []HfQuant) void {
+    std.sort.pdq(HfQuant, quants, {}, quantLessThan);
 }
 
 // ---------------------------------------------------------------------------
@@ -693,4 +1515,117 @@ test "parseCatalog parses a GET /models array" {
     try std.testing.expectEqual(@as(usize, 4096), contextWindowOf(&catalog[1], null));
     // reasoning detected from chat_template
     try std.testing.expect(catalog[1].chat_template != null and std.mem.indexOf(u8, catalog[1].chat_template.?, "enable_thinking") != null);
+}
+
+test "formatBytes matches pi client.js" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { u64, []const u8 }{
+        .{0, "0 B"},
+        .{512, "512 B"},
+        .{1023, "1023 B"},
+        .{1024, "1.00 KiB"},
+        .{1536, "1.50 KiB"},
+        .{1024 * 1024, "1.00 MiB"},
+        .{1024 * 1024 * 1024, "1.00 GiB"},
+        .{@as(u64, @intFromFloat(1024 * 1024 * 1024 * 3.5)), "3.50 GiB"},
+        .{1024 * 1024 * 1024 * 10, "10.0 GiB"},
+        .{@as(u64, @intFromFloat(1024 * 1024 * 1024 * 123.4)), "123.4 GiB"},
+    };
+    for (cases) |c| {
+        const got = try formatBytes(a, c[0]);
+        defer a.free(got);
+        try std.testing.expectEqualStrings(c[1], got);
+    }
+}
+
+test "parseSseEvent extracts model/event/data" {
+    const ev = parseSseEvent("{\"model\":\"m1\",\"event\":\"download_progress\",\"data\":{\"progress\":{\"f\":{\"done\":1,\"total\":2}}}}") orelse
+        @panic("null");
+    try std.testing.expectEqualStrings("m1", ev.model.?);
+    try std.testing.expectEqualStrings("download_progress", ev.event.?);
+    // malformed (no model/event) → null
+    try std.testing.expect(parseSseEvent("{\"foo\":1}") == null);
+    try std.testing.expect(parseSseEvent("not json") == null);
+}
+
+test "parseLoadProgress folds stages" {
+    const a = std.testing.allocator;
+    // stage 1 of 2, value 0.5 → (1+0.5)/2 = 0.75
+    var parsed = std.json.parseFromSlice(std.json.Value, a,
+        \\{"progress":{"current":"load_tensors","stages":["init","load_tensors"],"value":0.5}}
+    , .{}) catch @panic("parse");
+    defer parsed.deinit();
+    const p = parseLoadProgress(a, parsed.value) catch @panic("null") orelse @panic("null");
+    try std.testing.expectEqualStrings("Loading load tensors", p.message);
+    try std.testing.expect(@abs(p.ratio.? - 0.75) < 1e-9);
+    a.free(p.message);
+    // no stage → "Loading model", ratio = value
+    var parsed2 = std.json.parseFromSlice(std.json.Value, a,
+        \\{"progress":{"value":0.25}}
+    , .{}) catch @panic("parse");
+    defer parsed2.deinit();
+    const p2 = parseLoadProgress(a, parsed2.value) catch @panic("null") orelse @panic("null");
+    try std.testing.expectEqualStrings("Loading model", p2.message);
+    try std.testing.expect(@abs(p2.ratio.? - 0.25) < 1e-9);
+    a.free(p2.message);
+}
+
+test "parseDownloadProgress sums files" {
+    const a = std.testing.allocator;
+    var parsed = std.json.parseFromSlice(std.json.Value, a,
+        \\{"progress":{"a":{"done":100,"total":200},"b":{"done":50,"total":100}}}
+    , .{}) catch @panic("parse");
+    defer parsed.deinit();
+    const p = parseDownloadProgress(a, parsed.value) catch @panic("null") orelse @panic("null");
+    try std.testing.expectEqualStrings("Downloading model", p.message);
+    try std.testing.expect(@abs(p.ratio.? - 0.5) < 1e-9);
+    try std.testing.expectEqualStrings("150 B / 300 B", p.detail.?);
+    p.free(a);
+    // total 0 → null
+    var parsed2 = std.json.parseFromSlice(std.json.Value, a,
+        \\{"progress":{"a":{"done":0,"total":0}}}
+    , .{}) catch @panic("parse");
+    defer parsed2.deinit();
+    try std.testing.expect(parseDownloadProgress(a, parsed2.value) catch null == null);
+}
+
+test "parseHuggingFaceModel splits owner/name:quant" {
+    const a = std.testing.allocator;
+    const m1 = try parseHuggingFaceModel(a, "org/name") orelse @panic("null");
+    try std.testing.expectEqualStrings("org", m1.owner);
+    try std.testing.expectEqualStrings("name", m1.name);
+    try std.testing.expect(m1.quant == null);
+    m1.free(a);
+    const m2 = try parseHuggingFaceModel(a, "org/name:Q4_K_M") orelse @panic("null");
+    try std.testing.expectEqualStrings("org", m2.owner);
+    try std.testing.expectEqualStrings("name", m2.name);
+    try std.testing.expectEqualStrings("Q4_K_M", m2.quant.?);
+    m2.free(a);
+    // no slash → null
+    try std.testing.expect((try parseHuggingFaceModel(a, "noslash")) == null);
+}
+
+test "isQuantToken recognises quant tags" {
+    try std.testing.expect(isQuantToken("Q4_K_M"));
+    try std.testing.expect(isQuantToken("q8_0"));
+    try std.testing.expect(isQuantToken("IQ2_XXS"));
+    try std.testing.expect(isQuantToken("UD-IQ4_XL"));
+    try std.testing.expect(isQuantToken("BF16"));
+    try std.testing.expect(isQuantToken("f16"));
+    try std.testing.expect(isQuantToken("MXFP4"));
+    try std.testing.expect(!isQuantToken("latest"));
+    try std.testing.expect(!isQuantToken("main"));
+}
+
+test "quantOfFilename extracts trailing quant" {
+    const a = std.testing.allocator;
+    const q1 = try quantOfFilename(a, "model-Q4_K_M.gguf") orelse @panic("null");
+    defer a.free(q1);
+    try std.testing.expectEqualStrings("Q4_K_M", q1);
+    const q2 = try quantOfFilename(a, "model-Q8_0-00001-of-00002.gguf") orelse @panic("null");
+    defer a.free(q2);
+    try std.testing.expectEqualStrings("Q8_0", q2);
+    try std.testing.expect((try quantOfFilename(a, "model.gguf")) == null);
+    try std.testing.expect(isMmproj("mmproj-model-f16.gguf"));
+    try std.testing.expect(!isMmproj("model-Q4_K_M.gguf"));
 }
