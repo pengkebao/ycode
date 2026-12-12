@@ -271,6 +271,20 @@ pub fn build(b: *std.Build) void {
     const test_kb_step = b.step("test:keybindings", "Run the keybindings load tests");
     test_kb_step.dependOn(&run_kb_tests.step);
 
+    // llama.cpp router catalog/mapping tests (C3): pure Zig, no vendored C.
+    const llama_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/test_llama.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
+    const llama_tests = b.addTest(.{
+        .name = "llama",
+        .root_module = llama_test_mod,
+    });
+    const run_llama_tests = b.addRunArtifact(llama_tests);
+    const test_llama_step = b.step("test:llama", "Run the llama.cpp router catalog tests");
+    test_llama_step.dependOn(&run_llama_tests.step);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     const run_step = b.step("run", "Run the app");
