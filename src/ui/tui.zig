@@ -656,6 +656,9 @@ pub const TUI = struct {
     environ: std.process.Environ = .empty,
     /// Configurable keybindings (keybindings.json).
     bindings: keybindings.Bindings,
+    /// Set when keybindings.json exists but is invalid (pi getLoadError); the
+    /// welcome header surfaces it as a startup warning. Owned.
+    keybindings_load_error: ?[]u8 = null,
     /// Scroll state of the transcript (pi: the primary ScrollView, follow
     /// "end"). Guarded by render_mutex: the main loop, the spinner and the
     /// stdin watcher all scroll or render under it.
@@ -5066,7 +5069,12 @@ pub const TUI = struct {
             break :blk alloc.dupe(u8, cwd_abs) catch cwd_abs;
         };
         var bindings = keybindings.Bindings.default();
-        if (cfg) |c| bindings = keybindings.Bindings.load(alloc, io, c.base_dir);
+        var keybindings_load_error: ?[]u8 = null;
+        if (cfg) |c| {
+            const lr = keybindings.Bindings.load(alloc, io, c.base_dir);
+            bindings = lr.bindings;
+            keybindings_load_error = lr.load_error;
+        }
         // OSC 8 hyperlinks leak as raw text in environments that do not
         // forward them (tmux without passthrough); dumb terminals too.
         {
@@ -5150,6 +5158,7 @@ pub const TUI = struct {
             .environ = environ,
             .image_caps = image_caps,
             .bindings = bindings,
+            .keybindings_load_error = keybindings_load_error,
             .sv = sv,
             .wheel = wheel,
             .term_restored = true,
@@ -9451,6 +9460,14 @@ pub const TUI = struct {
         if (!show_hints) return out.toOwnedSlice(self.alloc) catch null;
         // Onboarding line preceded by a blank row (pi BuiltInHeader layout).
         w.appendSlice(self.alloc, "\n\x1b[2mzpi can explain its own features and look up its docs. Ask it how to use or extend zpi.\x1b[0m\n") catch return null;
+        // keybindings.json exists but is invalid: warn (pi getLoadError, 1.9.0
+        // #12735). Defaults are in effect; the user should fix the file.
+        if (self.keybindings_load_error) |err| {
+            const warn = theme.fgStr(.warning);
+            const line = std.fmt.allocPrint(self.alloc, "{s}\x1b[1mWarning:\x1b[0m {s}\n", .{ warn, err }) catch return null;
+            defer self.alloc.free(line);
+            w.appendSlice(self.alloc, line) catch return null;
+        }
         if (!show_details) return out.toOwnedSlice(self.alloc) catch null;
         // Model scope notice (pi getModelScopeNotice): the Ctrl+P cycle set —
         // scoped models when /scoped-models is set, else every configured

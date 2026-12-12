@@ -839,6 +839,11 @@ pub const SessionStats = struct {
     messages_assistant: usize = 0,
     tool_calls: usize = 0,
     tool_results: usize = 0,
+    /// Compaction entries (pi computeStats: counted in the /session + /export
+    /// header stats; their usage is folded into the token/cost totals).
+    compactions: usize = 0,
+    /// Branch-summary entries (same treatment as compactions).
+    branch_summaries: usize = 0,
     tokens_input: u64 = 0,
     tokens_cached: u64 = 0,
     tokens_output: u64 = 0,
@@ -1988,14 +1993,72 @@ pub const Store = struct {
         self.recordSessionInfo(name);
     }
 
+    /// Fold one `usage` object (parsed) into the token/cost totals of `stats`
+    /// (pi computeStats.addUsage: input/output/cacheRead/cacheWrite + cost.total,
+    /// falling back to the component sum when cost.total is absent).
+    fn foldUsage(stats: *SessionStats, uv: std.json.Value) void {
+        const uo = switch (uv) {
+            .object => |x| x,
+            else => return,
+        };
+        var u_input: u64 = 0;
+        var u_output: u64 = 0;
+        var u_cached: u64 = 0;
+        var u_total: u64 = 0;
+        var u_cost: f64 = 0;
+        if (uo.get("input")) |v| u_input = intFromJson(v);
+        if (uo.get("output")) |v| u_output = intFromJson(v);
+        if (uo.get("cacheRead")) |v| u_cached = intFromJson(v);
+        if (uo.get("totalTokens")) |v| u_total = intFromJson(v);
+        if (uo.get("cost")) |cv2| {
+            switch (cv2) {
+                .object => |co| {
+                    if (co.get("total")) |v| u_cost = floatFromJson(v);
+                },
+                else => {},
+            }
+        }
+        stats.tokens_input += u_input;
+        stats.tokens_cached += u_cached;
+        stats.tokens_output += u_output;
+        stats.tokens_total += u_total;
+        stats.cost_total += u_cost;
+    }
+
     /// One-line human summary for /session.
     /// Aggregate session-wide stats by re-parsing entry lines (pi /session
-    /// stats: message counts, token totals, per-model cost).
+    /// stats: message counts, token totals, per-model cost). pi 1.9.1 #12762:
+    /// compaction and branch-summary entries (and their usage) count toward the
+    /// token/cost totals, not just conversation messages.
     pub fn collectStats(self: *const Store, alloc: std.mem.Allocator) SessionStats {
         var stats = SessionStats{};
         var models = std.array_list.Managed(SessionStats.ModelUsage).init(alloc);
         defer models.deinit();
         for (self.entries.items) |e| {
+            // pi computeStats: compaction + branch_summary entries carry usage
+            // that folds into the session totals (and are counted).
+            if (e.kind == .compaction) {
+                stats.compactions += 1;
+                var p = std.json.parseFromSlice(std.json.Value, alloc, e.line, .{}) catch continue;
+                defer p.deinit();
+                const o = switch (p.value) {
+                    .object => |x| x,
+                    else => continue,
+                };
+                if (o.get("usage")) |uv| foldUsage(&stats, uv);
+                continue;
+            }
+            if (e.kind == .branch_summary) {
+                stats.branch_summaries += 1;
+                var p = std.json.parseFromSlice(std.json.Value, alloc, e.line, .{}) catch continue;
+                defer p.deinit();
+                const o = switch (p.value) {
+                    .object => |x| x,
+                    else => continue,
+                };
+                if (o.get("usage")) |uv| foldUsage(&stats, uv);
+                continue;
+            }
             if (e.kind != .message) continue;
             var parsed = std.json.parseFromSlice(std.json.Value, alloc, e.line, .{}) catch continue;
             defer parsed.deinit();
@@ -2038,20 +2101,16 @@ pub const Store = struct {
                 }
             }
             if (std.mem.eql(u8, role, "tool")) stats.tool_results += 1;
-            // usage accumulation + per-model bucket (assistant only).
+            // usage accumulation (pi computeStats.addUsage) + per-model bucket
+            // (assistant only).
             const uv = mo.get("usage") orelse continue;
+            foldUsage(&stats, uv);
             const uo = switch (uv) {
                 .object => |x| x,
                 else => continue,
             };
-            var u_input: u64 = 0;
-            var u_output: u64 = 0;
-            var u_cached: u64 = 0;
             var u_total: u64 = 0;
             var u_cost: f64 = 0;
-            if (uo.get("input")) |v| u_input = intFromJson(v);
-            if (uo.get("output")) |v| u_output = intFromJson(v);
-            if (uo.get("cacheRead")) |v| u_cached = intFromJson(v);
             if (uo.get("totalTokens")) |v| u_total = intFromJson(v);
             if (uo.get("cost")) |cv2| {
                 switch (cv2) {
@@ -2061,11 +2120,6 @@ pub const Store = struct {
                     else => {},
                 }
             }
-            stats.tokens_input += u_input;
-            stats.tokens_cached += u_cached;
-            stats.tokens_output += u_output;
-            stats.tokens_total += u_total;
-            stats.cost_total += u_cost;
             if (std.mem.eql(u8, role, "assistant")) {
                 var key_buf = std.array_list.Managed(u8).init(alloc);
                 defer key_buf.deinit();
@@ -2165,6 +2219,53 @@ pub const Store = struct {
         try out.appendSlice("<h1>");
         try appendHtmlEscaped(&out, title);
         try out.appendSlice("</h1>");
+        // Session stats header (pi 1.9.1 #12762 computeStats): message counts,
+        // token + cost totals that include compaction and branch-summary usage,
+        // and the models used. collectStats re-parses the entries (const-safe).
+        var stats = self.collectStats(alloc);
+        defer stats.deinit(alloc);
+        try out.appendSlice("<div style=\"margin:.5rem 0 1rem;padding:.6rem .9rem;background:#f1f5f9;border-radius:8px;font-size:13px\">");
+        // Models.
+        try out.appendSlice("<div><b>Models:</b> ");
+        if (stats.models.len == 0) {
+            try out.appendSlice("unknown");
+        } else {
+            for (stats.models, 0..) |mu, i| {
+                if (i > 0) try out.appendSlice(", ");
+                try appendHtmlEscaped(&out, mu.key);
+            }
+        }
+        try out.appendSlice("</div>");
+        // Messages (pi computeStats msgParts: only non-zero categories shown).
+        var msg_parts = std.array_list.Managed([]const u8).init(alloc);
+        defer msg_parts.deinit();
+        if (stats.messages_user > 0) try msg_parts.append(try std.fmt.allocPrint(alloc, "{d} user", .{stats.messages_user}));
+        if (stats.messages_assistant > 0) try msg_parts.append(try std.fmt.allocPrint(alloc, "{d} assistant", .{stats.messages_assistant}));
+        if (stats.tool_results > 0) try msg_parts.append(try std.fmt.allocPrint(alloc, "{d} tool results", .{stats.tool_results}));
+        if (stats.compactions > 0) try msg_parts.append(try std.fmt.allocPrint(alloc, "{d} compactions", .{stats.compactions}));
+        if (stats.branch_summaries > 0) try msg_parts.append(try std.fmt.allocPrint(alloc, "{d} branch summaries", .{stats.branch_summaries}));
+        try out.appendSlice("<div><b>Messages:</b> ");
+        if (msg_parts.items.len == 0) {
+            try out.appendSlice("0");
+        } else {
+            for (msg_parts.items, 0..) |s, i| {
+                if (i > 0) try out.appendSlice(", ");
+                try out.appendSlice(s);
+                alloc.free(s);
+            }
+        }
+        try out.appendSlice("</div>");
+        // Tokens (pi: ↑in ↓out Rcache) + tool calls + cost.
+        try out.appendSlice("<div><b>Tokens:</b> ");
+        try appendFmt(&out, alloc, "\u{2191}{d} \u{2193}{d} R{d}", .{ stats.tokens_input, stats.tokens_output, stats.tokens_cached });
+        try out.appendSlice(" &nbsp; <b>Tool Calls:</b> ");
+        try appendFmt(&out, alloc, "{d}", .{stats.tool_calls});
+        try out.appendSlice(" &nbsp; <b>Cost:</b> $");
+        // cost_total is f64 dollars; format to 3 decimals (pi $X.XXX).
+        const cents = @as(usize, @intFromFloat(std.math.round(stats.cost_total * 1000)));
+        try appendFmt(&out, alloc, "{d}.{d:0>3}", .{ cents / 1000, cents % 1000 });
+        try out.appendSlice("</div>");
+        try out.appendSlice("</div>");
         const branch = try @constCast(self).branchMessages(alloc);
         defer branch.deinit(alloc);
         for (branch.messages) |m| {

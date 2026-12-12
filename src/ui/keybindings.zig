@@ -152,19 +152,38 @@ pub const Bindings = struct {
         return false;
     }
 
-    /// Load bindings from `<base_dir>/keybindings.json`; missing/invalid file
-    /// returns the defaults.
-    pub fn load(alloc: std.mem.Allocator, io: std.Io, base_dir: []const u8) Bindings {
-        _ = alloc;
+    /// Result of loading keybindings: the resolved bindings (defaults when the
+    /// file is missing or invalid) plus, when the file exists but is invalid,
+    /// a human-readable load error (pi `KeybindingsManager.getLoadError`,
+    /// surfaced as a startup warning).
+    pub const LoadResult = struct {
+        bindings: Bindings,
+        /// Owned message to warn about, or null when nothing to report.
+        load_error: ?[]u8,
+    };
+
+    /// Load bindings from `<base_dir>/keybindings.json`. A missing file yields
+    /// the defaults with no error. A present-but-invalid file (bad JSON, or a
+    /// top-level that is not an object) yields the defaults plus a load error
+    /// the caller should surface (pi 1.9.0 #12735: warn + fall back to
+    /// defaults rather than silently ignoring a broken config).
+    pub fn load(alloc: std.mem.Allocator, io: std.Io, base_dir: []const u8) LoadResult {
         var b = Bindings.default();
         var path_buf: [512]u8 = undefined;
-        const path = std.fmt.bufPrint(&path_buf, "{s}/keybindings.json", .{base_dir}) catch return b;
-        const f = std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only }) catch return b;
+        const path = std.fmt.bufPrint(&path_buf, "{s}/keybindings.json", .{base_dir}) catch return .{ .bindings = b, .load_error = null };
+        const f = std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only }) catch return .{ .bindings = b, .load_error = null };
         defer std.Io.File.close(f, io);
         var buf: [1 << 16]u8 = undefined;
-        const nbytes = std.Io.File.readPositionalAll(f, io, &buf, 0) catch return b;
-        b.applyJson(buf[0..nbytes]) catch {};
-        return b;
+        const nbytes = std.Io.File.readPositionalAll(f, io, &buf, 0) catch return .{ .bindings = b, .load_error = null };
+        // File exists: a parse/shape failure is a real error the user should
+        // see (pi warns "Invalid keybindings file <path>: <err>").
+        const ok = blk: {
+            b.applyJson(buf[0..nbytes]) catch break :blk false;
+            break :blk true;
+        };
+        if (ok) return .{ .bindings = b, .load_error = null };
+        const msg = std.fmt.allocPrint(alloc, "Invalid keybindings file {s}: falling back to defaults", .{path}) catch return .{ .bindings = b, .load_error = null };
+        return .{ .bindings = b, .load_error = msg };
     }
 
     /// Apply a JSON object of `action: key-or-array-of-keys` overrides.

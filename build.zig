@@ -257,6 +257,20 @@ pub fn build(b: *std.Build) void {
     const test_ext_step = b.step("test:extension", "Run the extension runtime tests");
     test_ext_step.dependOn(&run_ext_tests.step);
 
+    // Keybindings load/error tests (C5): pure Zig, no vendored C.
+    const kb_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/test_keybindings_load.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
+    const kb_tests = b.addTest(.{
+        .name = "keybindings",
+        .root_module = kb_test_mod,
+    });
+    const run_kb_tests = b.addRunArtifact(kb_tests);
+    const test_kb_step = b.step("test:keybindings", "Run the keybindings load tests");
+    test_kb_step.dependOn(&run_kb_tests.step);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     const run_step = b.step("run", "Run the app");
