@@ -32,6 +32,7 @@ const ptmod = @import("src/core/prompt_template.zig");
 const skills = @import("src/core/skills.zig");
 const mcp = @import("src/core/mcp.zig");
 const tool_search = @import("src/tools/tool_search.zig");
+const ext = @import("src/js/extension.zig");
 
 fn getCwdAlloc(alloc: std.mem.Allocator) ![]u8 {
     return platform.getCwdAlloc(alloc);
@@ -639,6 +640,241 @@ const HooksListener = struct {
         }
     }
 };
+
+/// Events -> JS extension runtime (Q3 bridge). Maps the internal bus events
+/// to pi extension event names and dispatches them to the loaded extension
+/// handlers. `pre_tool_call` is a gate: a handler returning `{block:true}`
+/// blocks the call (its `reason` is fed back to the model), mirroring
+/// hooks.json's blocking flow.
+const ExtListener = struct {
+    cwd: []const u8,
+
+    fn onEvent(ctx: *anyopaque, event: events.Event, bus_alloc: std.mem.Allocator) ?[]const u8 {
+        _ = ctx;
+        const rt = ext.getGlobal() orelse return null;
+        switch (event) {
+            .pre_tool_call => |p| {
+                const name = jsonStr(bus_alloc, p.name) catch return null;
+                defer bus_alloc.free(name);
+                const ej = std.fmt.allocPrint(bus_alloc,
+                    "{{\"toolName\":{s},\"toolCallId\":\"\",\"input\":{s}}}",
+                    .{ name, p.args_json }) catch return null;
+                defer bus_alloc.free(ej);
+                if (rt.emit("tool_call", ej)) |ret| {
+                    defer bus_alloc.free(ret);
+                    // A returned object that blocks: {block:true, reason}.
+                    const parsed = tools.parseArgs(ret, bus_alloc) orelse return null;
+                    defer parsed.deinit();
+                    if (tools.getBool(parsed.value, "block") orelse false) {
+                        const reason = tools.getStr(parsed.value, "reason");
+                        return bus_alloc.dupe(u8, reason orelse "blocked by extension") catch null;
+                    }
+                }
+                return null;
+            },
+            .post_tool_call => |p| {
+                const name = jsonStr(bus_alloc, p.name) catch return null;
+                defer bus_alloc.free(name);
+                const result = jsonStr(bus_alloc, p.result) catch return null;
+                defer bus_alloc.free(result);
+                const is_err = if (p.is_error) "true" else "false";
+                const ej = std.fmt.allocPrint(bus_alloc,
+                    "{{\"toolName\":{s},\"toolCallId\":\"\",\"input\":{s},\"result\":{s},\"isError\":{s},\"durationMs\":{d}}}",
+                    .{ name, p.args_json, result, is_err, p.duration_ms }) catch return null;
+                defer bus_alloc.free(ej);
+                if (rt.emit("tool_result", ej)) |ret| bus_alloc.free(ret);
+                return null;
+            },
+            .input => |text| {
+                const t = jsonStr(bus_alloc, text) catch return null;
+                defer bus_alloc.free(t);
+                const ej = std.fmt.allocPrint(bus_alloc, "{{\"text\":{s}}}", .{t}) catch return null;
+                defer bus_alloc.free(ej);
+                if (rt.emit("input", ej)) |ret| bus_alloc.free(ret);
+                return null;
+            },
+            .session_start => {
+                if (rt.emit("session_start", "{\"reason\":\"startup\"}")) |ret| bus_alloc.free(ret);
+                return null;
+            },
+            .compaction => {
+                if (rt.emit("session_compact", "{}")) |ret| bus_alloc.free(ret);
+                return null;
+            },
+        }
+    }
+};
+
+/// Quote + escape `s` as a JSON string literal, allocating from `alloc`.
+/// Returns an owned slice (free with `alloc`); the caller frees it after the
+/// format call that consumes it.
+fn jsonStr(alloc: std.mem.Allocator, s: []const u8) ![]u8 {
+    var out = std.array_list.Managed(u8).init(alloc);
+    errdefer out.deinit();
+    try out.append('"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try out.appendSlice("\\\""),
+            '\\' => try out.appendSlice("\\\\"),
+            '\n' => try out.appendSlice("\\n"),
+            '\r' => try out.appendSlice("\\r"),
+            '\t' => try out.appendSlice("\\t"),
+            else => {
+                if (c < 0x20) continue;
+                try out.append(c);
+            },
+        }
+    }
+    try out.append('"');
+    return try out.toOwnedSlice();
+}
+
+/// Discover and load JS extensions (pi alignment, Q3). Scans
+/// `$PI_CODING_AGENT_DIR/extensions/` (global) and `.pi/extensions/`
+/// (project-local) for `.js` files, loads each into a single QuickJS
+/// runtime, registers their `registerTool` tools into `registry`, and adds
+/// an event listener that dispatches bus events to `pi.on` handlers.
+/// Non-fatal: a broken extension is reported and skipped.
+/// Returns the loaded runtime (owned by the caller, must `deinit` +
+/// `ext.setGlobal(null)`), or null if none loaded.
+fn loadExtensions(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, registry: *tools.Registry, bus: *events.Bus, config_dir: []const u8) !?*ext.Runtime {
+    // Candidate directories: global then project.
+    const global_dir = std.fmt.allocPrint(alloc, "{s}/extensions", .{config_dir}) catch return null;
+    errdefer alloc.free(global_dir);
+    const proj_dir = std.fmt.allocPrint(alloc, "{s}/.pi/extensions", .{cwd}) catch return null;
+    errdefer alloc.free(proj_dir);
+
+    // Collect .js files from both dirs (project overrides global by name).
+    var files = std.array_list.Managed([]const u8).init(alloc);
+    errdefer files.deinit();
+    var seen_names = std.array_list.Managed([]const u8).init(alloc);
+    errdefer seen_names.deinit();
+    const dir_arr = [_][]const u8{ global_dir, proj_dir };
+    for (dir_arr) |dir| {
+        var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch continue;
+        defer d.close(io);
+        var it = d.iterateAssumeFirstIteration();
+        while (it.next(io) catch null) |e| {
+            if (e.kind != .file) continue;
+            if (!std.mem.endsWith(u8, e.name, ".js")) continue;
+            // Skip if a file with the same basename was already added (global
+            // is scanned first; project second, so project wins by being added
+            // first into `seen` — we check seen before adding).
+            const dup = for (seen_names.items) |n| {
+                if (std.mem.eql(u8, n, e.name)) break true;
+            } else false;
+            if (dup) continue;
+            try seen_names.append(e.name);
+            const path = std.fs.path.join(alloc, &.{ dir, e.name }) catch continue;
+            errdefer alloc.free(path);
+            try files.append(path);
+        }
+    }
+    if (files.items.len == 0) return null;
+
+    const rt_ptr = try alloc.create(ext.Runtime);
+    errdefer alloc.destroy(rt_ptr);
+    rt_ptr.* = ext.Runtime.init(alloc) catch {
+        alloc.destroy(rt_ptr);
+        return null;
+    };
+    const rt = rt_ptr;
+    errdefer rt.deinit();
+    for (files.items) |path| {
+        const data = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 20)) catch {
+            std.debug.print("[ext] cannot read {s}\n", .{path});
+            continue;
+        };
+        rt.loadModule(data, path);
+        alloc.free(data);
+    }
+    for (rt.load_errors.items) |e| std.debug.print("[ext] {s}\n", .{e});
+
+    // Register extension tools into the registry.
+    var added: usize = 0;
+    for (rt.tools.items) |t| {
+        const tool = tools.Tool{ .name = t.name, .description = t.description, .parameters_json = t.parameters_json, .execute = executeExtTool };
+        registry.register(tool) catch continue;
+        added += 1;
+    }
+    if (added > 0) std.debug.print("[ext] loaded {d} tool(s) from {d} file(s)\n", .{ added, files.items.len });
+
+    // Dispatch bus events to extension handlers. The listener is heap-allocated
+    // so it outlives this function (the bus holds its pointer for the process);
+    // the caller must `alloc.destroy` it.
+    const ext_listener = try alloc.create(ExtListener);
+    errdefer alloc.destroy(ext_listener);
+    ext_listener.* = .{ .cwd = cwd };
+    try bus.add(events.Listener{ .ctx = ext_listener, .onEvent = ExtListener.onEvent });
+
+    ext.setGlobal(rt);
+    return rt;
+}
+
+/// Registry Tool executor for extension tools (Q3). Looks up the global
+/// runtime, finds the tool by name, and runs it. The JS return value is JSON;
+/// if it is an object with a `content` array of text blocks (pi's shape) the
+/// texts are joined, otherwise the raw string is used.
+fn executeExtTool(tool: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionContext) tools.ToolResult {
+    const alloc = ctx.alloc;
+    const rt = ext.getGlobal() orelse
+        return .{ .content = alloc.dupe(u8, "error: extension runtime unavailable") catch "", .is_error = true };
+    var index: ?c_int = null;
+    for (rt.tools.items) |t| {
+        if (std.mem.eql(u8, t.name, tool.name)) {
+            index = t.index;
+            break;
+        }
+    }
+    const idx = index orelse
+        return .{ .content = alloc.dupe(u8, "error: unknown extension tool") catch "", .is_error = true };
+    const out = rt.runTool(idx, args_json) orelse
+        return .{ .content = alloc.dupe(u8, "error: extension tool failed") catch "", .is_error = true };
+    defer alloc.free(out);
+    // Unwrap pi's { content: [{type:"text",text}], isError } shape if present.
+    const trimmed = std.mem.trim(u8, out, " \t\r\n");
+    if (trimmed.len > 0 and trimmed[0] == '{') {
+        const parsed = tools.parseArgs(out, alloc) orelse return .{ .content = out, .is_error = false };
+        defer parsed.deinit();
+        const obj = parsed.value;
+        var is_error = false;
+        if (tools.getBool(obj, "isError") orelse false) is_error = true;
+        const text: []const u8 = out;
+        if (tools.getStr(obj, "content") != null) {
+            const o = switch (obj) {
+                .object => |o| o,
+                else => return .{ .content = out, .is_error = false },
+            };
+            const cv = o.get("content");
+            if (cv) |v| switch (v) {
+                .array => |a| {
+                    var joined = std.array_list.Managed(u8).init(alloc);
+                    errdefer joined.deinit();
+                    var first = true;
+                    for (a.items) |item| {
+                        if (item == .object) {
+                            const io = item.object.get("text");
+                            if (io) |tv| {
+                                if (tv == .string) {
+                                    if (!first) joined.append('\n') catch {};
+                                    joined.appendSlice(tv.string) catch {};
+                                    first = false;
+                                }
+                            }
+                        }
+                    }
+                    if (joined.items.len > 0) {
+                        const j = joined.toOwnedSlice() catch out;
+                        return .{ .content = j, .is_error = is_error };
+                    }
+                },
+                else => {},
+            };
+        }
+        return .{ .content = text, .is_error = is_error };
+    }
+    return .{ .content = out, .is_error = false };
+}
 
 /// `zpi --help` / `-h`. Mirrors pi's flag set; printed before any config
 /// load so it works on an unconfigured machine.
@@ -1898,6 +2134,17 @@ pub fn main(init: std.process.Init) !void {
     var hooks_listener = HooksListener{ .cfg = &hooks_cfg, .io = io, .cwd = cwd_abs };
     ev_bus.add(.{ .ctx = &hooks_listener, .onEvent = HooksListener.onEvent }) catch {};
     events.setGlobal(&ev_bus);
+
+    // ---- Q3: JS extensions (pi alignment) ----
+    // Load .js extensions from $PI_CODING_AGENT_DIR/extensions/ and
+    // .pi/extensions/, register their tools, and dispatch bus events to their
+    // handlers. Non-fatal.
+    const ext_rt = loadExtensions(alloc, io, cwd_abs, &registry, &ev_bus, cfg.base_dir) catch null;
+    defer if (ext_rt) |rt| {
+        ext.setGlobal(null);
+        rt.deinit();
+        alloc.destroy(rt);
+    };
 
     // Command tools (Phase I1): register each declared shell command.
     for (cfg.command_tools) |*ct| {

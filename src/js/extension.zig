@@ -167,9 +167,9 @@ pub const Runtime = struct {
         }
         zpi_js_free_value(ctx, mod);
         // Read the captured factory from the global scope.
-        const g = JS_GetGlobalObject(ctx);
-        const def = JS_GetPropertyStr(ctx, g, "__zpi_ext_factory");
-        zpi_js_free_value(ctx, g);
+        const gobj = JS_GetGlobalObject(ctx);
+        const def = JS_GetPropertyStr(ctx, gobj, "__zpi_ext_factory");
+        zpi_js_free_value(ctx, gobj);
         if (JS_IsFunction(ctx, def) == 0) {
             const msg = self.appendLoadError(filename, "default export is not a function") catch self.alloc.dupe(u8, "default export is not a function") catch {
                 zpi_js_free_value(ctx, def);
@@ -438,7 +438,6 @@ pub const Runtime = struct {
         _ = self;
         zpi_ext_free_c(@ptrCast(@constCast(p)));
     }
-
     fn freeC2(self: *Runtime, a: [*c]u8, b: [*c]u8) void {
         self.freeCString(a);
         self.freeCString(b);
@@ -454,6 +453,20 @@ pub const Runtime = struct {
         return std.fmt.allocPrint(self.alloc, "{s}: {s}", .{ filename, msg });
     }
 };
+
+
+/// Process-global handle to the active Runtime (single-process, like the
+/// codemode and MCP globals). The registry Tool executor and the event-bus
+/// listener reach the runtime through this.
+var g: ?*Runtime = null;
+
+pub fn setGlobal(rt: ?*Runtime) void {
+    g = rt;
+}
+
+pub fn getGlobal() ?*Runtime {
+    return g;
+}
 
 // ---- tests ----------------------------------------------------------------
 

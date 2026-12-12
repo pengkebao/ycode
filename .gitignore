@@ -24,3 +24,6 @@ graph.html
 .graph-worktrees/
 .codegraph/
 .playwright-mcp/
+
+# stray root binary
+/zpi

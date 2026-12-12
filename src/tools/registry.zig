@@ -294,7 +294,7 @@ pub fn getFloat(obj: std.json.Value, key: []const u8) ?f64 {
     };
 }
 
-fn getBool(obj: std.json.Value, key: []const u8) ?bool {
+pub fn getBool(obj: std.json.Value, key: []const u8) ?bool {
     const o = switch (obj) {
         .object => |o| o,
         else => return null,
