@@ -115,6 +115,11 @@ JSValue zpi_cm_throw(JSContext *ctx, const char *msg) {
     return JS_Throw(ctx, err);                 /* takes ownership of err */
 }
 
+/* Forward declaration: the promise-returning tool call used by the case/
+ * punctuation-insensitive fallback (defined below). */
+JSValue zpi_cm_tool_call(JSContext *ctx, JSValueConst this_val, int argc,
+                         JSValueConst *argv);
+
 /* ---- host functions ------------------------------------------------------- */
 
 /* `tools.<name>(args)`: args is the single JS value (the tool's argument
@@ -234,6 +239,98 @@ JSValue zpi_cm_load_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueC
     if (key) JS_FreeCString(ctx, key);
     JS_FreeValue(ctx, obj);
     return v;
+}
+
+/* Case/punctuation-insensitive tool access, mirroring pi's JS Proxy get trap.
+ * The Zig runner wraps the tools object in a Proxy whose get trap is this
+ * function. It receives (target, prop): if `target` has an own property
+ * `prop` (a registered tool or helper) it returns it unchanged; otherwise it
+ * records the raw property name and returns a JS function (args) =>
+ * Promise<result>. Awaiting that promise runs the tool after a normalized
+ * (lowercase, [a-z0-9]) lookup in Zig, so `tools.ECHO` resolves to the
+ * registered `echo`. The pending name is a process global (one codemode
+ * script at a time). */
+static char zpi_cm_pending_tool[256];
+JSValue zpi_cm_proxy_get(JSContext *ctx, JSValueConst this_val, int argc,
+                         JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 2) return JS_UNDEFINED;
+    JSValue target = JS_DupValue(ctx, argv[0]);
+    JSValue prop = JS_DupValue(ctx, argv[1]);
+    const char *pname = JS_ToCString(ctx, prop);
+    if (!pname) {
+        /* Non-string prop (Symbol): default behavior. */
+        JSValue v = JS_GetProperty(ctx, target, prop);
+        JS_FreeValue(ctx, target);
+        JS_FreeValue(ctx, prop);
+        return v;
+    }
+    JSAtom atom = JS_NewAtom(ctx, pname);
+    int has = atom ? JS_HasProperty(ctx, target, atom) : 0;
+    if (atom) JS_FreeAtom(ctx, atom);
+    JS_FreeValue(ctx, prop);
+    if (has > 0) {
+        JSValue v = JS_GetPropertyStr(ctx, target, pname);
+        JS_FreeCString(ctx, pname);
+        JS_FreeValue(ctx, target);
+        return v;
+    }
+    size_t n = strlen(pname);
+    if (n >= sizeof(zpi_cm_pending_tool)) n = sizeof(zpi_cm_pending_tool) - 1;
+    memcpy(zpi_cm_pending_tool, pname, n);
+    zpi_cm_pending_tool[n] = 0;
+    JS_FreeCString(ctx, pname);
+    JS_FreeValue(ctx, target);
+    JSCFunctionType ft = { .generic = zpi_cm_tool_call };
+    return JS_NewCFunction2(ctx, ft.generic, "tool", 1, JS_CFUNC_generic, 0);
+}
+/* The function returned by zpi_cm_tool_fallback: (args) => Promise<result>.
+ * Runs the tool synchronously via the Zig executor (which normalizes
+ * zpi_cm_pending_tool) and resolves a promise with the parsed result. */
+JSValue zpi_cm_tool_call(JSContext *ctx, JSValueConst this_val, int argc,
+                         JSValueConst *argv) {
+    (void)this_val;
+    const char *name = zpi_cm_pending_tool[0] ? zpi_cm_pending_tool : "";
+    char *args_dup = 0;
+    const char *args = "null";
+    if (argc >= 1 && !JS_IsUndefined(argv[0])) {
+        JSValue j = JS_JSONStringify(ctx, argv[0], 0, 0);
+        if (!JS_IsException(j)) {
+            const char *js = JS_ToCString(ctx, j);
+            if (js) {
+                args_dup = (char *)malloc(strlen(js) + 1);
+                if (args_dup) { strcpy(args_dup, js); args = args_dup; }
+                JS_FreeCString(ctx, js);
+            }
+            JS_FreeValue(ctx, j);
+        }
+    }
+    void *user = JS_GetContextOpaque(ctx);
+    zpi_cm_tool_clear_error();
+    char *result = 0;
+    if (zpi_cm_executor) result = zpi_cm_executor(name, args, user);
+    free(args_dup);
+    JSValue promise, resolving_funcs[2];
+    promise = JS_NewPromiseCapability(ctx, resolving_funcs);
+    JSValue resolve = resolving_funcs[0];
+    JSValue reject = resolving_funcs[1];
+    if (!result) {
+        JSValue err = JS_NewError(ctx);
+        JSValue m = JS_NewString(ctx, zpi_cm_tool_error ? zpi_cm_tool_err : "tool failed");
+        JS_SetPropertyStr(ctx, err, "message", m); /* steals m */
+        JSValue call = JS_Call(ctx, reject, JS_UNDEFINED, 1, &err);
+        JS_FreeValue(ctx, call);
+        JS_FreeValue(ctx, err);
+    } else {
+        JSValue v = JS_ParseJSON(ctx, result, strlen(result), "<tool>");
+        free(result);
+        JSValue call = JS_Call(ctx, resolve, JS_UNDEFINED, 1, &v);
+        JS_FreeValue(ctx, call);
+        JS_FreeValue(ctx, v);
+    }
+    JS_FreeValue(ctx, resolve);
+    JS_FreeValue(ctx, reject);
+    return promise;
 }
 
 /* ---- linkable C-function creators ---------------------------------------- */

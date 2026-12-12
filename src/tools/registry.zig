@@ -213,12 +213,22 @@ pub const Registry = struct {
 
     /// Return JSON array of function schemas.
     pub fn toolSchemasJson(self: *const Registry, alloc: std.mem.Allocator) ![]u8 {
+        return self.toolSchemasJsonFiltered(alloc, null);
+    }
+
+    /// Like toolSchemasJson but skips tools for which `hidden` returns true
+    /// (null = no filtering). Used for codemode mode "only", which leaves the
+    /// active direct tools out of the request.
+    pub fn toolSchemasJsonFiltered(self: *const Registry, alloc: std.mem.Allocator, hidden: ?*const fn(name: []const u8) bool) ![]u8 {
         var out = std.array_list.Managed(u8).init(alloc);
         defer out.deinit();
         try out.append('[');
         var first = true;
         for (self.tools.items) |tool| {
             if (!tool.active) continue;
+            if (hidden) |h| {
+                if (h(tool.name)) continue;
+            }
             if (!first) try out.append(',');
             first = false;
             try out.appendSlice("{\"type\":\"function\",\"function\":{\"name\":");

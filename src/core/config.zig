@@ -92,6 +92,13 @@ pub const ScrollbarMode = enum { auto, always, hidden };
 /// exit and cannot be scrolled back), everything else → fullscreen.
 pub const TuiMode = enum { auto, regular, fullscreen };
 
+/// How codemode presents tools (settings.json "codemode.mode", pi default
+/// "on"). "on" keeps direct tools declared and annotates tools callable from
+/// scripts; the `<codemode>` section lists only tools without direct exposure.
+/// "only" lists every script-callable tool in codemode and does not declare
+/// active direct tools (requests leave them out).
+pub const CodemodeMode = enum { on, only };
+
 /// pi quietStartup: false (full startup text) | "header" (logo + key hints
 /// only, no Model scope / resource lists) | true (logo only).
 pub const QuietStartup = enum { off, header, full };
@@ -137,6 +144,14 @@ pub const Config = struct {
     /// settings.json "tuiMode" (pi): "fullscreen" (default, alt-screen) or
     /// "regular" (native main screen + terminal scrollback).
     tui_mode: TuiMode = .auto,
+    /// settings.json "codemode.mode" (pi default "on"): "on" keeps direct tools
+    /// declared and annotates tools callable from scripts; the `<codemode>`
+    /// section lists only tools without direct exposure. "only" lists every
+    /// script-callable tool in codemode and does not declare active direct tools.
+    codemode_mode: CodemodeMode = .on,
+    /// settings.json "codemode.inlineBudget" (pi default 0): estimated-token
+    /// budget for inlining tool parameter schemas in the `<codemode>` section.
+    codemode_inline_budget: u32 = 0,
     /// settings.json "defaultProjectTrust" (pi): "ask" (default) | "always" |
     /// "never" — what to do when a project has trust-gated resources and no
     /// saved decision.
@@ -509,6 +524,18 @@ pub const Config = struct {
             if (std.mem.eql(u8, m, "regular")) self.tui_mode = .regular;
             if (std.mem.eql(u8, m, "fullscreen")) self.tui_mode = .fullscreen;
             if (std.mem.eql(u8, m, "auto")) self.tui_mode = .auto;
+        }
+        // codemode: { "mode": "on"|"only", "inlineBudget": number }.
+        if (root.get("codemode")) |cmv| {
+            if (cmv == .object) {
+                if (strIn(cmv.object, "mode")) |m| {
+                    if (std.mem.eql(u8, m, "only")) self.codemode_mode = .only;
+                    if (std.mem.eql(u8, m, "on")) self.codemode_mode = .on;
+                }
+                if (numIn(cmv.object, "inlineBudget")) |n| {
+                    self.codemode_inline_budget = @intCast(@min(@max(n, 0), 100_000));
+                }
+            }
         }
         // defaultProjectTrust: "ask" (default) | "always" | "never".
         if (strIn(root, "defaultProjectTrust")) |t| {

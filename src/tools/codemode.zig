@@ -76,12 +76,17 @@ fn executeCodemode(_: *const tools.Tool, args_json: []const u8, ctx: *tools.Exec
     }
 
     // Build per-run state: every active tool (including codemode).
+    // Build the sandbox: one cm.Tool per script-callable tool. pi's rule:
+    // callable = active `direct` tools + every `codemode`/`deferred` tool, minus
+    // codemode itself (scripts must not start other scripts — no recursion).
+    // rpi-zig has only `direct` tools, so: active tools except codemode.
     var idxs = std.ArrayListUnmanaged(usize).empty;
     var names = std.ArrayListUnmanaged([]const u8).empty;
     {
         var reg_n: usize = 0;
         for (reg.tools.items) |t| {
-            if (t.active) {
+            const callable = t.active and !std.mem.eql(u8, t.name, "codemode");
+            if (callable) {
                 idxs.append(alloc, reg_n) catch return .{ .content = alloc.dupe(u8, "error: oom") catch "", .is_error = true };
                 const nm = alloc.dupe(u8, t.name) catch return .{ .content = alloc.dupe(u8, "error: oom") catch "", .is_error = true };
                 names.append(alloc, nm) catch return .{ .content = alloc.dupe(u8, "error: oom") catch "", .is_error = true };

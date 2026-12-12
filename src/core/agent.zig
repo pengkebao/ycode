@@ -52,6 +52,13 @@ pub fn isAbortedGlobal() bool {
     return g_abort.load(.acquire);
 }
 
+/// Codemode mode "only": hide every active direct tool from the LLM request
+/// except the codemode tool itself. The `<codemode>` section is then the only
+/// place those tools are named (pi prepareCodemodeLoadout hiddenDeclarations).
+fn hideDirectInOnlyMode(name: []const u8) bool {
+    return !std.mem.eql(u8, name, "codemode");
+}
+
 /// Where `--mode json` / `--mode rpc` structured events go. A sink so the
 /// same event stream can feed a file (stdio today) or an in-process fan-out
 /// (the GUI's SSE hub) without the agent knowing about transports. `line`
@@ -188,6 +195,10 @@ pub const Session = struct {
     provider: aiprovider.AnyProvider,
     context: msg.Context,
     exec_ctx: tools.ExecutionContext,
+    /// How codemode presents tools (settings.json "codemode.mode", pi default
+    /// "on"). "only" hides active direct tools from the LLM request so the
+    /// `<codemode>` section is the only place they are named.
+    codemode_mode: config.CodemodeMode = .on,
     /// True when `exec_ctx.cwd` points at heap memory owned by `self.alloc`
     /// (set via setCwd). The initial value is the static ".", which must NOT
     /// be freed.
@@ -436,6 +447,12 @@ pub const Session = struct {
         self.exec_ctx.store_load_ctx = self;
         self.exec_ctx.store_save = codemodeStoreSave;
         self.exec_ctx.store_save_ctx = self;
+    }
+
+    /// Set the codemode presentation mode (settings.json "codemode.mode").
+    /// Called from each entry point after Session.init.
+    pub fn setCodemodeMode(self: *Session, mode: config.CodemodeMode) void {
+        self.codemode_mode = mode;
     }
 
     /// Replace the system prompt (pi: `/reload` section patch). Updates both the
@@ -1547,8 +1564,13 @@ pub const Session = struct {
             defer wire_msgs.deinit();
             try self.buildWireMessages(&wire_msgs);
 
-            // Build tools
-            const tools_json = try self.registry.toolSchemasJson(self.alloc);
+            // Build tools. In codemode mode "only", the active direct tools are
+            // left out of the request (the `<codemode>` section names them); only
+            // the codemode tool itself is declared.
+            const tools_json = if (self.codemode_mode == .only)
+                try self.registry.toolSchemasJsonFiltered(self.alloc, &hideDirectInOnlyMode)
+            else
+                try self.registry.toolSchemasJson(self.alloc);
             defer self.alloc.free(tools_json);
 
             // Streaming buffers

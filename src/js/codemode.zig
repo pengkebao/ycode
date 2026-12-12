@@ -52,6 +52,11 @@ extern "c" fn zpi_cm_image_fn(ctx: ?*JSContext, this_val: JSValue, argc: c_int, 
 extern "c" fn zpi_cm_exit_fn(ctx: ?*JSContext, this_val: JSValue, argc: c_int, argv: ?*JSValue) JSValue;
 extern "c" fn zpi_cm_store_fn(ctx: ?*JSContext, this_val: JSValue, argc: c_int, argv: ?*JSValue) JSValue;
 extern "c" fn zpi_cm_load_fn(ctx: ?*JSContext, this_val: JSValue, argc: c_int, argv: ?*JSValue) JSValue;
+// Case/punctuation-insensitive tool fallback (JS Proxy get-trap target).
+// For unknown properties, records the raw name and returns a JS function
+// (args) => Promise<result> that executes the tool after a normalized
+// lookup in toolExecutor.
+extern "c" fn zpi_cm_proxy_get(ctx: ?*JSContext, this_val: JSValue, argc: c_int, argv: ?*JSValue) JSValue;
 extern "c" fn zpi_cm_new_cfunction(ctx: ?*JSContext, func: ?GenericFn, name: [*:0]const u8, length: c_int) JSValue;
 extern "c" fn zpi_cm_new_cfunction_magic(ctx: ?*JSContext, func: ?ToolFn, name: [*:0]const u8, length: c_int, magic: c_int) JSValue;
 extern "c" fn zpi_cm_out_reset(buf: [*]u8, cap: usize) void;
@@ -222,14 +227,21 @@ pub const Sandbox = struct {
         }
         _ = JS_SetPropertyStr(ctx, tools_obj, "tools".ptr, t); // steals t
 
-        // Publish name table for the executor (NUL-terminated in name_buf).
-        try self.publishNames();
+        // Wrap `tools` in a JS Proxy so unknown property lookups fall back
+        // to case/punctuation-insensitive tool resolution (pi behavior):
+        // `tools.ECHO` resolves to the registered `echo`.
+        const proxy_fn = zpi_cm_new_cfunction(ctx, &zpi_cm_proxy_get, "zpi_cm_proxy_get".ptr, 2);
+        _ = JS_SetPropertyStr(ctx, tools_obj, "zpi_cm_proxy_get".ptr, proxy_fn);
+        const proxy_src = "tools = new Proxy(tools, { get: (t, p) => zpi_cm_proxy_get(t, p) });";
+        const pv = JS_Eval(ctx, proxy_src.ptr, proxy_src.len, "<proxy>".ptr, JSEvalTypeGlobal);
+        if (zpi_js_is_exception(pv) != 0) {
+            zpi_js_free_value(ctx, pv);
+            zpi_js_free_value(ctx, tools_obj);
+            return Error.ScriptError;
+        }
+        zpi_js_free_value(ctx, pv);
 
-        // The executor finds the sandbox via the context opaque pointer, so
-        // parallel codemode runs dispatch to the right sandbox (not a shared
-        // global that would race).
-        JS_SetContextOpaque(ctx, @as(?*anyopaque, @ptrFromInt(@intFromPtr(self))));
-        zpi_cm_executor = @as(?*const fn (name: [*:0]const u8, args_json: [*:0]const u8, user: ?*anyopaque) ?[*:0]u8, @ptrFromInt(@intFromPtr(&toolExecutor)));
+        self.bind();
 
         // Helper functions.
         const helpers = comptime [_][]const u8{
@@ -292,13 +304,52 @@ pub const Sandbox = struct {
         zpi_cm_tool_clear_error();
         const nm = cstr(name);
         const a = cstr(args_json);
+        // Exact match first (fast path).
         var idx: usize = 0;
         while (idx < s.tools.items.len) : (idx += 1) {
             if (std.mem.eql(u8, s.tools.items[idx].name, nm)) break;
         }
+        // Fallback: case/punctuation-insensitive match (pi's Proxy get trap).
         if (idx >= s.tools.items.len) {
-            _ = s.setErr(alloc, "unknown tool");
-            return null;
+            const norm = normalizeToolName(alloc, nm) catch return null;
+            var matches: usize = 0;
+            var match_idx: usize = 0;
+            var i: usize = 0;
+            while (i < s.tools.items.len) : (i += 1) {
+                const tnorm = normalizeToolName(alloc, s.tools.items[i].name) catch continue;
+                if (std.mem.eql(u8, tnorm, norm)) {
+                    matches += 1;
+                    match_idx = i;
+                }
+                alloc.free(tnorm);
+            }
+            alloc.free(norm);
+            if (matches == 1) {
+                idx = match_idx;
+            } else if (matches > 1) {
+                var buf = std.ArrayListUnmanaged(u8).empty;
+                buf.appendSlice(alloc, "ambiguous tool '") catch return null;
+                buf.appendSlice(alloc, nm) catch return null;
+                buf.appendSlice(alloc, "'; matching: ") catch return null;
+                var first = true;
+                for (s.tools.items) |t| {
+                    const tnorm = normalizeToolName(alloc, t.name) catch continue;
+                    if (std.mem.eql(u8, tnorm, norm)) {
+                        if (!first) buf.appendSlice(alloc, ", ") catch return null;
+                        buf.appendSlice(alloc, t.name) catch return null;
+                        first = false;
+                    }
+                    alloc.free(tnorm);
+                }
+                buf.appendSlice(alloc, "'") catch return null;
+                const msg = buf.toOwnedSlice(alloc) catch return null;
+                _ = s.setErr(alloc, msg);
+                alloc.free(msg);
+                return null;
+            } else {
+                _ = s.setErr(alloc, "unknown tool");
+                return null;
+            }
         }
         const t = s.tools.items[idx];
         // Pre-call gate: a returned reason (allocated with `alloc`) rejects
@@ -343,7 +394,19 @@ pub const Sandbox = struct {
     /// timed_out. `initial_store` is a JSON object string seeding the store
     /// (so `load()` sees prior writes and `store()` mutates that snapshot);
     /// pass "{}" for an empty store.
+    /// Bind the executor to `self`: refresh the tool name table and the
+    /// context opaque pointer (the executor's `user` argument) so tool calls
+    /// dispatch to this sandbox instance. Idempotent — call again from run()
+    /// because the sandbox may have been copied by value since setup().
+    fn bind(self: *Sandbox) void {
+        const ctx = self.ctx orelse return;
+        self.publishNames() catch return;
+        JS_SetContextOpaque(ctx, @as(?*anyopaque, @ptrFromInt(@intFromPtr(self))));
+        zpi_cm_executor = @as(?*const fn (name: [*:0]const u8, args_json: [*:0]const u8, user: ?*anyopaque) ?[*:0]u8, @ptrFromInt(@intFromPtr(&toolExecutor)));
+    }
+
     pub fn run(self: *Sandbox, code: []const u8, timeout_ms: u64, initial_store: []const u8) Error!Result {
+        self.bind();
         const ctx = self.ctx.?;
         const rt = self.rt.?;
         const alloc = self.alloc;
@@ -472,6 +535,20 @@ fn cstr(p: [*:0]const u8) []const u8 {
     var len: usize = 0;
     while (p[len] != 0) len += 1;
     return p[0..len];
+}
+
+/// Normalize a tool name for case/punctuation-insensitive matching (pi's
+/// `comparable`): lowercase, keep only [a-z0-9]. Returns an owned slice.
+fn normalizeToolName(alloc: std.mem.Allocator, name: []const u8) ![]u8 {
+    var out = std.ArrayListUnmanaged(u8).empty;
+    defer out.deinit(alloc);
+    for (name) |c| {
+        const lc = if (c >= 'A' and c <= 'Z') c + 32 else c;
+        if ((lc >= 'a' and lc <= 'z') or (lc >= '0' and lc <= '9')) {
+            try out.append(alloc, lc);
+        }
+    }
+    return out.toOwnedSlice(alloc) catch error.OutOfMemory;
 }
 
 /// NUL-terminate `s` for the C store-reset call. Returns null (the C side
@@ -631,6 +708,45 @@ test "codemode: script error" {
     try testing.expect(std.mem.indexOf(u8, r.err.?, "boom") != null);
 }
 
+test "codemode: case-insensitive tool access" {
+    var s = try makeSandbox(testing.allocator);
+    defer s.deinit();
+    // `tools.ECHO` (unknown exact property) falls through the proxy get trap
+    // to the normalized lookup and resolves to the registered `echo`.
+    const r = try s.run("const x = await tools.ECHO({ msg: \"hi\" }); return x;", 0, "{}");
+    defer s.freeResult(&r);
+    try testing.expect(r.ok);
+    try testing.expectEqualStrings("\"hi\"", r.ret.?);
+}
+
+test "codemode: punctuation-insensitive tool access" {
+    var s = try makeSandbox(testing.allocator);
+    defer s.deinit();
+    try s.addTool(Tool{
+        .name = "my-tool",
+        .description = "dashed name",
+        .execute = echoExec,
+    });
+    try s.setup();
+    // `tools.My_Tool` normalizes to `mytool`, matching `my-tool`.
+    const r = try s.run("const x = await tools.My_Tool({ msg: \"dash\" }); return x;", 0, "{}");
+    defer s.freeResult(&r);
+    try testing.expect(r.ok);
+    try testing.expectEqualStrings("\"dash\"", r.ret.?);
+}
+
+test "codemode: proxy keeps exact tools working" {
+    var s = try makeSandbox(testing.allocator);
+    defer s.deinit();
+    // Exact property access (and helpers) must bypass the fallback path.
+    const r = try s.run("const x = await tools.echo({ msg: \"x\" }); text(\"t\"); console.log(\"c\"); return x;", 0, "{}");
+    defer s.freeResult(&r);
+    try testing.expect(r.ok);
+    try testing.expectEqualStrings("\"x\"", r.ret.?);
+    try testing.expect(std.mem.indexOf(u8, r.output, "t") != null);
+    try testing.expect(std.mem.indexOf(u8, r.output, "c") != null);
+}
+
 test "codemode: unknown tool rejects" {
     var s = try makeSandbox(testing.allocator);
     defer s.deinit();
@@ -671,3 +787,4 @@ test "codemode: timeout interrupts a busy loop" {
     try testing.expect(!r.ok);
     try testing.expect(r.timed_out);
 }
+
