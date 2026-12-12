@@ -1047,6 +1047,120 @@ pub fn listAuthProviders(alloc: std.mem.Allocator, io: std.Io, base_dir: []const
     return items;
 }
 
+/// The resolved llama.cpp credential (pi provider.js resolveServerUrl/resolve):
+/// `server_url` from the stored `env.LLAMA_BASE_URL` (else the `LLAMA_BASE_URL`
+/// env var, else null) and `api_key` from the stored key (else `LLAMA_API_KEY`,
+/// else "local" when a server is configured). null when no server is
+/// configured at all.
+pub const LlamaAuth = struct {
+    server_url: []const u8,
+    api_key: []const u8,
+};
+
+/// Read the llama.cpp credential from auth.json + environment. The returned
+/// strings alias `auth` (the caller's parsed entries) or are allocated by the
+/// caller's `alloc` (for the env-var fallbacks). The caller frees `server_url`
+/// and `api_key` with `alloc` when they are heap-allocated (the env-fallback
+/// case); when they alias a stored entry they are NOT owned.
+/// Returns null when no server URL is configured.
+pub fn llamaAuth(alloc: std.mem.Allocator, io: std.Io, base_dir: []const u8, environ: std.process.Environ) !?LlamaAuth {
+    const path = std.fmt.allocPrint(alloc, "{s}/auth.json", .{base_dir}) catch return null;
+    defer alloc.free(path);
+    var buf: [1 << 16]u8 = undefined;
+    var server_url: ?[]const u8 = null;
+    var api_key: ?[]const u8 = null;
+    const data = std.Io.Dir.cwd().readFile(io, path, &buf) catch null;
+    if (data) |d| {
+        if (std.json.parseFromSlice(std.json.Value, alloc, d, .{})) |parsed| {
+            defer parsed.deinit();
+            if (parsed.value == .object) {
+                if (parsed.value.object.get("llama.cpp")) |cred| {
+                    switch (cred) {
+                        .object => |o| {
+                            if (o.get("env")) |ev| switch (ev) {
+                                .object => |envo| {
+                                    if (envo.get("LLAMA_BASE_URL")) |u| switch (u) {
+                                        .string => |s| {
+                                            server_url = alloc.dupe(u8, s) catch return null;
+                                        },
+                                        else => {},
+                                    };
+                                },
+                                else => {},
+                            };
+                            if (o.get("key")) |k| switch (k) {
+                                .string => |s| {
+                                    if (s.len > 0) {
+                                        api_key = alloc.dupe(u8, s) catch return null;
+                                    }
+                                },
+                                else => {},
+                            };
+                        },
+                        else => {},
+                    }
+                }
+            }
+        }
+    }
+    // Env fallbacks (pi: credential ?? env.LLAMA_BASE_URL / LLAMA_API_KEY).
+    if (server_url == null) {
+        if (platform.envGet(environ, "LLAMA_BASE_URL")) |v| {
+            const trimmed = std.mem.trim(u8, v, " \t\r\n");
+            if (trimmed.len > 0) {
+                server_url = alloc.dupe(u8, trimmed) catch return null;
+            }
+        }
+    }
+    if (server_url == null) return null;
+    if (api_key == null) {
+        if (platform.envGet(environ, "LLAMA_API_KEY")) |v| {
+            api_key = alloc.dupe(u8, v) catch return null;
+        } else {
+            api_key = "local";
+        }
+    }
+    return LlamaAuth{ .server_url = server_url.?, .api_key = api_key.? };
+}
+
+/// Store the llama.cpp credential in auth.json (pi provider.js login):
+/// `{type:"api_key", key, env:{LLAMA_BASE_URL: server_url}}`. An empty key
+/// stores no key (the router needs no auth by default).
+pub fn saveLlamaAuth(alloc: std.mem.Allocator, io: std.Io, base_dir: []const u8, server_url: []const u8, api_key: []const u8) !void {
+    const path = try std.fmt.allocPrint(alloc, "{s}/auth.json", .{base_dir});
+    defer alloc.free(path);
+    var buf: [1 << 16]u8 = undefined;
+    var out = std.array_list.Managed(u8).init(alloc);
+    defer out.deinit();
+    try out.append('{');
+    var wrote = false;
+    if (std.Io.Dir.cwd().readFile(io, path, &buf)) |data| {
+        if (std.json.parseFromSlice(std.json.Value, alloc, data, .{})) |parsed| {
+            defer parsed.deinit();
+            if (parsed.value == .object) {
+                var it = parsed.value.object.iterator();
+                while (it.next()) |e| {
+                    if (std.mem.eql(u8, e.key_ptr.*, "llama.cpp")) continue;
+                    if (wrote) try out.append(',');
+                    wrote = true;
+                    try appendJsonStringField(&out, e.key_ptr.*, e.value_ptr.*);
+                }
+            }
+        } else |_| {}
+    } else |_| {}
+    if (wrote) try out.append(',');
+    try out.appendSlice("\"llama.cpp\":{\"type\":\"api_key\"");
+    if (api_key.len > 0) {
+        try out.appendSlice(",\"key\":");
+        try appendJsonString(&out, api_key);
+    }
+    try out.appendSlice(",\"env\":{\"LLAMA_BASE_URL\":");
+    try appendJsonString(&out, server_url);
+    try out.appendSlice("}}");
+    try out.append('}');
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.items });
+}
+
 /// Copy a JSON value (from a parsed arena) into `out` as `"key":value`.
 fn appendJsonStringField(out: *std.array_list.Managed(u8), key: []const u8, value: std.json.Value) !void {
     try out.append('"');
@@ -1202,6 +1316,9 @@ fn boolIn(o: std.json.ObjectMap, key: []const u8, default: bool) bool {
 const AuthEntry = struct {
     provider: []const u8,
     key: []const u8,
+    /// Optional `env` object from the credential (pi credential.env, e.g.
+    /// llama.cpp's `LLAMA_BASE_URL`). Null when the credential has none.
+    env: ?[]const u8 = null,
 };
 
 const ProviderInfo = struct {
@@ -1293,6 +1410,7 @@ pub fn load(io: std.Io, alloc: std.mem.Allocator, environ: std.process.Environ) 
         for (auth.items) |a| {
             alloc.free(a.provider);
             alloc.free(a.key);
+            if (a.env) |e| alloc.free(e);
         }
         auth.deinit();
     }
@@ -1312,15 +1430,25 @@ pub fn load(io: std.Io, alloc: std.mem.Allocator, environ: std.process.Environ) 
             const ctype = strIn(cred, "type") orelse continue;
             if (!std.mem.eql(u8, ctype, "api_key")) continue;
             const key = strIn(cred, "key") orelse continue;
+            // Optional env object (pi credential.env): serialize it to JSON so
+            // callers (llama.cpp) can read env.LLAMA_BASE_URL back.
+            var env_json: ?[]u8 = null;
+            if (cred.get("env")) |ev| {
+                switch (ev) {
+                    .object => env_json = std.json.Stringify.valueAlloc(alloc, ev, .{}) catch null,
+                    else => {},
+                }
+            }
             // Dupe: the parsed arena is freed at the end of this block.
             const pid_copy = alloc.dupe(u8, e.key_ptr.*) catch continue;
             const key_copy = alloc.dupe(u8, key) catch {
                 alloc.free(pid_copy);
                 continue;
             };
-            auth.append(.{ .provider = pid_copy, .key = key_copy }) catch {
+            auth.append(.{ .provider = pid_copy, .key = key_copy, .env = env_json }) catch {
                 alloc.free(pid_copy);
                 alloc.free(key_copy);
+                if (env_json) |ej| alloc.free(ej);
             };
         }
     }
