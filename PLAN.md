@@ -44,6 +44,7 @@
 - **P2（auth + provider 注册）**：`config.AuthEntry` 加 `env`（读 auth.json `env` 对象，pi credential.env）；`config.saveLlamaAuth`（写 `{type:"api_key",key,env:{LLAMA_BASE_URL}}`）+ `config.llamaAuth`（读回 `?*{server_url, api_key}`，env 优先 `LLAMA_BASE_URL`/`LLAMA_API_KEY`）；启动时若 llama 已配置则 `llama.Client.list`→`toChatModels` 注入 `cfg.models`（autoload 感知：loaded/sleeping 恒可选，unloaded 仅 routerAutoload 时可选）；`/login llama.cpp`（catalog 加 llama.cpp 条目 + login 流程存 server URL+key）。
 - **P3（`/llama` TUI 对话框）**：`MenuMode.llama`；列 catalog（status 标签 + kind label + rank 排序，loaded 优先）；操作 load/unload/download（后台线程 `loadAndWait`/`downloadAndWait`，主线程 tick 读进度原子渲染，Esc 取消）；download 走 HF search→select→quant→`downloadAndWait`。
 - **P4**：`test:llama` 扩展 + 真实 router E2E（llama-server --router）+ 全量 build。
+- **P5（启动接线 + E2E，2026-12-13）**：`main.zig` 启动时 `config.llamaAuth`→`llama.Client.list`+`props`→`selectableEntries`（autoload 感知）→`toConfigModel` 注入 `cfg.models`（dead server 静默 no-op，保留内建 catalog）。**真实 router E2E 通过**（`llama-server --port --models-dir`，llama.cpp 0.6.0）：`zpi --models` 下 llama 模型被注入并选为默认。**修两个真实 bug**：① `doRequest`/`watch` 的 `Authorization` 之前走 `extra_headers`（slice 别名本地 array_list 缓冲），ReleaseFast 下 `sendBodyComplete` 序列化时已被破坏→改用内建 `.authorization` 字段（按值拷贝）；② `parseCatalog` 之前只认裸数组，真实 router 返回 `{"data":[...],"object":"list"}` 信封→加 `data` 解包（`test:llama` 新增 envelope 用例）。`test:llama` 22/22 + 全量 `zig build` + 全部 test 步过。
 
 ## 架构映射
 

@@ -65,8 +65,9 @@ pub const Client = struct {
     /// `GET /models` → the router catalog (parseCatalog). The caller frees the
     /// catalog with `freeCatalog`.
     pub fn list(self: *Client) ![]RouterModel {
-        const uri = try std.Uri.parse(try self.url("/models"));
-        defer self.alloc.free(uri.data);
+        const url_str = try self.url("/models");
+        defer self.alloc.free(url_str);
+        const uri = std.Uri.parse(url_str) catch return error.InvalidUri;
         const body = try self.doRequest(.GET, uri, "");
         defer self.alloc.free(body);
         const catalog = try parseCatalog(self.alloc, body);
@@ -75,8 +76,9 @@ pub const Client = struct {
 
     /// `POST /models/load` with `{"model": id}`.
     pub fn load(self: *Client, model_id: []const u8) !void {
-        const uri = try std.Uri.parse(try self.url("/models/load"));
-        defer self.alloc.free(uri.data);
+        const url_str = try self.url("/models/load");
+        defer self.alloc.free(url_str);
+        const uri = std.Uri.parse(url_str) catch return error.InvalidUri;
         var buf: [1024]u8 = undefined;
         const body = jsonModelBody(&buf, model_id);
         _ = try self.doRequest(.POST, uri, body);
@@ -84,8 +86,9 @@ pub const Client = struct {
 
     /// `POST /models/unload` with `{"model": id}`.
     pub fn unload(self: *Client, model_id: []const u8) !void {
-        const uri = try std.Uri.parse(try self.url("/models/unload"));
-        defer self.alloc.free(uri.data);
+        const url_str = try self.url("/models/unload");
+        defer self.alloc.free(url_str);
+        const uri = std.Uri.parse(url_str) catch return error.InvalidUri;
         var buf: [1024]u8 = undefined;
         const body = jsonModelBody(&buf, model_id);
         _ = try self.doRequest(.POST, uri, body);
@@ -94,18 +97,24 @@ pub const Client = struct {
     /// `GET /props[?model=&autoload=false]` → the router's `models_autoload`
     /// flag and `chat_template` (pi client.js props). Both fields are `null`
     /// when the server omits them.
-    pub fn props(self: *Client, model_id: ?[]const u8) !struct { models_autoload: ?bool, chat_template: ?[]const u8 } {
+    pub const Props = struct {
+        models_autoload: ?bool = null,
+        chat_template: ?[]const u8 = null,
+    };
+
+    pub fn props(self: *Client, model_id: ?[]const u8) !Props {
         var path_buf: [512]u8 = undefined;
         var path: []const u8 = "/props";
         if (model_id) |m| {
             const p = std.fmt.bufPrint(&path_buf, "/props?model={s}&autoload=false", .{m}) catch "/props";
             path = p;
         }
-        const uri = try std.Uri.parse(try self.url(path));
-        defer self.alloc.free(uri.data);
+        const url_str = try self.url(path);
+        defer self.alloc.free(url_str);
+        const uri = std.Uri.parse(url_str) catch return error.InvalidUri;
         const body = try self.doRequest(.GET, uri, "");
         defer self.alloc.free(body);
-        var result = struct { models_autoload: ?bool = null, chat_template: ?[]const u8 = null }{};
+        var result: Props = .{};
         const parsed = std.json.parseFromSlice(std.json.Value, self.alloc, body, .{}) catch return result;
         switch (parsed.value) {
             .object => |o| {
@@ -126,8 +135,9 @@ pub const Client = struct {
     /// `POST /models` with `{"model": id}` — start a download (pi client.js
     /// download). Progress is observed via `watch` / `downloadAndWait`.
     pub fn download(self: *Client, model_id: []const u8) !void {
-        const uri = try std.Uri.parse(try self.url("/models"));
-        defer self.alloc.free(uri.data);
+        const url_str = try self.url("/models");
+        defer self.alloc.free(url_str);
+        const uri = std.Uri.parse(url_str) catch return error.InvalidUri;
         var buf: [1024]u8 = undefined;
         const body = jsonModelBody(&buf, model_id);
         _ = try self.doRequest(.POST, uri, body);
@@ -145,18 +155,22 @@ pub const Client = struct {
     /// payloads to `onEvent` (pi client.js watch). The caller frees `uri`.
     /// Returns when the stream closes or `abort` is set.
     pub fn watch(self: *Client, onEvent: *const fn (event: SseEvent, user: ?*anyopaque) void, user: ?*anyopaque, abort: *const Abort) !void {
-        const uri = try std.Uri.parse(try self.url("/models/sse"));
-        defer self.alloc.free(uri.data);
-        var extra = std.array_list.Managed(std.http.Header).init(self.alloc);
-        defer extra.deinit();
-        if (self.api_key.len > 0) {
-            const auth = try std.fmt.allocPrint(self.alloc, "Bearer {s}", .{self.api_key});
-            defer self.alloc.free(auth);
-            extra.append(.{ .name = "Authorization", .value = auth }) catch return error.OutOfMemory;
-        }
-        extra.append(.{ .name = "Accept", .value = "text/event-stream" }) catch return error.OutOfMemory;
+        const url_str = try self.url("/models/sse");
+        defer self.alloc.free(url_str);
+        const uri = std.Uri.parse(url_str) catch return error.InvalidUri;
+        // Authorization goes in the built-in field (copied by value); the
+        // extra_headers slice aliases a local array_list buffer that is
+        // corrupted by the time sendBodyComplete serializes it in ReleaseFast.
+        const auth = if (self.api_key.len > 0)
+            try std.fmt.allocPrint(self.alloc, "Bearer {s}", .{self.api_key})
+        else
+            &[_]u8{};
+        defer if (self.api_key.len > 0) self.alloc.free(auth);
         var request = self.client.request(.GET, uri, .{
-            .extra_headers = extra.items,
+            .headers = .{
+                .authorization = if (self.api_key.len > 0) .{ .override = auth } else .omit,
+            },
+            .extra_headers = &.{ .{ .name = "Accept", .value = "text/event-stream" } },
             .keep_alive = false,
         }) catch return error.Transport;
         if (request.connection) |conn| conn.closing = true;
@@ -304,16 +318,23 @@ pub const Client = struct {
     /// Errors on a non-2xx status (the body is freed; the status is reported
     /// via the error union). The caller frees the returned body.
     fn doRequest(self: *Client, method: std.http.Method, uri: std.Uri, body: []const u8) ![]u8 {
-        var extra = std.array_list.Managed(std.http.Header).init(self.alloc);
-        defer extra.deinit();
-        if (self.api_key.len > 0) {
-            const auth = try std.fmt.allocPrint(self.alloc, "Bearer {s}", .{self.api_key});
-            defer self.alloc.free(auth);
-            extra.append(.{ .name = "Authorization", .value = auth }) catch return error.OutOfMemory;
-        }
+        // The Authorization header is carried in the built-in `authorization`
+        // field (NOT extra_headers): the extra_headers slice aliases a local
+        // array_list buffer that is corrupted by the time sendBodyComplete
+        // serializes it in ReleaseFast. The built-in field is copied by value.
+        const auth = if (self.api_key.len > 0)
+            try std.fmt.allocPrint(self.alloc, "Bearer {s}", .{self.api_key})
+        else
+            &[_]u8{};
+        defer if (self.api_key.len > 0) self.alloc.free(auth);
+        // Only set Content-Type when there is a body — the llama.cpp router
+        // tries to parse the body as JSON on GET /models when it sees the
+        // header, and returns 400 for an empty body.
         var request = self.client.request(method, uri, .{
-            .headers = .{ .content_type = .{ .override = "application/json" } },
-            .extra_headers = extra.items,
+            .headers = .{
+                .content_type = if (body.len > 0) .{ .override = "application/json" } else .omit,
+                .authorization = if (self.api_key.len > 0) .{ .override = auth } else .omit,
+            },
             .keep_alive = false,
         }) catch return error.Transport;
         if (request.connection) |conn| conn.closing = true;
@@ -727,8 +748,14 @@ fn compareClassified(_: void, a: Classified, b: Classified) bool {
 pub fn parseCatalog(alloc: std.mem.Allocator, json: []const u8) ![]RouterModel {
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
+    // The router wraps the list in {"data":[...],"object":"list"} (OpenAI-style);
+    // a bare array is accepted too for forward-compat.
     const arr = switch (parsed.value) {
         .array => |a| a,
+        .object => |o| switch (o.get("data") orelse return error.BadJson) {
+            .array => |a| a,
+            else => return error.BadJson,
+        },
         else => return error.BadJson,
     };
     var out = std.array_list.Managed(RouterModel).init(alloc);
@@ -1262,7 +1289,6 @@ pub const HfClient = struct {
         const url = std.fmt.allocPrint(self.alloc, "{s}{s}", .{ self.base_url, path }) catch return error.OutOfMemory;
         defer self.alloc.free(url);
         const uri = std.Uri.parse(url) catch return error.UriParse;
-        defer self.alloc.free(uri.data);
         var extra = std.array_list.Managed(std.http.Header).init(self.alloc);
         defer extra.deinit();
         if (self.token.len > 0) {
@@ -1552,6 +1578,29 @@ test "parseCatalog parses a GET /models array" {
     try std.testing.expectEqual(@as(usize, 4096), contextWindowOf(&catalog[1], null));
     // reasoning detected from chat_template
     try std.testing.expect(catalog[1].chat_template != null and std.mem.indexOf(u8, catalog[1].chat_template.?, "enable_thinking") != null);
+}
+
+test "parseCatalog unwraps the router's {data:[...]} envelope" {
+    const a = std.testing.allocator;
+    // The real llama-server --router returns the OpenAI-style envelope, not a
+    // bare array (GET /models on llama.cpp 0.6.0).
+    const json =
+        \\{
+        \\  "data": [
+        \\    {"id":"Qwen3.5-4B-Q4_K_M","source":"models_dir","status":{"value":"unloaded","args":["--model","/tmp/x.gguf"]},"architecture":{"input_modalities":["text"],"output_modalities":["text"]}}
+        \\  ],
+        \\  "object": "list"
+        \\}
+    ;
+    const catalog = try parseCatalog(a, json);
+    defer {
+        for (catalog) |*m| m.deinit(a);
+        a.free(catalog);
+    }
+    try std.testing.expectEqual(@as(usize, 1), catalog.len);
+    try std.testing.expectEqualStrings("Qwen3.5-4B-Q4_K_M", catalog[0].id);
+    try std.testing.expectEqualStrings("models_dir", catalog[0].source orelse "");
+    try std.testing.expectEqualStrings("unloaded", catalog[0].status_value orelse "");
 }
 
 test "formatBytes matches pi client.js" {

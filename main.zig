@@ -10,6 +10,7 @@ const config = @import("src/core/config.zig");
 const agent = @import("src/core/agent.zig");
 const ai = @import("src/ai/openai.zig");
 const aiprovider = @import("src/ai/provider.zig");
+const llama = @import("src/ai/llama.zig");
 const stream_guard = @import("src/ai/stream_guard.zig");
 const tools = @import("src/tools/registry.zig");
 const selfinstall = @import("src/tools/selfinstall.zig");
@@ -1989,6 +1990,42 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const home_dir = home_dir_early;
+
+    // ---- llama.cpp router models (C3, pi extensions/llama/index.js) ----
+    // When a llama.cpp server is configured (auth.json env.LLAMA_BASE_URL or
+    // the LLAMA_BASE_URL env var), fetch its catalog in the background and
+    // inject the selectable chat models into cfg.models so /model lists them
+    // alongside the built-in catalog. The models are added once the catalog
+    // arrives (pi syncCatalog); a dead server is a no-op (pi keeps the
+    // built-in catalog and /llama reports the connection error).
+    if (config.llamaAuth(alloc, io, cfg.base_dir, init.minimal.environ) catch null) |la| {
+        const su = alloc.dupe(u8, la.server_url) catch null;
+        if (su) |s| {
+            var client = llama.Client.init(alloc, io, s, la.api_key) catch null;
+            if (client) |*c| {
+                defer c.deinit();
+                defer alloc.free(s);
+                s:
+                {
+                    const catalog = c.list() catch break :s;
+                    defer llama.freeCatalog(catalog, alloc);
+                    const autoload = blk: {
+                        const p = c.props(null) catch break :blk false;
+                        break :blk p.models_autoload == true;
+                    };
+                    const sel = llama.selectableEntries(alloc, catalog, autoload) catch break :s;
+                    defer alloc.free(sel);
+                    const inf = llama.inferenceUrl(alloc, s) catch break :s;
+                    defer alloc.free(inf);
+                    for (sel) |e| {
+                        if (!llama.isChatModel(e.model)) continue;
+                        const m = llama.toConfigModel(alloc, e.model, inf, null) catch continue;
+                        cfg.models.append(m) catch {};
+                    }
+                }
+            }
+        }
+    }
 
     if (list_models) {
         std.debug.print("models ({s}):\n", .{cfg.base_dir});

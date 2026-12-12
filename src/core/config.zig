@@ -1070,10 +1070,10 @@ pub fn llamaAuth(alloc: std.mem.Allocator, io: std.Io, base_dir: []const u8, env
     var server_url: ?[]const u8 = null;
     var api_key: ?[]const u8 = null;
     const data = std.Io.Dir.cwd().readFile(io, path, &buf) catch null;
-    if (data) |d| {
-        if (std.json.parseFromSlice(std.json.Value, alloc, d, .{})) |parsed| {
-            defer parsed.deinit();
-            if (parsed.value == .object) {
+    if (data) |d| blk: {
+        const parsed = std.json.parseFromSlice(std.json.Value, alloc, d, .{}) catch break :blk;
+        defer parsed.deinit();
+        if (parsed.value == .object) {
                 if (parsed.value.object.get("llama.cpp")) |cred| {
                     switch (cred) {
                         .object => |o| {
@@ -1100,7 +1100,6 @@ pub fn llamaAuth(alloc: std.mem.Allocator, io: std.Io, base_dir: []const u8, env
                         else => {},
                     }
                 }
-            }
         }
     }
     // Env fallbacks (pi: credential ?? env.LLAMA_BASE_URL / LLAMA_API_KEY).
