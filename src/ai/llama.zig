@@ -685,6 +685,43 @@ pub fn toChatModels(alloc: std.mem.Allocator, catalog: []const RouterModel, serv
     return out.toOwnedSlice();
 }
 
+/// Whether a router model is selectable in `/model` (pi provider.js
+/// modelIsSelectable): loaded/sleeping always; unloaded only when the router
+/// autoloads (and it hasn't failed).
+pub fn modelIsSelectable(m: *const RouterModel, router_autoload: bool) bool {
+    if (m.statusEq("loaded")) return true;
+    if (m.statusEq("sleeping")) return true;
+    return router_autoload and m.statusEq("unloaded");
+}
+
+/// The selectable entries of a catalog, sorted loaded-first then by rank then
+/// by id (pi provider.js selectableEntries + model-kind.js compareLlamaEntries).
+/// The returned array is owned by the caller (free with `alloc.free`).
+pub fn selectableEntries(alloc: std.mem.Allocator, catalog: []const RouterModel, router_autoload: bool) ![]Classified {
+    const cls = try classify(alloc, catalog);
+    defer alloc.free(cls);
+    var out = std.array_list.Managed(Classified).init(alloc);
+    defer out.deinit();
+    for (cls) |c| {
+        if (modelIsSelectable(c.model, router_autoload)) {
+            out.append(c) catch return error.OutOfMemory;
+        }
+    }
+    std.sort.pdq(Classified, out.items, {}, compareClassified);
+    return out.toOwnedSlice();
+}
+
+fn compareClassified(_: void, a: Classified, b: Classified) bool {
+    // Loaded first.
+    const a_loaded = isLoaded(a.model);
+    const b_loaded = isLoaded(b.model);
+    if (a_loaded != b_loaded) return a_loaded;
+    const ar = rank(a.kind);
+    const br = rank(b.kind);
+    if (ar != br) return ar < br;
+    return std.mem.lessThan(u8, a.model.id, b.model.id);
+}
+
 /// Parse the `GET /models` JSON array into RouterModels (caller frees each
 /// model with `RouterModel.deinit`).
 pub fn parseCatalog(alloc: std.mem.Allocator, json: []const u8) ![]RouterModel {
@@ -1628,4 +1665,28 @@ test "quantOfFilename extracts trailing quant" {
     try std.testing.expect((try quantOfFilename(a, "model.gguf")) == null);
     try std.testing.expect(isMmproj("mmproj-model-f16.gguf"));
     try std.testing.expect(!isMmproj("model-Q4_K_M.gguf"));
+}
+
+test "modelIsSelectable / selectableEntries sort loaded-first then rank" {
+    const a = std.testing.allocator;
+    const loaded = RouterModel{ .id = "z-loaded", .source = "cache", .status_value = "loaded" };
+    const unloaded = RouterModel{ .id = "a-unloaded", .source = "cache", .status_value = "unloaded" };
+    const sleeping = RouterModel{ .id = "b-sleep", .source = "preset", .status_value = "sleeping" };
+    const catalog = [_]RouterModel{ unloaded, loaded, sleeping };
+    // Without autoload: only loaded + sleeping are selectable. Both are
+    // "loaded" (pi llamaModelIsLoaded includes sleeping), so they tie and sort
+    // by rank: sleeping (preset rank 0) before loaded (cache rank 1).
+    const sel1 = try selectableEntries(a, &catalog, false);
+    defer a.free(sel1);
+    try std.testing.expectEqual(@as(usize, 2), sel1.len);
+    try std.testing.expectEqualStrings("b-sleep", sel1[0].model.id); // preset rank 0
+    try std.testing.expectEqualStrings("z-loaded", sel1[1].model.id); // cache rank 1
+    // With autoload: unloaded too. loaded/sleeping first (b-sleep rank0,
+    // z-loaded rank1), then the unloaded a-unloaded.
+    const sel2 = try selectableEntries(a, &catalog, true);
+    defer a.free(sel2);
+    try std.testing.expectEqual(@as(usize, 3), sel2.len);
+    try std.testing.expectEqualStrings("b-sleep", sel2[0].model.id);
+    try std.testing.expectEqualStrings("z-loaded", sel2[1].model.id);
+    try std.testing.expectEqualStrings("a-unloaded", sel2[2].model.id);
 }
