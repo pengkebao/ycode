@@ -1236,6 +1236,42 @@ pub const Store = struct {
         self.appendLine(id, self.leaf_id, .compaction, line.items) catch {};
     }
 
+    /// Record an out-of-band usage entry (pi v3: type "usage", written by
+    /// `pi.appendUsage()` in extensions, e.g. subagent runs). `usage_json` is
+    /// the raw usage object (pi Usage shape, cost optional).
+    pub fn recordUsage(self: *Store, kind: []const u8, provider: []const u8, model: []const u8, usage_json: []const u8, note: ?[]const u8) void {
+        const id = genEntryId(self.alloc, self.io);
+        defer self.alloc.free(id);
+        var ts_buf: [40]u8 = undefined;
+        const iso = formatIso(nowMs(self.io), &ts_buf);
+        var line = std.array_list.Managed(u8).init(self.alloc);
+        defer line.deinit();
+        appendFmt(&line, self.alloc, "{{\"type\":\"usage\",\"id\":\"{s}\",\"parentId\":", .{id}) catch return;
+        if (self.leaf_id) |l| {
+            writeJsonStr(&line, l) catch return;
+        } else {
+            line.appendSlice("null") catch return;
+        }
+        line.appendSlice(",\"timestamp\":") catch return;
+        writeJsonStr(&line, iso) catch return;
+        line.appendSlice(",\"kind\":") catch return;
+        writeJsonStr(&line, kind) catch return;
+        line.appendSlice(",\"provider\":") catch return;
+        writeJsonStr(&line, provider) catch return;
+        line.appendSlice(",\"model\":") catch return;
+        writeJsonStr(&line, model) catch return;
+        line.appendSlice(",\"usage\":") catch return;
+        line.appendSlice(usage_json) catch return;
+        if (note) |n| {
+            if (n.len > 0) {
+                line.appendSlice(",\"note\":") catch return;
+                writeJsonStr(&line, n) catch return;
+            }
+        }
+        line.appendSlice("}\n") catch return;
+        self.appendLine(id, self.leaf_id, .other, line.items) catch {};
+    }
+
     /// Record a thinking level change (pi v3: type "thinking_level_change").
     /// Persist a turn failure (pi persists agent errors as custom entries so
     /// they survive restarts and show inline on replay).
@@ -2057,6 +2093,18 @@ pub const Store = struct {
                     else => continue,
                 };
                 if (o.get("usage")) |uv| foldUsage(&stats, uv);
+                continue;
+            }
+            // pi appendUsage entries (type "usage", e.g. subagent runs):
+            // their usage folds into the session token/cost totals.
+            if (e.kind == .other and std.mem.indexOf(u8, e.line, "\"type\":\"usage\"") != null) {
+                var up = std.json.parseFromSlice(std.json.Value, alloc, e.line, .{}) catch continue;
+                defer up.deinit();
+                const uo = switch (up.value) {
+                    .object => |x| x,
+                    else => continue,
+                };
+                if (uo.get("usage")) |uv| foldUsage(&stats, uv);
                 continue;
             }
             if (e.kind != .message) continue;

@@ -46,6 +46,60 @@ int zpi_ext_cmd_count_get(void) { return zpi_ext_cmd_count; }
 /* The `pi` object under construction (set once before the factory runs). */
 static JSValue zpi_ext_pi = JS_UNDEFINED;
 
+static JSValue zpi_ext_throw(JSContext *ctx, const char *msg);
+static JSValue zpi_ext_make_ctxobj(JSContext *ctx);
+
+/* ---- Zig callbacks (Q3C: pi.appendUsage, ctx.ui.notify) ------------------ */
+typedef void (*zpi_ext_string_cb)(void *udata, const char *json);
+static zpi_ext_string_cb zpi_ext_append_usage_cb = 0;
+static void *zpi_ext_append_usage_udata = 0;
+static zpi_ext_string_cb zpi_ext_notify_cb = 0;
+static void *zpi_ext_notify_udata = 0;
+
+void zpi_ext_set_append_usage(zpi_ext_string_cb cb, void *udata) {
+    zpi_ext_append_usage_cb = cb;
+    zpi_ext_append_usage_udata = udata;
+}
+
+void zpi_ext_set_ui_notify(zpi_ext_string_cb cb, void *udata) {
+    zpi_ext_notify_cb = cb;
+    zpi_ext_notify_udata = udata;
+}
+
+/* ---- pi.appendUsage(record) ---------------------------------------------- */
+/* record = { kind, provider, model, usage, note? }. Serialized to JSON and
+ * handed to the Zig callback (session store writes a type:"usage" entry). */
+JSValue zpi_ext_append_usage_fn(JSContext *ctx, JSValueConst this_val, int argc,
+                                JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1) return zpi_ext_throw(ctx, "pi.appendUsage(record) needs a record");
+    if (!zpi_ext_append_usage_cb) return JS_UNDEFINED; /* no session: no-op */
+    JSValue j = JS_JSONStringify(ctx, argv[0], 0, 0);
+    if (JS_IsException(j)) return JS_EXCEPTION;
+    const char *s = JS_ToCString(ctx, j);
+    JS_FreeValue(ctx, j);
+    if (s) {
+        zpi_ext_append_usage_cb(zpi_ext_append_usage_udata, s);
+        JS_FreeCString(ctx, s);
+    }
+    return JS_UNDEFINED;
+}
+
+/* ---- ctx.ui.notify(text) -------------------------------------------------- */
+/* Non-blocking note rendered by the TUI (zpi_ext_notify_cb). */
+JSValue zpi_ext_ui_notify_fn(JSContext *ctx, JSValueConst this_val, int argc,
+                             JSValueConst *argv) {
+    (void)this_val;
+    if (argc < 1) return JS_UNDEFINED;
+    if (!zpi_ext_notify_cb) return JS_UNDEFINED;
+    const char *s = JS_ToCString(ctx, argv[0]);
+    if (s) {
+        zpi_ext_notify_cb(zpi_ext_notify_udata, s);
+        JS_FreeCString(ctx, s);
+    }
+    return JS_UNDEFINED;
+}
+
 static JSValue zpi_ext_throw(JSContext *ctx, const char *msg) {
     JSValue err = JS_NewError(ctx);
     JSValue m = JS_NewString(ctx, msg ? msg : "extension error");
@@ -210,8 +264,7 @@ JSValue zpi_ext_invoke_handler(JSContext *ctx, int handler_index,
                                  event_json ? strlen(event_json) : 0, "<event>");
     if (JS_IsException(event)) return JS_EXCEPTION;
     /* Minimal ctx: hasUI=false in Q3A (no interactive UI yet). */
-    JSValue ctxobj = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, ctxobj, "hasUI", JS_NewBool(ctx, 0)); /* steals */
+    JSValue ctxobj = zpi_ext_make_ctxobj(ctx);
     JSValueConst argv[2] = { event, ctxobj };
     JSValue ret = JS_Call(ctx, zpi_ext_handlers[handler_index], JS_UNDEFINED, 2, argv);
     JS_FreeValue(ctx, event);
@@ -229,8 +282,7 @@ JSValue zpi_ext_run_command(JSContext *ctx, int cmd_index, const char *args_json
     JSValue args = JS_ParseJSON(ctx, args_json ? args_json : "null",
                                 args_json ? strlen(args_json) : 0, "<args>");
     if (JS_IsException(args)) return JS_EXCEPTION;
-    JSValue ctxobj = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, ctxobj, "hasUI", JS_NewBool(ctx, 0)); /* steals */
+    JSValue ctxobj = zpi_ext_make_ctxobj(ctx);
     JSValueConst argv[2] = { args, ctxobj };
     JSValue ret = JS_Call(ctx, zpi_ext_cmd_handlers[cmd_index], JS_UNDEFINED, 2, argv);
     JS_FreeValue(ctx, args);
@@ -249,8 +301,7 @@ JSValue zpi_ext_run_tool(JSContext *ctx, int tool_index, const char *args_json) 
     JSValue params = JS_ParseJSON(ctx, args_json ? args_json : "null",
                                   args_json ? strlen(args_json) : 0, "<args>");
     if (JS_IsException(params)) return JS_EXCEPTION;
-    JSValue ctxobj = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, ctxobj, "hasUI", JS_NewBool(ctx, 0)); /* steals */
+    JSValue ctxobj = zpi_ext_make_ctxobj(ctx);
     JSValueConst argv[5] = {
         JS_NewString(ctx, "ext"), /* toolCallId */
         params,
@@ -263,6 +314,18 @@ JSValue zpi_ext_run_tool(JSContext *ctx, int tool_index, const char *args_json) 
     JS_FreeValue(ctx, params);
     JS_FreeValue(ctx, ctxobj);
     return ret;
+}
+
+/* Build the second-arg ctx object: { hasUI, ui: { notify } }. hasUI is true
+ * when a Zig notify callback is registered (Q3C). */
+JSValue zpi_ext_make_ctxobj(JSContext *ctx) {
+    JSValue ctxobj = JS_NewObject(ctx);
+    JSValue ui = JS_NewObject(ctx);
+    JSValue notify = zpi_ext_new_cfunction(ctx, zpi_ext_ui_notify_fn, "notify", 1);
+    JS_SetPropertyStr(ctx, ui, "notify", notify); /* steals */
+    JS_SetPropertyStr(ctx, ctxobj, "ui", ui);     /* steals ui */
+    JS_SetPropertyStr(ctx, ctxobj, "hasUI", JS_NewBool(ctx, zpi_ext_notify_cb != 0)); /* steals */
+    return ctxobj;
 }
 
 /* ---- teardown: free owned JS values -------------------------------------- */
@@ -290,9 +353,11 @@ JSValue zpi_ext_build_pi(JSContext *ctx) {
     JSValue on = zpi_ext_new_cfunction(ctx, zpi_ext_on_fn, "on", 2);
     JSValue rt = zpi_ext_new_cfunction(ctx, zpi_ext_register_tool_fn, "registerTool", 1);
     JSValue rc = zpi_ext_new_cfunction(ctx, zpi_ext_register_command_fn, "registerCommand", 2);
-    JS_SetPropertyStr(ctx, pi, "on", on);             /* steals */
-    JS_SetPropertyStr(ctx, pi, "registerTool", rt);   /* steals */
+    JSValue au = zpi_ext_new_cfunction(ctx, zpi_ext_append_usage_fn, "appendUsage", 1);
+    JS_SetPropertyStr(ctx, pi, "on", on);              /* steals */
+    JS_SetPropertyStr(ctx, pi, "registerTool", rt);    /* steals */
     JS_SetPropertyStr(ctx, pi, "registerCommand", rc); /* steals */
+    JS_SetPropertyStr(ctx, pi, "appendUsage", au);     /* steals */
     zpi_ext_pi = pi;
     return pi;
 }

@@ -184,6 +184,18 @@ pub const Registry = struct {
         return false;
     }
 
+    /// Remove a single tool by exact name (used by /reload to drop extension
+    /// tools before re-registration). Returns true if it was present.
+    pub fn remove(self: *Registry, name: []const u8) bool {
+        for (self.tools.items, 0..) |t, i| {
+            if (std.mem.eql(u8, t.name, name)) {
+                _ = self.tools.swapRemove(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// Remove the tools whose names match any pattern (exact or `*` wildcard).
     /// pi never registers excluded tools, so MCP tools filtered out by
     /// `--exclude-tools` are dropped from the registry entirely.

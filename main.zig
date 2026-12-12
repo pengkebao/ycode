@@ -530,6 +530,132 @@ const TrustReloadCtx = struct {
     bus: *events.Bus,
 };
 
+/// /reload extension hot-reload hook (Q3C). The TUI calls this during
+/// reloadResources; it swaps the global extension state and returns the new
+/// tool count (or -1 when there is no extension state to reload).
+fn extReloadCb(ctx_ptr: *anyopaque, t: *tui.TUI) i64 {
+    _ = ctx_ptr;
+    _ = t;
+    return reloadExtensions();
+}
+
+/// Session-store handle for extension callbacks (set once in the TUI path
+/// before the extension callbacks are wired; read at call time).
+var ext_store_ptr: ?*ss.Store = null;
+
+/// pi.appendUsage(record) C callback (Q3C). `json` is the serialized
+/// UsageRecord: { kind, provider, model, usage, note? }. Writes a
+/// type:"usage" session entry (pi session-manager.appendUsage).
+fn extAppendUsageCb(udata: ?*anyopaque, json: [*:0]const u8) callconv(.c) void {
+    _ = udata;
+    const st = ext_store_ptr orelse return;
+    const slice = std.mem.span(json);
+    const parsed = std.json.parseFromSlice(std.json.Value, std.heap.c_allocator, slice, .{}) catch return;
+    defer parsed.deinit();
+    const o = switch (parsed.value) {
+        .object => |x| x,
+        else => return,
+    };
+    const kind = extJsonStrField(o, "kind");
+    const prov = extJsonStrField(o, "provider");
+    const mid = extJsonStrField(o, "model");
+    const note = extJsonStrField(o, "note");
+    const usage = switch (o.get("usage") orelse return) {
+        .object => |u| u,
+        else => return,
+    };
+    // Re-serialize the usage object (c_allocator-backed parse keeps it alive
+    // until deinit, which runs after this call).
+    var ub = std.ArrayListUnmanaged(u8).empty;
+    defer ub.deinit(std.heap.c_allocator);
+    appendJsonValue(&ub, std.heap.c_allocator, .{ .object = usage }) catch return;
+    st.recordUsage(kind orelse "extension", prov orelse "", mid orelse "", ub.items, note);
+}
+
+/// ctx.ui.notify(text) C callback (Q3C): renders a dim one-line note in the
+/// TUI scrollback (pi renders these as transient status text).
+fn extUiNotifyCb(udata: ?*anyopaque, text: [*:0]const u8) callconv(.c) void {
+    const t: *tui.TUI = @ptrCast(@alignCast(udata orelse return));
+    const slice = std.mem.span(text);
+    t.addMessage(slice);
+}
+
+fn extJsonStrField(o: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    return switch (o.get(key) orelse return null) {
+        .string => |s| s,
+        else => null,
+    };
+}
+
+fn appendJsonValue(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, v: std.json.Value) !void {
+    switch (v) {
+        .object => |o| {
+            try out.append(alloc, '{');
+            var first = true;
+            for (o.keys()) |k| {
+                if (!first) try out.append(alloc, ',');
+                first = false;
+                try writeJsonStrTo(out, alloc, k);
+                try out.append(alloc, ':');
+                try appendJsonValue(out, alloc, o.get(k).?);
+            }
+            try out.append(alloc, '}');
+        },
+        .array => |a| {
+            try out.append(alloc, '[');
+            for (a.items, 0..) |e, i| {
+                if (i > 0) try out.append(alloc, ',');
+                try appendJsonValue(out, alloc, e);
+            }
+            try out.append(alloc, ']');
+        },
+        .string => |s| try writeJsonStrTo(out, alloc, s),
+        .integer => |n| {
+            const s = std.fmt.allocPrint(alloc, "{d}", .{n}) catch return error.OutOfMemory;
+            defer alloc.free(s);
+            try out.appendSlice(alloc, s);
+        },
+        .float => |n| {
+            if (std.math.isNan(n) or std.math.isInf(n)) {
+                try out.appendSlice(alloc, "null");
+            } else {
+                const s = std.fmt.allocPrint(alloc, "{d}", .{n}) catch return error.OutOfMemory;
+                defer alloc.free(s);
+                try out.appendSlice(alloc, s);
+            }
+        },
+        .number_string => |n| try out.appendSlice(alloc, n),
+        .bool => |b| try out.appendSlice(alloc, if (b) "true" else "false"),
+        .null => try out.appendSlice(alloc, "null"),
+    }
+}
+
+fn writeJsonStrTo(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, s: []const u8) !void {
+    try out.append(alloc, '"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try out.appendSlice(alloc, "\\\""),
+            0x5C => try out.appendSlice(alloc, "\\\\"),
+            '\n' => try out.appendSlice(alloc, "\\n"),
+            '\r' => try out.appendSlice(alloc, "\\r"),
+            '\t' => try out.appendSlice(alloc, "\\t"),
+            0x08 => try out.appendSlice(alloc, "\\b"),
+            0x0c => try out.appendSlice(alloc, "\\f"),
+            else => {
+                if (c < 0x20) {
+                    const hex = "0123456789abcdef";
+                    try out.appendSlice(alloc, "\\u00");
+                    try out.append(alloc, hex[c / 16]);
+                    try out.append(alloc, hex[c % 16]);
+                } else {
+                    try out.append(alloc, c);
+                }
+            },
+        }
+    }
+    try out.append(alloc, '"');
+}
+
 fn trustReloadCb(ctx_ptr: *anyopaque, t: *tui.TUI, trusted: bool) void {
     const ctx: *TrustReloadCtx = @ptrCast(@alignCast(ctx_ptr));
     const alloc = ctx.alloc;
@@ -731,26 +857,39 @@ fn jsonStr(alloc: std.mem.Allocator, s: []const u8) ![]u8 {
 
 /// Discover and load JS extensions (pi alignment, Q3). Scans
 /// `$PI_CODING_AGENT_DIR/extensions/` (global) and `.pi/extensions/`
-/// (project-local) for `.js` files, loads each into a single QuickJS
-/// runtime, registers their `registerTool` tools into `registry`, and adds
-/// an event listener that dispatches bus events to `pi.on` handlers.
+/// (project-local, only when the project is trusted) for `.js` files, plus
+/// any explicit `-e`/`--extension` paths (which load even under
+/// `--no-extensions`), loads each into a single QuickJS runtime, registers
+/// their `registerTool` tools into `registry`, and adds an event listener
+/// that dispatches bus events to `pi.on` handlers.
 /// Non-fatal: a broken extension is reported and skipped.
 /// Returns the loaded runtime (owned by the caller, must `deinit` +
 /// `ext.setGlobal(null)`), or null if none loaded.
-fn loadExtensions(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, registry: *tools.Registry, bus: *events.Bus, config_dir: []const u8) !?*ext.Runtime {
-    // Candidate directories: global then project.
+fn loadExtensions(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, registry: *tools.Registry, bus: *events.Bus, config_dir: []const u8, explicit_paths: []const []const u8, no_extensions: bool, project_trusted: bool) !?*ExtState {
+    // Candidate directories: global then project (project-local entries load
+    // only after the project is trusted, pi docs/extensions.md).
     const global_dir = std.fmt.allocPrint(alloc, "{s}/extensions", .{config_dir}) catch return null;
     errdefer alloc.free(global_dir);
     const proj_dir = std.fmt.allocPrint(alloc, "{s}/.pi/extensions", .{cwd}) catch return null;
     errdefer alloc.free(proj_dir);
 
-    // Collect .js files from both dirs (project overrides global by name).
+    // Collect .js files: explicit -e paths first (always honored), then the
+    // discovered dirs (skipped entirely under --no-extensions).
     var files = std.array_list.Managed([]const u8).init(alloc);
     errdefer files.deinit();
-    var seen_names = std.array_list.Managed([]const u8).init(alloc);
-    errdefer seen_names.deinit();
-    const dir_arr = [_][]const u8{ global_dir, proj_dir };
-    for (dir_arr) |dir| {
+    for (explicit_paths) |p| {
+        const path = std.fs.path.join(alloc, &.{ p }) catch continue;
+        errdefer alloc.free(path);
+        try files.append(path);
+    }
+    if (!no_extensions) {
+        var seen_names = std.array_list.Managed([]const u8).init(alloc);
+        errdefer seen_names.deinit();
+        var dirs = std.array_list.Managed([]const u8).init(alloc);
+        errdefer dirs.deinit();
+        try dirs.append(global_dir);
+        if (project_trusted) try dirs.append(proj_dir);
+        for (dirs.items) |dir| {
         var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch continue;
         defer d.close(io);
         var it = d.iterateAssumeFirstIteration();
@@ -769,7 +908,7 @@ fn loadExtensions(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, registr
             errdefer alloc.free(path);
             try files.append(path);
         }
-    }
+    }}
     if (files.items.len == 0) return null;
 
     const rt_ptr = try alloc.create(ext.Runtime);
@@ -780,6 +919,20 @@ fn loadExtensions(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, registr
     };
     const rt = rt_ptr;
     errdefer rt.deinit();
+    const st = try alloc.create(ExtState);
+    errdefer alloc.destroy(st);
+    st.* = .{
+        .alloc = alloc,
+        .io = io,
+        .rt = rt,
+        .listener = undefined,
+        .registry = registry,
+        .cwd = cwd,
+        .config_dir = config_dir,
+        .explicit_paths = explicit_paths,
+        .no_extensions = no_extensions,
+        .project_trusted = project_trusted,
+    };
     for (files.items) |path| {
         const data = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 20)) catch {
             std.debug.print("[ext] cannot read {s}\n", .{path});
@@ -802,13 +955,77 @@ fn loadExtensions(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, registr
     // Dispatch bus events to extension handlers. The listener is heap-allocated
     // so it outlives this function (the bus holds its pointer for the process);
     // the caller must `alloc.destroy` it.
-    const ext_listener = try alloc.create(ExtListener);
-    errdefer alloc.destroy(ext_listener);
+    const ext_listener = alloc.create(ExtListener) catch {
+        rt.deinit();
+        alloc.destroy(rt);
+        alloc.destroy(st);
+        return null;
+    };
     ext_listener.* = .{ .cwd = cwd };
-    try bus.add(events.Listener{ .ctx = ext_listener, .onEvent = ExtListener.onEvent });
+    st.listener = ext_listener;
+    bus.add(events.Listener{ .ctx = ext_listener, .onEvent = ExtListener.onEvent }) catch {
+        alloc.destroy(ext_listener);
+        rt.deinit();
+        alloc.destroy(rt);
+        alloc.destroy(st);
+        return null;
+    };
 
     ext.setGlobal(rt);
-    return rt;
+    return st;
+}
+
+/// Global extension state (single-process; mirrors mcp.Manager.setGlobal).
+/// `extStateGlobal` is the heap-allocated state or null; /reload swaps it.
+pub const ExtState = struct {
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    rt: *ext.Runtime,
+    listener: *ExtListener,
+    registry: *tools.Registry,
+    cwd: []const u8,
+    config_dir: []const u8,
+    explicit_paths: []const []const u8,
+    no_extensions: bool,
+    project_trusted: bool,
+
+    pub fn deinit(self: *ExtState) void {
+        ext.setGlobal(null);
+        self.rt.deinit();
+        self.alloc.destroy(self.rt);
+        self.alloc.destroy(self.listener);
+    }
+};
+
+var extStateGlobal: ?*ExtState = null;
+
+pub fn extState() ?*ExtState {
+    return extStateGlobal;
+}
+
+/// /reload hot-reload (Q3C): drop the current runtime's tools + bus listener,
+/// re-scan the extension dirs, and re-register. Returns the number of tools
+/// now registered, or -1 if the reload failed (old state kept).
+fn reloadExtensions() i64 {
+    const st = extStateGlobal orelse return -1;
+    // Unload the old runtime: remove extension tools (identified by their
+    // executor fn) and the bus listener, then deinit.
+    for (st.registry.tools.items) |*t| {
+        if (t.execute == executeExtTool) _ = st.registry.remove(t.name);
+    }
+    if (events.getGlobal()) |bus| _ = bus.remove(@ptrCast(st.listener));
+    const trusted = st.project_trusted;
+    st.deinit();
+    const fresh = loadExtensions(st.alloc, st.io, st.cwd, st.registry, events.getGlobal() orelse return -1, st.config_dir, st.explicit_paths, st.no_extensions, trusted) catch return -1;
+    if (fresh) |f| {
+        extStateGlobal = f;
+        var n: i64 = 0;
+        for (f.registry.tools.items) |*t| {
+            if (t.execute == executeExtTool) n += 1;
+        }
+        return n;
+    }
+    return 0;
 }
 
 /// Registry Tool executor for extension tools (Q3). Looks up the global
@@ -1197,6 +1414,9 @@ fn printUsage() void {
         \\  --system-prompt <text>  replace the system prompt
         \\  --no-context-files      skip AGENTS.md / CLAUDE.md injection
         \\  --no-mcp                skip MCP servers
+        \\  -e, --extension <path>  load a JS extension file (repeatable)
+        \\  -ne, --no-extensions    disable extension discovery (pi)
+        \\                          (-e paths still load)
         \\  --cwd <dir>             working directory
         \\
         \\Other
@@ -1333,6 +1553,12 @@ pub fn main(init: std.process.Init) !void {
     var no_context_files = false;
     var quiet_flag = false;
     var verbose_flag = false;
+    // pi resource flags: -e/--extension <path> (repeatable),
+    // -ne/--no-extensions (disables discovered extensions; explicit -e paths
+    // still load).
+    var extension_paths = std.array_list.Managed([]const u8).init(alloc);
+    defer extension_paths.deinit();
+    var no_extensions = false;
     // System prompt (Phase D5)
     var append_system_prompt: ?[]const u8 = null;
     var system_prompt_override: ?[]const u8 = null;
@@ -1429,6 +1655,11 @@ pub fn main(init: std.process.Init) !void {
             no_builtin_tools = true;
         } else if (std.mem.eql(u8, arg, "--no-mcp")) {
             no_mcp = true;
+        } else if (std.mem.eql(u8, arg, "-ne") or std.mem.eql(u8, arg, "--no-extensions")) {
+            no_extensions = true;
+        } else if (std.mem.eql(u8, arg, "-e") or std.mem.eql(u8, arg, "--extension")) {
+            if (i + 1 < argv.items.len) extension_paths.append(argv.items[i + 1]) catch {};
+            i += 1;
         } else if (std.mem.eql(u8, arg, "--no-context-files")) {
             no_context_files = true;
         } else if (std.mem.eql(u8, arg, "--quiet")) {
@@ -2137,13 +2368,13 @@ pub fn main(init: std.process.Init) !void {
 
     // ---- Q3: JS extensions (pi alignment) ----
     // Load .js extensions from $PI_CODING_AGENT_DIR/extensions/ and
-    // .pi/extensions/, register their tools, and dispatch bus events to their
-    // handlers. Non-fatal.
-    const ext_rt = loadExtensions(alloc, io, cwd_abs, &registry, &ev_bus, cfg.base_dir) catch null;
-    defer if (ext_rt) |rt| {
-        ext.setGlobal(null);
-        rt.deinit();
-        alloc.destroy(rt);
+    // .pi/extensions/ (trusted projects only) plus any -e paths, register
+    // their tools, and dispatch bus events to their handlers. Non-fatal.
+    // -ne/--no-extensions disables discovery (explicit -e paths still load).
+    extStateGlobal = loadExtensions(alloc, io, cwd_abs, &registry, &ev_bus, cfg.base_dir, extension_paths.items, no_extensions, project_trusted) catch null;
+    defer if (extStateGlobal) |st| {
+        st.deinit();
+        extStateGlobal = null;
     };
 
     // Command tools (Phase I1): register each declared shell command.
@@ -2639,6 +2870,14 @@ pub fn main(init: std.process.Init) !void {
             t.trust_reload_fn = &trustReloadCb;
             t.beginTrustPrompt(cwd_abs, trust_saved_decision, false);
         }
+        // Q3C: /reload re-runs the extension loader (pi /reload semantics).
+        t.ext_reload_ctx = null;
+        t.ext_reload_fn = &extReloadCb;
+        // Q3C: extension callbacks into the session store + TUI. The C
+        // strings are valid for the duration of the call; addMessage copies.
+        ext_store_ptr = session.store;
+        ext.setAppendUsageCallback(&extAppendUsageCb, null);
+        ext.setUiNotifyCallback(&extUiNotifyCb, @ptrCast(&t));
         // Persisted history → visible transcript (pi: renderInitialMessages
         // runs whenever the session has messages — continue/resume/--session).
         t.replaySession();

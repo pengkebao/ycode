@@ -29,6 +29,7 @@ const sse = @import("../ai/sse.zig");
 const skills = @import("../core/skills.zig");
 const sp = @import("../core/system_prompt.zig");
 const mcp = @import("../core/mcp.zig");
+const extmod = @import("../js/extension.zig");
 const ansi = @import("ansi.zig");
 const theme = @import("theme.zig");
 const spinner = @import("spinner.zig");
@@ -1029,6 +1030,11 @@ pub const TUI = struct {
     /// trust decision (project mcp connect + tool registration).
     trust_reload_ctx: ?*anyopaque = null,
     trust_reload_fn: ?*const fn (ctx: *anyopaque, t: *TUI, trusted: bool) void = null,
+    /// main-provided extension hot-reload hook (/reload, Q3C). Returns the
+    /// number of extension tools re-registered, or -1 if there is no
+    /// extension state / the reload failed.
+    ext_reload_ctx: ?*anyopaque = null,
+    ext_reload_fn: ?*const fn (ctx: *anyopaque, t: *TUI) i64 = null,
     /// main-provided per-iteration tick (MCP background-connect completion:
     /// register the tools the moment the handshake thread finishes, without
     /// having blocked the first frame on it). Runs on the main thread, once
@@ -1079,6 +1085,22 @@ pub const TUI = struct {
                 self.alloc.free(name);
                 self.alloc.free(desc);
             };
+        }
+        // Q3C: extension-registered commands (pi registerCommand) appear in
+        // the `/` menu like built-ins.
+        if (extmod.getGlobal()) |rt| {
+            for (rt.commands.items) |c| {
+                const name = std.fmt.allocPrint(self.alloc, "/{s}", .{c.name}) catch continue;
+                const desc: []const u8 = if (c.description.len > 0) c.description else "extension command";
+                const desc_dup = self.alloc.dupe(u8, desc) catch {
+                    self.alloc.free(name);
+                    continue;
+                };
+                self.slash_extras.append(self.alloc, .{ .name = name, .desc = desc_dup }) catch {
+                    self.alloc.free(name);
+                    self.alloc.free(desc_dup);
+                };
+            }
         }
         var skills_result = skills.discover(self.alloc, self.io, agent_dir, self.cwd_abs, self.home_dir, self.project_trusted) catch return;
         defer skills_result.deinit(self.alloc);
@@ -9816,6 +9838,14 @@ pub const TUI = struct {
             if (!s.disable_model_invocation) visible += 1;
         }
         self.note("Reloaded resources: {d} skill(s) advertised in the system prompt.", .{visible});
+        // Q3C: hot-reload JS extensions (pi /reload re-runs the extension
+        // loader) when main wired the hook.
+        if (self.ext_reload_fn) |f| {
+            if (self.ext_reload_ctx) |ctx| {
+                const n = f(ctx, self);
+                if (n >= 0) self.note("Extensions reloaded: {d} tool(s) registered.", .{n});
+            }
+        }
         // Templates and skills may have changed on disk: refresh the dynamic
         // `/` menu entries (pi rebuilds the autocomplete provider).
         self.refreshSlashExtras();
@@ -11664,10 +11694,71 @@ pub const TUI = struct {
             return false;
         }
 
+        // Q3C: extension-registered commands (pi registerCommand). The
+        // handler's return value is JSON; a string (or an object with a
+        // content array of text blocks, pi's tool shape) becomes a note.
+        if (extmod.getGlobal()) |rt| {
+            const bare = if (word[0] == '/') word[1..] else word;
+            for (rt.commands.items) |c| {
+                if (!std.mem.eql(u8, c.name, bare)) continue;
+                const args_json = std.fmt.allocPrint(self.alloc, "\"{s}\"", .{arg}) catch return false;
+                defer self.alloc.free(args_json);
+                const out = rt.runCommand(c.index, args_json) orelse {
+                    self.note("extension command /{s} failed", .{bare});
+                    self.redraw();
+                    return false;
+                };
+                defer self.alloc.free(out);
+                self.noteOwned(extCommandText(self.alloc, out) orelse "(no output)");
+                self.redraw();
+                return false;
+            }
+        }
+
         // pi: an unrecognized slash command is sent as a normal message
         // (the clipboard paste flow inserts /tmp paths that start with "/").
         self.submitText(cmd);
         return false;
+    }
+
+    /// Unwrap an extension command's JSON result into displayable text: a
+    /// JSON string, or an object with a `content` array of `{text}` blocks
+    /// (pi's tool result shape). Caller frees the returned string.
+    fn extCommandText(alloc: std.mem.Allocator, json: []const u8) ?[]u8 {
+        const parsed = std.json.parseFromSlice(std.json.Value, alloc, json, .{}) catch return null;
+        defer parsed.deinit();
+        switch (parsed.value) {
+            .string => |s| return alloc.dupe(u8, s) catch null,
+            .object => |o| {
+                switch (o.get("content") orelse return null) {
+                    .array => |arr| {
+                        var out = std.ArrayListUnmanaged(u8).empty;
+                        defer out.deinit(alloc);
+                        for (arr.items) |e| {
+                            switch (e) {
+                                .object => |eo| {
+                                    switch (eo.get("text") orelse continue) {
+                                        .string => |s| {
+                                            if (out.items.len > 0) out.append(alloc, '\n') catch return null;
+                                            out.appendSlice(alloc, s) catch return null;
+                                        },
+                                        else => {},
+                                    }
+                                },
+                                .string => |s| {
+                                    if (out.items.len > 0) out.append(alloc, '\n') catch return null;
+                                    out.appendSlice(alloc, s) catch return null;
+                                },
+                                else => {},
+                            }
+                        }
+                        return out.toOwnedSlice(alloc) catch null;
+                    },
+                    else => return null,
+                }
+            },
+            else => return null,
+        }
     }
 
     /// Add an owned one-line note to the scrollback, then free it.

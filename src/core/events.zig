@@ -59,6 +59,19 @@ pub const Bus = struct {
         try self.listeners.append(self.alloc, listener);
     }
 
+    /// Remove the first listener with the given ctx pointer (used by
+    /// /reload to swap out a stale extension listener). Returns true if a
+    /// listener was removed.
+    pub fn remove(self: *Bus, ctx: *anyopaque) bool {
+        for (self.listeners.items, 0..) |l, i| {
+            if (l.ctx == ctx) {
+                _ = self.listeners.swapRemove(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// Emit an observe-only event (return value is always null).
     pub fn emit(self: *Bus, event: Event) void {
         _ = self.emitBlocking(event);

@@ -58,6 +58,11 @@ extern "c" fn zpi_ext_tool_get(i: c_int, name: *[*c]u8, desc: *[*c]u8, params: *
 extern "c" fn zpi_ext_cmd_get(i: c_int, name: *[*c]u8, desc: *[*c]u8) c_int;
 extern "c" fn zpi_ext_free_c(p: ?*anyopaque) void;
 
+// Q3C Zig callbacks (C string is valid only for the duration of the call).
+pub const ExtStringCallback = ?*const fn (udata: ?*anyopaque, json: [*:0]const u8) callconv(.c) void;
+extern "c" fn zpi_ext_set_append_usage(cb: ExtStringCallback, udata: ?*anyopaque) void;
+extern "c" fn zpi_ext_set_ui_notify(cb: ExtStringCallback, udata: ?*anyopaque) void;
+
 const JS_EVAL_TYPE_GLOBAL: c_int = 0;
 
 pub const Error = error{
@@ -468,6 +473,19 @@ pub fn getGlobal() ?*Runtime {
     return g;
 }
 
+/// Wire the `pi.appendUsage(record)` callback (C serializes the record to
+/// JSON; the Zig side writes a type:"usage" session entry). Pass null to
+/// detach (appendUsage becomes a no-op).
+pub fn setAppendUsageCallback(cb: ExtStringCallback, udata: ?*anyopaque) void {
+    zpi_ext_set_append_usage(cb, udata);
+}
+
+/// Wire the `ctx.ui.notify(text)` callback (C passes the raw string). Pass
+/// null to detach (notify becomes a no-op and hasUI reads false).
+pub fn setUiNotifyCallback(cb: ExtStringCallback, udata: ?*anyopaque) void {
+    zpi_ext_set_ui_notify(cb, udata);
+}
+
 // ---- tests ----------------------------------------------------------------
 
 test "extension: registerTool + runTool" {
@@ -570,6 +588,52 @@ test "extension: async factory registration completes" {
     rt.loadModule(src, "async.js");
     try testing.expectEqual(@as(usize, 1), rt.tools.items.len);
     try testing.expectEqualStrings("later", rt.tools.items[0].name);
+}
+
+var q3c_usage_seen = std.ArrayListUnmanaged(u8).empty;
+var q3c_notify_seen = std.ArrayListUnmanaged(u8).empty;
+
+fn q3cUsageCb(udata: ?*anyopaque, json: [*:0]const u8) callconv(.c) void {
+    const l: *std.ArrayListUnmanaged(u8) = @ptrCast(@alignCast(udata orelse return));
+    l.appendSlice(testing.allocator, std.mem.span(json)) catch {};
+}
+
+fn q3cNotifyCb(udata: ?*anyopaque, text: [*:0]const u8) callconv(.c) void {
+    const l: *std.ArrayListUnmanaged(u8) = @ptrCast(@alignCast(udata orelse return));
+    l.appendSlice(testing.allocator, std.mem.span(text)) catch {};
+}
+
+test "extension: pi.appendUsage + ctx.ui.notify callbacks (Q3C)" {
+    var rt = try Runtime.init(testing.allocator);
+    defer rt.deinit();
+    setAppendUsageCallback(q3cUsageCb, @ptrCast(&q3c_usage_seen));
+    defer setAppendUsageCallback(null, null);
+    setUiNotifyCallback(q3cNotifyCb, @ptrCast(&q3c_notify_seen));
+    defer setUiNotifyCallback(null, null);
+    const src =
+        \\export default function (pi) {
+        \\  pi.registerTool({
+        \\    name: "track",
+        \\    description: "records usage",
+        \\    parameters: { type: "object" },
+        \\    execute: async (id, params, signal, onUpdate, ctx) => {
+        \\      if (ctx && ctx.ui) ctx.ui.notify("hello notify");
+        \\      pi.appendUsage({ kind: "subagent", provider: "p", model: "m", usage: { input: 3, output: 4 } });
+        \\      return { content: [{ type: "text", text: "done" }] };
+        \\    },
+        \\  });
+        \\}
+    ;
+    rt.loadModule(src, "track.js");
+    const out = rt.runTool(0, "{}") orelse return error.NoResult;
+    defer testing.allocator.free(out);
+    // notify fired with the raw string.
+    try testing.expect(std.mem.indexOf(u8, q3c_notify_seen.items, "hello notify") != null);
+    // appendUsage fired with the serialized record (usage object present).
+    try testing.expect(std.mem.indexOf(u8, q3c_usage_seen.items, "\"kind\":\"subagent\"") != null);
+    try testing.expect(std.mem.indexOf(u8, q3c_usage_seen.items, "\"input\":3") != null);
+    q3c_usage_seen.deinit(testing.allocator);
+    q3c_notify_seen.deinit(testing.allocator);
 }
 
 test "extension: broken module is non-fatal" {
