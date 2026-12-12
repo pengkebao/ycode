@@ -29,6 +29,138 @@ const Model = config.Config.Model;
 pub const PROVIDER_ID = "llama.cpp";
 pub const DEFAULT_SERVER_URL = "http://127.0.0.1:9931";
 
+/// The llama.cpp router HTTP client (pi extensions/llama/client.js). Talks to
+/// a `llama-server --router` instance: `GET /models` lists models with their
+/// status; `POST /models/load` / `/models/unload` manage residency. Download
+/// + SSE progress are deferred (they need a long-lived SSE stream).
+pub const Client = struct {
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    server_url: []u8, // normalized (no trailing slash / /v1)
+    api_key: []const u8,
+    client: std.http.Client,
+
+    pub fn init(alloc: std.mem.Allocator, io: std.Io, server_url: []const u8, api_key: []const u8) !Client {
+        return .{
+            .alloc = alloc,
+            .io = io,
+            .server_url = try normalizeServerUrl(alloc, server_url),
+            .api_key = api_key,
+            .client = .{ .allocator = alloc, .io = io },
+        };
+    }
+
+    pub fn deinit(self: *Client) void {
+        std.http.Client.deinit(&self.client);
+        self.alloc.free(self.server_url);
+    }
+
+    /// The absolute URL for a router path (e.g. "/models"). The caller frees
+    /// the returned string.
+    pub fn url(self: *const Client, path: []const u8) ![]u8 {
+        return std.fmt.allocPrint(self.alloc, "{s}{s}", .{ self.server_url, path });
+    }
+
+    /// `GET /models` → the router catalog (parseCatalog). The caller frees the
+    /// catalog with `freeCatalog`.
+    pub fn list(self: *Client) ![]RouterModel {
+        const uri = try std.Uri.parse(try self.url("/models"));
+        defer self.alloc.free(uri.data);
+        const body = try self.doRequest(.GET, uri, "");
+        defer self.alloc.free(body);
+        const catalog = try parseCatalog(self.alloc, body);
+        return catalog;
+    }
+
+    /// `POST /models/load` with `{"model": id}`.
+    pub fn load(self: *Client, model_id: []const u8) !void {
+        const uri = try std.Uri.parse(try self.url("/models/load"));
+        defer self.alloc.free(uri.data);
+        var buf: [1024]u8 = undefined;
+        const body = jsonModelBody(&buf, model_id);
+        _ = try self.doRequest(.POST, uri, body);
+    }
+
+    /// `POST /models/unload` with `{"model": id}`.
+    pub fn unload(self: *Client, model_id: []const u8) !void {
+        const uri = try std.Uri.parse(try self.url("/models/unload"));
+        defer self.alloc.free(uri.data);
+        var buf: [1024]u8 = undefined;
+        const body = jsonModelBody(&buf, model_id);
+        _ = try self.doRequest(.POST, uri, body);
+    }
+
+    /// Send a request and return the full response body (drained into memory).
+    /// Errors on a non-2xx status (the body is freed; the status is reported
+    /// via the error union). The caller frees the returned body.
+    fn doRequest(self: *Client, method: std.http.Method, uri: std.Uri, body: []const u8) ![]u8 {
+        var extra = std.array_list.Managed(std.http.Header).init(self.alloc);
+        defer extra.deinit();
+        if (self.api_key.len > 0) {
+            const auth = try std.fmt.allocPrint(self.alloc, "Bearer {s}", .{self.api_key});
+            defer self.alloc.free(auth);
+            extra.append(.{ .name = "Authorization", .value = auth }) catch return error.OutOfMemory;
+        }
+        var request = self.client.request(method, uri, .{
+            .headers = .{ .content_type = .{ .override = "application/json" } },
+            .extra_headers = extra.items,
+            .keep_alive = false,
+        }) catch return error.Transport;
+        if (request.connection) |conn| conn.closing = true;
+        defer request.deinit();
+        request.sendBodyComplete(@constCast(body)) catch return error.Transport;
+        var response = request.receiveHead(&[_]u8{}) catch return error.Transport;
+        var rbuf: [8192]u8 = undefined;
+        var reader = response.reader(&rbuf);
+        var out = std.array_list.Managed(u8).init(self.alloc);
+        defer out.deinit();
+        var ebuf: [8192]u8 = undefined;
+        while (true) {
+            const n = reader.readSliceShort(&ebuf) catch return error.Transport;
+            if (n == 0) break;
+            out.appendSlice(ebuf[0..n]) catch return error.OutOfMemory;
+        }
+        const status = @as(u16, @intFromEnum(response.head.status));
+        if (status < 200 or status >= 300) {
+            const msg = out.toOwnedSlice() catch &[_]u8{};
+            self.alloc.free(msg);
+            return error.HttpStatus;
+        }
+        return out.toOwnedSlice() catch return error.OutOfMemory;
+    }
+};
+
+/// Free a catalog produced by `parseCatalog` (each model's strings + the
+/// array).
+pub fn freeCatalog(catalog: []const RouterModel, alloc: std.mem.Allocator) void {
+    for (catalog) |*m| m.deinit(alloc);
+    alloc.free(catalog);
+}
+
+/// JSON-encode `{"model":"<id>"}` for the load/unload endpoints into `buf`
+/// (a caller-owned buffer that outlives the request). Model ids are repo:tag /
+/// file names (no quotes/backslashes in practice), but the two are escaped to
+/// be safe. Returns the used prefix of `buf`.
+fn jsonModelBody(buf: []u8, model_id: []const u8) []const u8 {
+    var i: usize = 0;
+    buf[i] = '{'; i += 1;
+    const key = "\"model\":\"";
+    @memcpy(buf[i .. i + key.len], key);
+    i += key.len;
+    for (model_id) |c| {
+        if (c == '"' or c == '\\') {
+            if (i + 2 >= buf.len) break;
+            buf[i] = '\\'; buf[i + 1] = c; i += 2;
+        } else {
+            if (i + 1 >= buf.len) break;
+            buf[i] = c; i += 1;
+        }
+    }
+    buf[i] = '"'; i += 1;
+    buf[i] = '}'; i += 1;
+    return buf[0..i];
+}
+
 /// A single entry from the llama.cpp router's `GET /models`. Only the fields
 /// the catalog mapping needs are parsed; the rest are ignored. String fields
 /// are null when the server omitted them.
@@ -386,6 +518,28 @@ fn jsonStrArray(alloc: std.mem.Allocator, v: ?std.json.Value) ![]const []const u
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+test "jsonModelBody encodes {model:id}" {
+    var buf: [64]u8 = undefined;
+    const b1 = jsonModelBody(&buf, "org/m:q4");
+    try std.testing.expectEqualStrings("{\"model\":\"org/m:q4\"}", b1);
+    const b2 = jsonModelBody(&buf, "a\"b\\c");
+    try std.testing.expectEqualStrings("{\"model\":\"a\\\"b\\\\c\"}", b2);
+}
+
+test "Client.url builds the router path" {
+    const a = std.testing.allocator;
+    var c = Client{
+        .alloc = a,
+        .io = undefined,
+        .server_url = @constCast("http://127.0.0.1:9931"),
+        .api_key = "",
+        .client = undefined,
+    };
+    const u = try c.url("/models");
+    defer a.free(u);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9931/models", u);
+}
 
 test "normalizeServerUrl strips trailing slash and /v1" {
     const a = std.testing.allocator;
