@@ -224,7 +224,7 @@ pub fn buildCodemodeBlock(alloc: std.mem.Allocator, tools: []const ToolSnippet) 
     if (!has_codemode) return null;
     var out = std.array_list.Managed(u8).init(alloc);
     errdefer out.deinit();
-    try out.appendSlice("Run JavaScript in a sandbox: the input is the raw body of an async function. Tools are `await tools.<name>(args)`; only what you `return` or `text()` comes back to the model, so filter, join and count inside the script. Also: `console.log()`, `exit()`, `store(key, value)`/`load(key)` across calls. Tools scripts can call:");
+    try out.appendSlice("Run JavaScript in a sandbox: the input is the raw body of an async function. Tools are `await tools.<name>(args)`; only what you `return` or `text()` comes back to the model, so filter, join and count inside the script. Also: `console.log()`, `exit()`, `store(key, value)`/`load(key)` across calls, and `await api(...names)` for tool discovery (api() lists every tool; names match case/punctuation-insensitively, so `tools.ECHO` works). Tools scripts can call:");
     for (tools) |t| {
         if (std.mem.eql(u8, t.name, "codemode")) continue;
         try out.appendSlice("\n- ");

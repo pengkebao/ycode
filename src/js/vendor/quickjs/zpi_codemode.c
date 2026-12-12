@@ -26,6 +26,12 @@
 const char *zpi_cm_tool_names[512];
 int zpi_cm_tool_count = 0;
 
+/* api() result, filled by the Zig executor (name "__api__"). */
+#define ZPI_CM_API_MAX 512
+char zpi_cm_api_names[ZPI_CM_API_MAX][128];
+char zpi_cm_api_descs[ZPI_CM_API_MAX][512];
+int zpi_cm_api_count = 0;
+
 /* The Zig executor: (name, args_json, user) -> malloc'd JSON result string,
  * or NULL on error (see zpi_cm_tool_error / zpi_cm_tool_err). Set by the
  * runner before a run. */
@@ -160,6 +166,52 @@ JSValue zpi_cm_tool_fn(JSContext *ctx, JSValueConst this_val, int argc,
     free(result);
     if (JS_IsException(v)) return JS_EXCEPTION;
     return v;
+}
+
+/* Build a JS array of {name, description} objects from the C-side api()
+ * result tables (parallel 2-D char arrays, NUL-terminated rows). */
+JSValue zpi_cm_api_array(JSContext *ctx, int count) {
+    JSValue arr = JS_NewArray(ctx);
+    for (int i = 0; i < count && i < ZPI_CM_API_MAX; i++) {
+        JSValue obj = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, obj, "name", JS_NewString(ctx, zpi_cm_api_names[i]));
+        JS_SetPropertyStr(ctx, obj, "description", JS_NewString(ctx, zpi_cm_api_descs[i]));
+        JS_SetPropertyUint32(ctx, arr, (uint32_t)i, obj); /* steals obj */
+    }
+    return arr;
+}
+
+/* `api(...names)`: discovery. Each string arg names a tool (resolved
+ * case/punctuation-insensitively); with no args it lists every tool. The
+ * Zig executor fills zpi_cm_api_* and this builds a JS array of
+ * {name, description} objects. */
+JSValue zpi_cm_api_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
+    (void)this_val;
+    char *args_dup = 0;
+    const char *args = "[]";
+    if (argc > 0) {
+        JSValue arr = JS_NewArray(ctx);
+        for (int i = 0; i < argc; i++) JS_SetPropertyUint32(ctx, arr, (uint32_t)i, JS_DupValue(ctx, argv[i]));
+        JSValue j = JS_JSONStringify(ctx, arr, 0, 0);
+        JS_FreeValue(ctx, arr);
+        if (!JS_IsException(j)) {
+            const char *js = JS_ToCString(ctx, j);
+            if (js) {
+                args_dup = (char *)malloc(strlen(js) + 1);
+                if (args_dup) { strcpy(args_dup, js); args = args_dup; }
+                JS_FreeCString(ctx, js);
+            }
+            JS_FreeValue(ctx, j);
+        }
+    }
+    void *user = JS_GetContextOpaque(ctx);
+    zpi_cm_tool_clear_error();
+    zpi_cm_api_count = 0;
+    if (zpi_cm_executor) zpi_cm_executor("__api__", args, user);
+    free(args_dup);
+    if (zpi_cm_tool_error)
+        return zpi_cm_throw(ctx, zpi_cm_tool_err);
+    return zpi_cm_api_array(ctx, zpi_cm_api_count);
 }
 
 /* `text(value)`: append a text item. */

@@ -52,6 +52,10 @@ extern "c" fn zpi_cm_image_fn(ctx: ?*JSContext, this_val: JSValue, argc: c_int, 
 extern "c" fn zpi_cm_exit_fn(ctx: ?*JSContext, this_val: JSValue, argc: c_int, argv: ?*JSValue) JSValue;
 extern "c" fn zpi_cm_store_fn(ctx: ?*JSContext, this_val: JSValue, argc: c_int, argv: ?*JSValue) JSValue;
 extern "c" fn zpi_cm_load_fn(ctx: ?*JSContext, this_val: JSValue, argc: c_int, argv: ?*JSValue) JSValue;
+extern "c" fn zpi_cm_api_fn(ctx: ?*JSContext, this_val: JSValue, argc: c_int, argv: ?*JSValue) JSValue;
+extern "c" var zpi_cm_api_names: [512][128]u8;
+extern "c" var zpi_cm_api_descs: [512][512]u8;
+extern "c" var zpi_cm_api_count: c_int;
 // Case/punctuation-insensitive tool fallback (JS Proxy get-trap target).
 // For unknown properties, records the raw name and returns a JS function
 // (args) => Promise<result> that executes the tool after a normalized
@@ -250,6 +254,7 @@ pub const Sandbox = struct {
             "exit",
             "store",
             "load",
+            "api",
         };
         for (helpers) |h| {
             const cfn = zpi_cm_new_cfunction(ctx, self.helperPtr(h), @as([*:0]const u8, @ptrCast(h.ptr)), 1);
@@ -292,6 +297,7 @@ pub const Sandbox = struct {
         if (std.mem.eql(u8, name, "image")) return &zpi_cm_image_fn;
         if (std.mem.eql(u8, name, "exit")) return &zpi_cm_exit_fn;
         if (std.mem.eql(u8, name, "store")) return &zpi_cm_store_fn;
+        if (std.mem.eql(u8, name, "api")) return &zpi_cm_api_fn;
         return &zpi_cm_load_fn;
     }
 
@@ -304,6 +310,23 @@ pub const Sandbox = struct {
         zpi_cm_tool_clear_error();
         const nm = cstr(name);
         const a = cstr(args_json);
+        // Discovery: `api(...)` is routed here as a pseudo-tool. Args are a
+        // JSON array of names (empty = list everything). Answer is a JSON
+        // array of {name, description}.
+        if (std.mem.eql(u8, nm, "__api__")) {
+            apiAnswer(s, a) catch {
+                zpi_cm_tool_set_error("api() failed");
+                return null;
+            };
+            // The C api_fn ignores the returned string (it builds the JS
+            // array from zpi_cm_api_*), but it frees it — hand back a real
+            // C-allocated string.
+            const dummy = std.heap.c_allocator.alloc(u8, 3) catch return null;
+            dummy[0] = '[';
+            dummy[1] = ']';
+            dummy[2] = 0;
+            return @ptrCast(dummy);
+        }
         // Exact match first (fast path).
         var idx: usize = 0;
         while (idx < s.tools.items.len) : (idx += 1) {
@@ -530,6 +553,77 @@ pub const Sandbox = struct {
         return out;
     }
 };
+
+/// `api(...)` discovery: fill the C-side result arrays (zpi_cm_api_*) with
+/// matching tools. `args_json` is a JSON array of requested names (empty =
+/// list everything). Names resolve case/punctuation-insensitively; unknown
+/// names are skipped.
+fn apiAnswer(s: *Sandbox, args_json: []const u8) !void {
+    const alloc = s.alloc;
+    // Parse the requested names.
+    var names = std.ArrayListUnmanaged([]const u8).empty;
+    defer {
+        for (names.items) |n| alloc.free(n);
+        names.deinit(alloc);
+    }
+    if (std.mem.indexOfScalar(u8, args_json, '[') != null) {
+        const parsed = std.json.parseFromSlice(std.json.Value, alloc, args_json, .{}) catch {
+            return;
+        };
+        defer parsed.deinit();
+        switch (parsed.value) {
+            .array => |arr| for (arr.items) |item| switch (item) {
+                .string => |str| names.append(alloc, alloc.dupe(u8, str) catch return) catch return,
+                else => {},
+            },
+            else => {},
+        }
+    }
+
+    var count: u32 = 0;
+    if (names.items.len == 0) {
+        for (s.tools.items) |t| {
+            count = pushApiEntry(t, count);
+        }
+    } else {
+        for (names.items) |want| {
+            const norm_want = normalizeToolName(alloc, want) catch return;
+            var i: usize = 0;
+            while (i < s.tools.items.len) : (i += 1) {
+                const t = s.tools.items[i];
+                var match = std.mem.eql(u8, t.name, want);
+                if (!match) {
+                    const norm_t = normalizeToolName(alloc, t.name) catch {
+                        alloc.free(norm_want);
+                        return;
+                    };
+                    match = std.mem.eql(u8, norm_t, norm_want);
+                    alloc.free(norm_t);
+                }
+                if (match) {
+                    count = pushApiEntry(t, count);
+                    break; // first match only
+                }
+            }
+            alloc.free(norm_want);
+        }
+    }
+    zpi_cm_api_count = @intCast(count);
+}
+
+/// Copy one tool into the C-side api() result arrays; returns the new count.
+fn pushApiEntry(t: Tool, count: u32) u32 {
+    if (count >= 512) return count;
+    const nb = zpi_cm_api_names[count][0..127];
+    const db = zpi_cm_api_descs[count][0..511];
+    const nl = @min(t.name.len, nb.len);
+    @memcpy(nb[0..nl], t.name[0..nl]);
+    nb[nl] = 0;
+    const dl = @min(t.description.len, db.len);
+    @memcpy(db[0..dl], t.description[0..dl]);
+    db[dl] = 0;
+    return count + 1;
+}
 
 fn cstr(p: [*:0]const u8) []const u8 {
     var len: usize = 0;
@@ -777,6 +871,42 @@ test "codemode: async tool calls" {
     defer s.freeResult(&r);
     try testing.expect(r.ok);
     try testing.expectEqualStrings("\"AB\"", r.ret.?);
+}
+
+test "codemode: api() lists all tools" {
+    var s = try makeSandbox(testing.allocator);
+    defer s.deinit();
+    const r = try s.run("const list = await api(); return list.length;", 0, "{}");
+    defer s.freeResult(&r);
+    try testing.expect(r.ok);
+    try testing.expectEqualStrings("1", r.ret.?); // only `echo` registered
+}
+
+test "codemode: api(name) returns description" {
+    var s = try makeSandbox(testing.allocator);
+    defer s.deinit();
+    const r = try s.run("const d = await api(\"echo\"); return d[0].description;", 0, "{}");
+    defer s.freeResult(&r);
+    try testing.expect(r.ok);
+    try testing.expectEqualStrings("\"echoes its args\"", r.ret.?);
+}
+
+test "codemode: api() resolves case-insensitively" {
+    var s = try makeSandbox(testing.allocator);
+    defer s.deinit();
+    const r = try s.run("const d = await api(\"ECHO\"); return d[0].name;", 0, "{}");
+    defer s.freeResult(&r);
+    try testing.expect(r.ok);
+    try testing.expectEqualStrings("\"echo\"", r.ret.?);
+}
+
+test "codemode: api(unknown) returns empty" {
+    var s = try makeSandbox(testing.allocator);
+    defer s.deinit();
+    const r = try s.run("const d = await api(\"nope\"); return d.length;", 0, "{}");
+    defer s.freeResult(&r);
+    try testing.expect(r.ok);
+    try testing.expectEqualStrings("0", r.ret.?);
 }
 
 test "codemode: timeout interrupts a busy loop" {

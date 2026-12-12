@@ -20,7 +20,7 @@ const MAX_TIMEOUT_MS: u64 = 600_000;
 
 pub const params = "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"description\":\"JavaScript script body. You may call other tools as tools.<name>(args) and get their result back. Use return or text() to produce output.\"},\"timeout\":{\"type\":\"number\",\"description\":\"Wall-clock timeout in milliseconds (default 60000, max 600000)\"}},\"required\":[\"code\"]}";
 
-pub const description = "Execute a JavaScript script that can call other tools. Inside the script, tools.<name>(args) invokes a tool and returns its result. Available globals: tools (object of tool functions), text(value) (append to output), exit() (stop), store(k,v)/load(k) (per-session scratch), console.log. Return a value or call text() to produce output. Use for multi-tool orchestration, data transformation, and batch operations.";
+pub const description = "Execute a JavaScript script that can call other tools. Inside the script, tools.<name>(args) invokes a tool and returns its result. Available globals: tools (object of tool functions), text(value) (append to output), exit() (stop), store(k,v)/load(k) (per-session scratch), console.log, and api(...names) (tool discovery: api() lists every tool with its description, api(\"name\") shows one, names match case/punctuation-insensitively). Return a value or call text() to produce output. Use for multi-tool orchestration, data transformation, and batch operations.";
 
 /// Per-run state: the tools a script may call and the context each runs in.
 /// Allocated per codemode call and freed at the end; each cm.Tool's `user`
