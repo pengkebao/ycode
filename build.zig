@@ -285,6 +285,20 @@ pub fn build(b: *std.Build) void {
     const test_llama_step = b.step("test:llama", "Run the llama.cpp router catalog tests");
     test_llama_step.dependOn(&run_llama_tests.step);
 
+    // models.* registry + classifier/image wire tests (Q2 tail): pure Zig.
+    const models_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/test_models.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
+    const models_tests = b.addTest(.{
+        .name = "models",
+        .root_module = models_test_mod,
+    });
+    const run_models_tests = b.addRunArtifact(models_tests);
+    const test_models_step = b.step("test:models", "Run the models.* registry/wire tests");
+    test_models_step.dependOn(&run_models_tests.step);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     const run_step = b.step("run", "Run the app");
