@@ -581,6 +581,15 @@ fn extUiNotifyCb(udata: ?*anyopaque, text: [*:0]const u8) callconv(.c) void {
     t.addMessage(slice);
 }
 
+// Q3D: interactive extension UI (ctx.ui.select/confirm/input/editor). Runs a
+// nested blocking modal on the calling thread (main or the turn watcher) and
+// returns a c-allocator JSON value (null|true|false|"string"); C frees it.
+fn extUiRequestCb(udata: ?*anyopaque, req_json: [*:0]const u8) callconv(.c) [*c]u8 {
+    const t: *tui.TUI = @ptrCast(@alignCast(udata orelse return null));
+    const r = t.uiRequest(std.mem.span(req_json)) orelse return null;
+    return @ptrCast(r);
+}
+
 fn extJsonStrField(o: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     return switch (o.get(key) orelse return null) {
         .string => |s| s,
@@ -2915,6 +2924,7 @@ pub fn main(init: std.process.Init) !void {
         ext_store_ptr = session.store;
         ext.setAppendUsageCallback(&extAppendUsageCb, null);
         ext.setUiNotifyCallback(&extUiNotifyCb, @ptrCast(&t));
+        ext.setUiRequestCallback(&extUiRequestCb, @ptrCast(&t));
         // Persisted history → visible transcript (pi: renderInitialMessages
         // runs whenever the session has messages — continue/resume/--session).
         t.replaySession();

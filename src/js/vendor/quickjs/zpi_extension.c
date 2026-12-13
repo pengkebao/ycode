@@ -66,6 +66,76 @@ void zpi_ext_set_ui_notify(zpi_ext_string_cb cb, void *udata) {
     zpi_ext_notify_udata = udata;
 }
 
+/* ---- Q3D: interactive UI callbacks (ctx.ui.select/confirm/input/editor) ---
+ * The Zig callback runs a nested blocking modal on the thread that is blocked
+ * in the JS eval (main or the turn watcher) and returns a malloc'd JSON value:
+ *   null | true | false | "string".
+ * The C trampoline parses that JSON back into a JSValue. */
+typedef char *(*zpi_ext_ui_request_cb)(void *udata, const char *req_json);
+static zpi_ext_ui_request_cb zpi_ext_ui_request = 0;
+static void *zpi_ext_ui_request_udata = 0;
+
+void zpi_ext_set_ui_request(zpi_ext_ui_request_cb cb, void *udata) {
+    zpi_ext_ui_request = cb;
+    zpi_ext_ui_request_udata = udata;
+}
+
+/* Build a request object from the JS args, hand it to Zig, and parse the
+ * returned JSON value back into a JSValue. `kind` distinguishes the dialog. */
+static JSValue zpi_ext_ui_do_request(JSContext *ctx, const char *kind, int argc,
+                                     JSValueConst *argv, int has_options) {
+    if (!zpi_ext_ui_request) return JS_UNDEFINED; /* no TUI: non-interactive */
+    JSValue req = JS_NewObject(ctx);
+    char kind_buf[16];
+    snprintf(kind_buf, sizeof(kind_buf), "%s", kind);
+    JS_SetPropertyStr(ctx, req, "kind", JS_NewString(ctx, kind_buf)); /* steals */
+    /* title = argv[0] (string). */
+    if (argc >= 1) {
+        JSValue t = JS_ToString(ctx, argv[0]);
+        if (JS_IsException(t)) { JS_FreeValue(ctx, req); return JS_EXCEPTION; }
+        JS_SetPropertyStr(ctx, req, "title", t); /* steals */
+    } else {
+        JS_SetPropertyStr(ctx, req, "title", JS_NewString(ctx, "")); /* steals */
+    }
+    if (has_options && argc >= 2 && JS_IsArray(ctx, argv[1])) {
+        JSValue arr = JS_GetPropertyStr(ctx, argv[1], "length");
+        int n = 0;
+        JS_ToInt32(ctx, &n, arr);
+        JS_FreeValue(ctx, arr);
+        if (n < 0) n = 0;
+        JSValue out = JS_NewArray(ctx);
+        for (int i = 0; i < n && i < 512; i++) {
+            JSValue item = JS_GetPropertyUint32(ctx, argv[1], (uint32_t)i);
+            JSValue s = JS_ToString(ctx, item);
+            JS_FreeValue(ctx, item);
+            if (JS_IsException(s)) { JS_FreeValue(ctx, out); JS_FreeValue(ctx, req); return JS_EXCEPTION; }
+            JS_SetPropertyUint32(ctx, out, (uint32_t)i, s); /* steals */
+        }
+        JS_SetPropertyStr(ctx, req, "options", out); /* steals */
+    }
+    if (argc >= 2 && !has_options) {
+        /* confirm: message; input: placeholder; editor: prefill. */
+        const char *field = (strcmp(kind, "confirm") == 0) ? "message"
+                              : (strcmp(kind, "editor") == 0) ? "prefill" : "placeholder";
+        JSValue p = JS_ToString(ctx, argv[1]);
+        if (JS_IsException(p)) { JS_FreeValue(ctx, req); return JS_EXCEPTION; }
+        JS_SetPropertyStr(ctx, req, field, p); /* steals */
+    }
+    JSValue j = JS_JSONStringify(ctx, req, 0, 0);
+    JS_FreeValue(ctx, req);
+    if (JS_IsException(j)) return JS_EXCEPTION;
+    const char *s = JS_ToCString(ctx, j);
+    JS_FreeValue(ctx, j);
+    if (!s) return JS_UNDEFINED;
+    const char *res_json = zpi_ext_ui_request(zpi_ext_ui_request_udata, s);
+    JS_FreeCString(ctx, s);
+    if (!res_json) return JS_UNDEFINED; /* cancelled / no answer */
+    JSValue res = JS_ParseJSON(ctx, res_json, strlen(res_json), "<ui>");
+    free(res_json); /* Zig allocated it with the c allocator */
+    if (JS_IsException(res)) return JS_EXCEPTION;
+    return res;
+}
+
 /* ---- pi.appendUsage(record) ---------------------------------------------- */
 /* record = { kind, provider, model, usage, note? }. Serialized to JSON and
  * handed to the Zig callback (session store writes a type:"usage" entry). */
@@ -98,6 +168,41 @@ JSValue zpi_ext_ui_notify_fn(JSContext *ctx, JSValueConst this_val, int argc,
         JS_FreeCString(ctx, s);
     }
     return JS_UNDEFINED;
+}
+
+/* ---- ctx.ui.select(title, options) ---------------------------------------
+ * Returns the chosen option string, or undefined when cancelled. */
+JSValue zpi_ext_ui_select_fn(JSContext *ctx, JSValueConst this_val, int argc,
+                             JSValueConst *argv) {
+    (void)this_val;
+    return zpi_ext_ui_do_request(ctx, "select", argc, argv, 1);
+}
+
+/* ---- ctx.ui.confirm(title, message) --------------------------------------
+ * Returns a boolean (Esc = false). */
+JSValue zpi_ext_ui_confirm_fn(JSContext *ctx, JSValueConst this_val, int argc,
+                              JSValueConst *argv) {
+    (void)this_val;
+    JSValue r = zpi_ext_ui_do_request(ctx, "confirm", argc, argv, 0);
+    if (JS_IsUndefined(r)) { JS_FreeValue(ctx, r); return JS_NewBool(ctx, 0); }
+    int b = JS_ToBool(ctx, r);
+    return JS_NewBool(ctx, b > 0);
+}
+
+/* ---- ctx.ui.input(title, placeholder) ------------------------------------
+ * Returns the typed string, or undefined when cancelled. */
+JSValue zpi_ext_ui_input_fn(JSContext *ctx, JSValueConst this_val, int argc,
+                            JSValueConst *argv) {
+    (void)this_val;
+    return zpi_ext_ui_do_request(ctx, "input", argc, argv, 0);
+}
+
+/* ---- ctx.ui.editor(title, prefill) ---------------------------------------
+ * Returns the edited string, or undefined when cancelled. */
+JSValue zpi_ext_ui_editor_fn(JSContext *ctx, JSValueConst this_val, int argc,
+                             JSValueConst *argv) {
+    (void)this_val;
+    return zpi_ext_ui_do_request(ctx, "editor", argc, argv, 0);
 }
 
 static JSValue zpi_ext_throw(JSContext *ctx, const char *msg) {
@@ -322,9 +427,17 @@ JSValue zpi_ext_make_ctxobj(JSContext *ctx) {
     JSValue ctxobj = JS_NewObject(ctx);
     JSValue ui = JS_NewObject(ctx);
     JSValue notify = zpi_ext_new_cfunction(ctx, zpi_ext_ui_notify_fn, "notify", 1);
-    JS_SetPropertyStr(ctx, ui, "notify", notify); /* steals */
+    JSValue select = zpi_ext_new_cfunction(ctx, zpi_ext_ui_select_fn, "select", 2);
+    JSValue confirm = zpi_ext_new_cfunction(ctx, zpi_ext_ui_confirm_fn, "confirm", 2);
+    JSValue input = zpi_ext_new_cfunction(ctx, zpi_ext_ui_input_fn, "input", 2);
+    JSValue editor = zpi_ext_new_cfunction(ctx, zpi_ext_ui_editor_fn, "editor", 2);
+    JS_SetPropertyStr(ctx, ui, "notify", notify);   /* steals */
+    JS_SetPropertyStr(ctx, ui, "select", select);   /* steals */
+    JS_SetPropertyStr(ctx, ui, "confirm", confirm); /* steals */
+    JS_SetPropertyStr(ctx, ui, "input", input);     /* steals */
+    JS_SetPropertyStr(ctx, ui, "editor", editor);   /* steals */
     JS_SetPropertyStr(ctx, ctxobj, "ui", ui);     /* steals ui */
-    JS_SetPropertyStr(ctx, ctxobj, "hasUI", JS_NewBool(ctx, zpi_ext_notify_cb != 0)); /* steals */
+    JS_SetPropertyStr(ctx, ctxobj, "hasUI", JS_NewBool(ctx, zpi_ext_ui_request != 0)); /* steals */
     return ctxobj;
 }
 

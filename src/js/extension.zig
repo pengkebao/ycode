@@ -63,6 +63,12 @@ pub const ExtStringCallback = ?*const fn (udata: ?*anyopaque, json: [*:0]const u
 extern "c" fn zpi_ext_set_append_usage(cb: ExtStringCallback, udata: ?*anyopaque) void;
 extern "c" fn zpi_ext_set_ui_notify(cb: ExtStringCallback, udata: ?*anyopaque) void;
 
+// Q3D interactive UI callback: receives a request JSON string, runs a nested
+// blocking modal, and returns a malloc'd JSON value (null|true|false|"str").
+pub const ExtUiRequestCallback = ?*const fn (udata: ?*anyopaque, req_json: [*:0]const u8) callconv(.c) [*c]u8;
+// (returns a NULL pointer when the user cancels; C frees with free()).
+extern "c" fn zpi_ext_set_ui_request(cb: ExtUiRequestCallback, udata: ?*anyopaque) void;
+
 const JS_EVAL_TYPE_GLOBAL: c_int = 0;
 
 pub const Error = error{
@@ -486,6 +492,14 @@ pub fn setUiNotifyCallback(cb: ExtStringCallback, udata: ?*anyopaque) void {
     zpi_ext_set_ui_notify(cb, udata);
 }
 
+/// Wire the interactive `ctx.ui.select/confirm/input/editor` callbacks (Q3D).
+/// The C trampoline hands a request JSON to `cb`, which runs a nested blocking
+/// modal and returns a malloc'd JSON value (null|true|false|"string"). Pass
+/// null to detach (the dialogs become no-ops and hasUI reads false).
+pub fn setUiRequestCallback(cb: ExtUiRequestCallback, udata: ?*anyopaque) void {
+    zpi_ext_set_ui_request(cb, udata);
+}
+
 // ---- tests ----------------------------------------------------------------
 
 test "extension: registerTool + runTool" {
@@ -634,6 +648,80 @@ test "extension: pi.appendUsage + ctx.ui.notify callbacks (Q3C)" {
     try testing.expect(std.mem.indexOf(u8, q3c_usage_seen.items, "\"input\":3") != null);
     q3c_usage_seen.deinit(testing.allocator);
     q3c_notify_seen.deinit(testing.allocator);
+}
+
+var q3d_req_seen = std.ArrayListUnmanaged(u8).empty;
+
+/// Q3D fake TUI: records the request JSON and answers every dialog with a
+/// fixed value (select/input/editor -> "beta", confirm -> true).
+fn q3dUiRequestCb(udata: ?*anyopaque, req_json: [*:0]const u8) callconv(.c) [*c]u8 {
+    const l: *std.ArrayListUnmanaged(u8) = @ptrCast(@alignCast(udata orelse return null));
+    l.appendSlice(testing.allocator, std.mem.span(req_json)) catch {};
+    l.appendSlice(testing.allocator, "\n---\n") catch {};
+    const res: []const u8 = if (std.mem.indexOf(u8, std.mem.span(req_json), "\"kind\":\"confirm\"") != null) "true" else "\"beta\"";
+    const buf = std.heap.c_allocator.alloc(u8, res.len + 1) catch return null;
+    @memcpy(buf, res);
+    buf[res.len] = 0;
+    return @ptrCast(buf);
+}
+
+test "extension: ctx.ui.select/confirm/input/editor callbacks (Q3D)" {
+    var rt = try Runtime.init(testing.allocator);
+    defer rt.deinit();
+    setUiRequestCallback(q3dUiRequestCb, @ptrCast(&q3d_req_seen));
+    defer setUiRequestCallback(null, null);
+    const src =
+        \\export default function (pi) {
+        \\  pi.registerTool({
+        \\    name: "pick",
+        \\    description: "select",
+        \\    parameters: { type: "object" },
+        \\    execute: async (id, params, signal, onUpdate, ctx) => {
+        \\      const s = await ctx.ui.select("Pick one", ["alpha", "beta", "gamma"]);
+        \\      const c = await ctx.ui.confirm("Continue?", "sure");
+        \\      const i = await ctx.ui.input("Name?", "hint");
+        \\      const e = await ctx.ui.editor("Edit", "prefill");
+        \\      return { content: [{ type: "text", text: s + "|" + c + "|" + i + "|" + e }] };
+        \\    },
+        \\  });
+        \\}
+    ;
+    rt.loadModule(src, "pick.js");
+    const out = rt.runTool(0, "{}") orelse return error.NoResult;
+    defer testing.allocator.free(out);
+    // All four dialogs answered by the fake TUI and round-tripped.
+    try testing.expect(std.mem.indexOf(u8, out, "beta|true|beta|beta") != null);
+    // The request JSONs carried the right kind + options array (exercises the
+    // C-side array construction that used to read garbage).
+    try testing.expect(std.mem.indexOf(u8, q3d_req_seen.items, "\"kind\":\"select\",\"title\":\"Pick one\",\"options\":[\"alpha\",\"beta\",\"gamma\"]") != null);
+    try testing.expect(std.mem.indexOf(u8, q3d_req_seen.items, "\"kind\":\"confirm\",\"title\":\"Continue?\",\"message\":\"sure\"") != null);
+    try testing.expect(std.mem.indexOf(u8, q3d_req_seen.items, "\"kind\":\"input\",\"title\":\"Name?\",\"placeholder\":\"hint\"") != null);
+    try testing.expect(std.mem.indexOf(u8, q3d_req_seen.items, "\"kind\":\"editor\",\"title\":\"Edit\",\"prefill\":\"prefill\"") != null);
+    q3d_req_seen.deinit(testing.allocator);
+}
+
+test "extension: ctx.ui.select without TUI is non-interactive (Q3D)" {
+    var rt = try Runtime.init(testing.allocator);
+    defer rt.deinit();
+    // No callback registered: the dialogs resolve to undefined / false.
+    const src =
+        \\export default function (pi) {
+        \\  pi.registerTool({
+        \\    name: "pick",
+        \\    description: "select",
+        \\    parameters: { type: "object" },
+        \\    execute: async (id, params, signal, onUpdate, ctx) => {
+        \\      const s = await ctx.ui.select("Pick one", ["alpha"]);
+        \\      const c = await ctx.ui.confirm("Continue?", "sure");
+        \\      return { content: [{ type: "text", text: String(s) + "|" + String(c) }] };
+        \\    },
+        \\  });
+        \\}
+    ;
+    rt.loadModule(src, "pick2.js");
+    const out = rt.runTool(0, "{}") orelse return error.NoResult;
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "undefined|false") != null);
 }
 
 test "extension: broken module is non-fatal" {

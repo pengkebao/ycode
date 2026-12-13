@@ -260,7 +260,7 @@ pub const TUI = struct {
     /// leading slash (pi item.value: label may differ, e.g. models show the
     /// id but complete to "provider/id"); empty = use `name`.
     const MenuEntry = struct { name: []const u8, desc: []const u8, model_idx: ?usize = null, value: []const u8 = "" };
-    const MenuMode = enum { hidden, commands, models, settings, files, sessions, tree, forksel, mcp, mcp_server, mcp_tools, mcp_exposure, trust, scoped, model_selector, thinking_selector, themes, login_select, login_key, logout_select, llama };
+    const MenuMode = enum { hidden, commands, models, settings, files, sessions, tree, forksel, mcp, mcp_server, mcp_tools, mcp_exposure, trust, scoped, model_selector, thinking_selector, themes, login_select, login_key, logout_select, llama, ext_ui };
 
     /// /llama sub-state (pi extensions/llama/ui.js LlamaView): the model list,
     /// a progress bar (load/unload/download), an unload confirm, or the
@@ -697,6 +697,26 @@ pub const TUI = struct {
     llama_done_msg: ?[]u8 = null,
     /// Set by the main loop when Esc cancels a running op (worker checks it).
     llama_abort: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    // ---- Q3D: interactive extension UI (ctx.ui.select/confirm/input/editor) ----
+    // Runs as a nested blocking modal on the thread that is blocked in the JS
+    // eval (main or the turn watcher). `ext_ui_active` is atomic: the modal
+    // sets it (release) before it starts mutating/rendering, and the spinner
+    // + main loop load it (acquire) under render_mutex to skip rendering the
+    // ext_ui state while the modal owns it. This closes the first-render race.
+    ext_ui_active: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    ext_ui_kind: enum { select, confirm, input, editor } = .select,
+    ext_ui_title: [256]u8 = undefined,
+    ext_ui_title_len: usize = 0,
+    ext_ui_max_opts: usize = 16,
+    ext_ui_options: [16][256]u8 = undefined,
+    ext_ui_opt_lens: [16]usize = undefined,
+    ext_ui_noptions: usize = 0,
+    ext_ui_sel: usize = 0,
+    ext_ui_input: [512]u8 = undefined,
+    ext_ui_input_len: usize = 0,
+    ext_ui_confirm_msg: [256]u8 = undefined,
+    ext_ui_confirm_len: usize = 0,
     // (llama_abort uses .store/.load — see llamaAbortSet/llamaAbortClear below)
     /// Stateful input reader (batch reassembly + kitty release filtering).
     key_reader: keys.KeyReader = .{},
@@ -1878,6 +1898,11 @@ pub const TUI = struct {
                 }
                 return false;
             },
+            .ext_ui => {
+                // Q3D: the interactive extension UI modal consumes its own
+                // keys in a nested loop; nothing to do here.
+                return false;
+            },
             .files => {
                 self.applyFileCompletion();
                 return false;
@@ -2778,6 +2803,180 @@ pub const TUI = struct {
         self.startLlamaOpId(.download, id);
     }
 
+    // ---- Q3D: interactive extension UI (ctx.ui.select/confirm/input/editor) ----
+    // The C trampoline (zpi_extension.c) hands a request JSON to the TUI; this
+    // runs a nested blocking modal on the calling thread (main or turn watcher —
+    // the only thread free while the JS eval is blocked) and returns a c-
+    // allocator-backed JSON value: null (cancelled) | true | false | "string".
+    pub fn uiRequest(self: *TUI, req_json: []const u8) ?*u8 {
+        const parsed = std.json.parseFromSlice(std.json.Value, self.alloc, req_json, .{}) catch return null;
+        defer parsed.deinit();
+        const v = parsed.value;
+
+        // Title.
+        if (extUiStrField(v, "title")) |t| {
+            const n = @min(t.len, self.ext_ui_title.len);
+            @memcpy(self.ext_ui_title[0..n], t[0..n]);
+            self.ext_ui_title_len = n;
+        } else self.ext_ui_title_len = 0;
+
+        // Kind.
+        const kind = extUiStrField(v, "kind") orelse "select";
+        if (std.mem.eql(u8, kind, "confirm")) {
+            self.ext_ui_kind = .confirm;
+        } else if (std.mem.eql(u8, kind, "input")) {
+            self.ext_ui_kind = .input;
+        } else if (std.mem.eql(u8, kind, "editor")) {
+            self.ext_ui_kind = .editor;
+        } else {
+            self.ext_ui_kind = .select;
+        }
+
+        // Options (select) — fixed-size buffer, no heap (avoids a race with
+        // the spinner thread reading the state under render_mutex).
+        self.ext_ui_noptions = 0;
+        if (v == .object) {
+            const obj = v.object;
+            if (obj.get("options")) |ov| {
+                if (ov == .array) {
+                    const arr = ov.array;
+                    for (arr.items) |item| {
+                        if (self.ext_ui_noptions >= self.ext_ui_max_opts) break;
+                        if (extUiStr(item)) |s| {
+                            const n = @min(s.len, self.ext_ui_options[self.ext_ui_noptions].len);
+                            @memcpy(self.ext_ui_options[self.ext_ui_noptions][0..n], s[0..n]);
+                            self.ext_ui_opt_lens[self.ext_ui_noptions] = n;
+                            self.ext_ui_noptions += 1;
+                        }
+                    }
+                }
+            }
+        }
+        self.ext_ui_sel = 0;
+
+        // Input prefill (editor) / confirm message.
+        self.ext_ui_input_len = 0;
+        if (self.ext_ui_kind == .editor) {
+            if (extUiStrField(v, "prefill")) |p| {
+                const n = @min(p.len, self.ext_ui_input.len);
+                @memcpy(self.ext_ui_input[0..n], p[0..n]);
+                self.ext_ui_input_len = n;
+            }
+        }
+        self.ext_ui_confirm_len = 0;
+        if (self.ext_ui_kind == .confirm) {
+            if (extUiStrField(v, "message")) |m| {
+                const n = @min(m.len, self.ext_ui_confirm_msg.len);
+                @memcpy(self.ext_ui_confirm_msg[0..n], m[0..n]);
+                self.ext_ui_confirm_len = n;
+            }
+        }
+
+        self.ext_ui_active.store(true, .release);
+        self.menu_mode = .ext_ui;
+        self.force_full_repaint = true;
+        self.redraw();
+        defer {
+            self.ext_ui_active.store(false, .release);
+            self.menu_mode = .hidden;
+            self.force_full_repaint = true;
+            self.redraw();
+            self.ext_ui_noptions = 0;
+        }
+
+        // Nested blocking modal loop: consumes key_reader directly. The main
+        // loop is parked in pollInput (or a watcher in watchRead) and does not
+        // touch key_reader while this runs.
+        while (true) {
+            const key = self.key_reader.nextKey() catch return null;
+            switch (self.ext_ui_kind) {
+                .select, .confirm => {
+                    const n = if (self.ext_ui_kind == .confirm) @as(usize, 2) else self.ext_ui_noptions;
+                    if (n == 0) return null;
+                    switch (key) {
+                        .up => self.ext_ui_sel = if (self.ext_ui_sel > 0) self.ext_ui_sel - 1 else n - 1,
+                        .down => self.ext_ui_sel = (self.ext_ui_sel + 1) % n,
+                        .enter => {
+                            if (self.ext_ui_kind == .confirm) {
+                                return cDup(if (self.ext_ui_sel == 0) "true" else "false") catch null;
+                            }
+                            const rv = self.cDupJsonStr(self.ext_ui_options[self.ext_ui_sel][0..self.ext_ui_opt_lens[self.ext_ui_sel]]) catch null;
+                            return rv;
+                        },
+                        .escape => return null,
+                        else => {},
+                    }
+                },
+                .input, .editor => {
+                    switch (key) {
+                        .enter => return self.cDupJsonStr(self.ext_ui_input[0..self.ext_ui_input_len]) catch null,
+                        .escape => return null,
+                        .backspace => {
+                            if (self.ext_ui_input_len > 0) self.ext_ui_input_len -= 1;
+                        },
+                        .char => |ch| {
+                            if (ch.ctrl) {
+                                if (ch.c == 'c') return null; // Ctrl-C cancels
+                            } else if (ch.c >= 0x20 and ch.c < 0x7f and self.ext_ui_input_len < self.ext_ui_input.len) {
+                                self.ext_ui_input[self.ext_ui_input_len] = ch.c;
+                                self.ext_ui_input_len += 1;
+                            }
+                        },
+                        .text => |t| {
+                            for (t.bytes) |b| {
+                                if (b >= 0x20 and b < 0x7f and self.ext_ui_input_len < self.ext_ui_input.len) {
+                                    self.ext_ui_input[self.ext_ui_input_len] = b;
+                                    self.ext_ui_input_len += 1;
+                                }
+                            }
+                        },
+                        else => {},
+                    }
+                },
+            }
+            self.redraw();
+        }
+        unreachable;
+    }
+
+    // c-allocator dupe of a fixed string (C frees with free()).
+    fn cDup(s: []const u8) !*u8 {
+        const buf = std.heap.c_allocator.alloc(u8, s.len + 1) catch return error.OutOfMemory;
+        @memcpy(buf, s);
+        buf[s.len] = 0;
+        return @ptrCast(buf);
+    }
+
+    // Serialize s as a JSON string literal into a c-allocator buffer.
+    fn cDupJsonStr(self: *TUI, s: []const u8) !*u8 {
+        var buf = std.array_list.Managed(u8).init(self.alloc);
+        try buf.append('"');
+        for (s) |ch| {
+            switch (ch) {
+                '"' => try buf.appendSlice("\\\""),
+                '\\' => try buf.appendSlice("\\\\"),
+                '\n' => try buf.appendSlice("\\n"),
+                '\r' => try buf.appendSlice("\\r"),
+                '\t' => try buf.appendSlice("\\t"),
+                else => {
+                    if (ch < 0x20) {
+                        var hex = [4]u8{ 0, 0, 0, 0 };
+                        _ = std.fmt.bufPrint(&hex, "{x:0>4}", .{ch}) catch "0000";
+                        try buf.appendSlice("\\u");
+                        try buf.appendSlice(&hex);
+                    } else try buf.append(ch);
+                },
+            }
+        }
+        try buf.append('"');
+        const out = buf.toOwnedSlice() catch return error.OutOfMemory;
+        const cbuf = std.heap.c_allocator.alloc(u8, out.len + 1) catch return error.OutOfMemory;
+        @memcpy(cbuf, out);
+        cbuf[out.len] = 0;
+        self.alloc.free(out);
+        return @ptrCast(cbuf);
+    }
+
     /// Signal the running op to stop (Esc while busy).
     fn llamaAbortSet(self: *TUI) void {
         self.llama_abort.store(true, .release);
@@ -3016,6 +3215,66 @@ pub const TUI = struct {
             .confirm => 7, // blank/title/msg/blank/yes/no/hint
             .download_input => 4, // blank/title/prompt/hint
         };
+    }
+
+    // Q3D interactive extension UI modal height (pi ctx.ui.*).
+    fn extUiViewHeight(self: *TUI) usize {
+        return switch (self.ext_ui_kind) {
+            .select => 3 + @min(self.ext_ui_noptions, 10) + 2, // blank/title/rows/blank/hint
+            .confirm => 7, // blank/title/msg/blank/yes/no/hint
+            .input, .editor => 5, // blank/title/prompt/blank/hint
+        };
+    }
+
+    /// Render the Q3D interactive extension UI modal (pi ctx.ui.*).
+    fn renderExtUiView(self: *TUI, frame: *std.ArrayListUnmanaged([]u8)) void {
+        const muted = FG_MUTED();
+        const accent = "\x1b[38;2;167;152;215m";
+        const reset = ansi.RESET;
+        frame.append(self.alloc, "") catch return;
+        const title = self.ext_ui_title[0..self.ext_ui_title_len];
+        const kind_tag = switch (self.ext_ui_kind) {
+            .select => "SELECT",
+            .confirm => "CONFIRM",
+            .input => "INPUT",
+            .editor => "EDITOR",
+        };
+        const title_line = std.fmt.allocPrint(self.alloc, "{s}{s}{s}  {s}{s}{s}", .{ accent, kind_tag, reset, muted, title, reset }) catch return;
+        frame.append(self.alloc, title_line) catch return;
+        frame.append(self.alloc, "") catch return;
+        switch (self.ext_ui_kind) {
+            .select => {
+                for (0..self.ext_ui_noptions) |i| {
+                    const marker = if (i == self.ext_ui_sel) "▶ " else "  ";
+                    const col = if (i == self.ext_ui_sel) accent else muted;
+                    const row = std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{ marker, col, self.ext_ui_options[i][0..self.ext_ui_opt_lens[i]] }) catch return;
+                    frame.append(self.alloc, row) catch return;
+                }
+            },
+            .confirm => {
+                if (self.ext_ui_confirm_len > 0) {
+                    const msg = std.fmt.allocPrint(self.alloc, "{s}{s}", .{ muted, self.ext_ui_confirm_msg[0..self.ext_ui_confirm_len] }) catch return;
+                    frame.append(self.alloc, msg) catch return;
+                    frame.append(self.alloc, "") catch return;
+                }
+                const yes = std.fmt.allocPrint(self.alloc, "{s}  Yes", .{ if (self.ext_ui_sel == 0) accent else muted }) catch return;
+                frame.append(self.alloc, yes) catch return;
+                const no = std.fmt.allocPrint(self.alloc, "{s}  No", .{ if (self.ext_ui_sel == 1) accent else muted }) catch return;
+                frame.append(self.alloc, no) catch return;
+            },
+            .input, .editor => {
+                const cur = self.ext_ui_input[0..self.ext_ui_input_len];
+                const prompt = std.fmt.allocPrint(self.alloc, "{s}{s}", .{ accent, cur }) catch return;
+                frame.append(self.alloc, prompt) catch return;
+            },
+        }
+        frame.append(self.alloc, "") catch return;
+        const hint = switch (self.ext_ui_kind) {
+            .select, .confirm => "↑/↓ move · Enter select · Esc cancel",
+            .input, .editor => "type · Enter submit · Esc cancel",
+        };
+        const hint_line = std.fmt.allocPrint(self.alloc, "{s}{s}", .{ muted, hint }) catch return;
+        frame.append(self.alloc, hint_line) catch return;
     }
 
     /// Render the /llama modal into the frame (pi LlamaView.render).
@@ -6057,6 +6316,23 @@ pub const TUI = struct {
         while (pollInput(&buf, 20) != 0) {}
     }
 
+// Q3D: pull a string field out of a parsed JSON object value.
+fn extUiStrField(v: std.json.Value, name: []const u8) ?[]const u8 {
+    if (v == .object) {
+        const obj = v.object;
+        if (obj.get(name)) |val| return extUiStr(val);
+    }
+    return null;
+}
+
+// Q3D: extract a string from a JSON value (null for non-strings).
+fn extUiStr(v: std.json.Value) ?[]const u8 {
+    return switch (v) {
+        .string => |s| s,
+        else => null,
+    };
+}
+
     /// Watcher read: on POSIX the fd-0 termios is VMIN=0/VTIME=1 (100 ms)
     /// for the duration of watchMain, so a plain read times out; on Windows
     /// the console has no termios — poll the input queue ourselves.
@@ -6349,6 +6625,7 @@ pub const TUI = struct {
         const th_h: usize = if (self.menu_mode == .themes) self.themesViewHeight() else 0;
         const sc_h: usize = if (self.menu_mode == .scoped) self.scopedViewHeight() else 0;
         const llama_h: usize = if (self.menu_mode == .llama) self.llamaViewHeight() else 0;
+        const ext_ui_h: usize = if (self.menu_mode == .ext_ui) self.extUiViewHeight() else 0;
         // Login/logout selectors (pi OAuthSelectorComponent): title + search
         // line + list; the key dialog (LoginDialogComponent) shows title +
         // instructions instead.
@@ -6407,7 +6684,7 @@ pub const TUI = struct {
         // messages — “↳ alt+up to edit all queued messages”. Budgeted like
         // the queue rows so the frame never overruns the terminal.
         const q_hint_h: usize = if (live_q_h > 0) 1 else 0;
-        const fixed_bottom = editor_h + 4 + menu_h + count_line + trust_head + trust_foot + settings_h + ms_h + ts_h + th_h + sc_h + llama_h + mcp_h + compact_q_h + live_q_h + q_hint_h + login_h;
+        const fixed_bottom = editor_h + 4 + menu_h + count_line + trust_head + trust_foot + settings_h + ms_h + ts_h + th_h + sc_h + llama_h + mcp_h + compact_q_h + live_q_h + q_hint_h + login_h + ext_ui_h;
         const transcript_h = if (self.height > fixed_bottom) self.height - fixed_bottom else 1;
 
         var frame: std.ArrayListUnmanaged([]u8) = .empty;
@@ -6648,6 +6925,10 @@ pub const TUI = struct {
         // the busy progress bar / unload confirm / download input.
         if (llama_h > 0) {
             self.renderLlamaView(&frame);
+        }
+        // 3.82 Q3D interactive extension UI modal (pi ctx.ui.*).
+        if (ext_ui_h > 0) {
+            self.renderExtUiView(&frame);
         }
         // 3.9 Login/logout views (pi OAuthSelectorComponent +
         // LoginDialogComponent): title/search/list or the key-entry dialog.
@@ -12490,6 +12771,15 @@ pub const TUI = struct {
                 t.render_mutex.unlock(io);
                 break;
             }
+            // Q3D: the interactive extension UI modal owns rendering while it
+            // is open (it runs its own redraw loop on the thread blocked in the
+            // JS eval). The spinner must not also render the ext_ui state —
+            // that races with the modal mutating it. Just sleep and re-check.
+            if (t.ext_ui_active.load(.acquire)) {
+                t.render_mutex.unlock(io);
+                std.Io.sleep(io, std.Io.Duration.fromMilliseconds(22), .real) catch break;
+                continue;
+            }
             const now = ss.nowMs(io);
             if (now - last_glyph_advance >= 80) {
                 t.spinner_frame = (t.spinner_frame + 1) % t.spinner_frames.len;
@@ -12575,6 +12865,17 @@ pub const TUI = struct {
             // While compaction runs the main loop must keep waking to poll
             // compact_done (the worker sets it from its own thread).
             self.key_reader.paste_alloc = self.alloc;
+            // Q3D: an interactive extension UI modal is open on another thread
+            // (the one blocked in the JS eval). It owns key_reader for the
+            // duration — the main loop must not poll it (that would race on
+            // stdin). Just tick the redraw and loop; the modal's defer restores
+            // menu_mode and clears ext_ui_active.
+            if (self.ext_ui_active.load(.acquire)) {
+                // The modal thread renders + owns key_reader; just loop so we
+                // re-check promptly when it closes (its defer clears the flag).
+                std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(20), .real) catch {};
+                continue;
+            }
             // Also poll while a shell call is pending: the `Elapsed X.Xs` row
             // is redrawn from the tick below (pi: a 1 s setInterval calls
             // context.invalidate()). Without this the loop blocked on the
