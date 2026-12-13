@@ -154,7 +154,7 @@ pub const Client = struct {
     /// `GET /models/sse` — open the long-lived SSE stream and pump `data:` JSON
     /// payloads to `onEvent` (pi client.js watch). The caller frees `uri`.
     /// Returns when the stream closes or `abort` is set.
-    pub fn watch(self: *Client, onEvent: *const fn (event: SseEvent, user: ?*anyopaque) void, user: ?*anyopaque, abort: *const Abort) !void {
+    pub fn watch(self: *Client, onEvent: *const fn (event: SseEvent, user: ?*anyopaque) void, user: ?*anyopaque, abort: *Abort) !void {
         const url_str = try self.url("/models/sse");
         defer self.alloc.free(url_str);
         const uri = std.Uri.parse(url_str) catch return error.InvalidUri;
@@ -180,7 +180,7 @@ pub const Client = struct {
         var rbuf: [16384]u8 = undefined;
         var reader = response.reader(&rbuf);
         while (true) {
-            if (abort.read()) break;
+            if (abort.load(.acquire)) break;
             const line = reader.takeDelimiterInclusive('\n') catch {
                 break;
             };
@@ -199,7 +199,7 @@ pub const Client = struct {
     /// returned entry is owned by the caller (free the id string + deinit the
     /// rest, or just free the id when built synthetically). Returns
     /// `error.Cancelled` when `abort` is set.
-    pub fn loadAndWait(self: *Client, model_id: []const u8, onProgress: ?ProgressFn, user: ?*anyopaque, abort: *const Abort) !RouterModel {
+    pub fn loadAndWait(self: *Client, model_id: []const u8, onProgress: ?ProgressFn, user: ?*anyopaque, abort: *Abort) !RouterModel {
         // Watcher thread: a separate http.Client (std's client is not
         // thread-safe) streaming /models/sse and forwarding load progress.
         var watcher_client = std.http.Client{ .allocator = self.alloc, .io = self.io };
@@ -213,13 +213,13 @@ pub const Client = struct {
         };
         var watcher = std.Thread.spawn(.{}, watchThread, .{ &watcher_self, model_id, onProgress, user, abort }) catch return error.ThreadSpawnFailed;
         defer {
-            abort.write(true);
+            abort.store(true, .release);
             watcher.join();
         }
         try self.load(model_id);
         if (onProgress) |cb| cb(Progress{ .message = "Loading model" }, user);
         while (true) {
-            if (abort.read()) return error.Cancelled;
+            if (abort.load(.acquire)) return error.Cancelled;
             const catalog = try self.list();
             defer freeCatalog(catalog, self.alloc);
             var entry: ?*const RouterModel = null;
@@ -233,14 +233,14 @@ pub const Client = struct {
                     return copy;
                 }
             }
-            std.Thread.sleep(std.time.ms * 250);
+            self.io.sleep(std.Io.Duration.fromMilliseconds(250), .real) catch continue;
         }
     }
 
     /// `download` then poll `list` (plus an SSE watcher) until the model stops
     /// being `downloading` (pi client.js downloadAndWait). Returns the fresh
     /// catalog (owned by the caller; free with `freeCatalog`).
-    pub fn downloadAndWait(self: *Client, model_id: []const u8, onProgress: ?ProgressFn, user: ?*anyopaque, abort: *const Abort) ![]RouterModel {
+    pub fn downloadAndWait(self: *Client, model_id: []const u8, onProgress: ?ProgressFn, user: ?*anyopaque, abort: *Abort) ![]RouterModel {
         var watcher_client = std.http.Client{ .allocator = self.alloc, .io = self.io };
         defer watcher_client.deinit();
         var watcher_self = Client{
@@ -252,7 +252,7 @@ pub const Client = struct {
         };
         var watcher = std.Thread.spawn(.{}, watchThread, .{ &watcher_self, model_id, onProgress, user, abort }) catch return error.ThreadSpawnFailed;
         defer {
-            abort.write(true);
+            abort.store(true, .release);
             watcher.join();
         }
         try self.download(model_id);
@@ -260,7 +260,7 @@ pub const Client = struct {
         var saw_downloading = false;
         var polls: u32 = 0;
         while (true) {
-            if (abort.read()) return error.Cancelled;
+            if (abort.load(.acquire)) return error.Cancelled;
             const catalog = try self.list();
             defer freeCatalog(catalog, self.alloc);
             polls += 1;
@@ -273,10 +273,12 @@ pub const Client = struct {
                     saw_downloading = true;
                     if (onProgress) |cb| {
                         if (e.status_progress) |sp| {
-                            if (std.json.parseFromSlice(std.json.Value, self.alloc, sp, .{})) |parsed| {
-                                if (parseDownloadProgress(self.alloc, parsed.value)) |p| {
-                                    cb(p, user);
-                                    p.free(self.alloc);
+                            const parsed = std.json.parseFromSlice(std.json.Value, self.alloc, sp, .{}) catch null;
+                            if (parsed) |p| {
+                                defer p.deinit();
+                                if (parseDownloadProgress(self.alloc, p.value) catch null) |prog| {
+                                    cb(prog, user);
+                                    prog.free(self.alloc);
                                 }
                             }
                         }
@@ -289,7 +291,7 @@ pub const Client = struct {
                 const fresh = try self.list();
                 return fresh;
             }
-            std.Thread.sleep(std.time.ms * 500);
+            self.io.sleep(std.Io.Duration.fromMilliseconds(500), .real) catch continue;
         }
     }
 
@@ -298,7 +300,7 @@ pub const Client = struct {
     pub fn unloadAndWait(self: *Client, model_id: []const u8, abort: *const Abort) !void {
         try self.unload(model_id);
         while (true) {
-            if (abort.read()) return error.Cancelled;
+            if (abort.load(.acquire)) return error.Cancelled;
             const catalog = try self.list();
             defer freeCatalog(catalog, self.alloc);
             var found = false;
@@ -310,7 +312,7 @@ pub const Client = struct {
                 }
             }
             if (!found) return;
-            std.Thread.sleep(std.time.ms * 100);
+            self.io.sleep(std.Io.Duration.fromMilliseconds(100), .real) catch continue;
         }
     }
 
@@ -381,14 +383,14 @@ fn watchEventCb(ev: SseEvent, u: ?*anyopaque) void {
     const evn = ev.event.?;
     if (std.mem.eql(u8, evn, "model_status") or std.mem.eql(u8, evn, "status_change")) {
         if (p.on_progress) |cb| {
-            if (parseLoadProgress(p.self.alloc, ev.data)) |pr| {
+            if (parseLoadProgress(p.self.alloc, ev.data) catch null) |pr| {
                 cb(pr, p.user);
                 pr.free(p.self.alloc);
             }
         }
     } else if (std.mem.eql(u8, evn, "download_progress")) {
         if (p.on_progress) |cb| {
-            if (parseDownloadProgress(p.self.alloc, ev.data)) |pr| {
+            if (parseDownloadProgress(p.self.alloc, ev.data) catch null) |pr| {
                 cb(pr, p.user);
                 pr.free(p.self.alloc);
             }
@@ -401,7 +403,7 @@ fn watchEventCb(ev: SseEvent, u: ?*anyopaque) void {
 /// to `onProgress`. The event data aliases the read buffer, so the progress is
 /// parsed and delivered inside the callback. Errors are swallowed — the
 /// catalog polling in the wait loop remains authoritative (pi client.js).
-fn watchThread(self: *Client, model_id: []const u8, onProgress: ?Client.ProgressFn, user: ?*anyopaque, abort: *const Client.Abort) void {
+fn watchThread(self: *Client, model_id: []const u8, onProgress: ?Client.ProgressFn, user: ?*anyopaque, abort: *Client.Abort) void {
     var state = WatchState{ .self = self, .model_id = model_id, .on_progress = onProgress, .user = user };
     self.watch(watchEventCb, &state, abort) catch {};
 }

@@ -26,6 +26,7 @@ const png_enc = @import("../tools/image_png.zig");
 const fuzzy = @import("fuzzy.zig");
 const compact = @import("../core/compaction.zig");
 const sse = @import("../ai/sse.zig");
+const llama = @import("../ai/llama.zig");
 const skills = @import("../core/skills.zig");
 const sp = @import("../core/system_prompt.zig");
 const mcp = @import("../core/mcp.zig");
@@ -259,7 +260,22 @@ pub const TUI = struct {
     /// leading slash (pi item.value: label may differ, e.g. models show the
     /// id but complete to "provider/id"); empty = use `name`.
     const MenuEntry = struct { name: []const u8, desc: []const u8, model_idx: ?usize = null, value: []const u8 = "" };
-    const MenuMode = enum { hidden, commands, models, settings, files, sessions, tree, forksel, mcp, mcp_server, mcp_tools, mcp_exposure, trust, scoped, model_selector, thinking_selector, themes, login_select, login_key, logout_select };
+    const MenuMode = enum { hidden, commands, models, settings, files, sessions, tree, forksel, mcp, mcp_server, mcp_tools, mcp_exposure, trust, scoped, model_selector, thinking_selector, themes, login_select, login_key, logout_select, llama };
+
+    /// /llama sub-state (pi extensions/llama/ui.js LlamaView): the model list,
+    /// a progress bar (load/unload/download), an unload confirm, or the
+    /// download repo input.
+    const LlamaSub = enum { list, busy, confirm, download_input };
+
+    /// One row of the /llama model list (pi classifyLlamaModels + compare).
+    const LlamaRow = struct {
+        id: []u8,
+        /// "loaded" | "sleeping" | "unloaded" | "downloading" | "?".
+        status: []u8,
+        kind: []const u8,
+        context: []const u8,
+        loaded: bool,
+    };
     const CommandDef = struct { name: []const u8, desc: []const u8, takes_arg: bool = false };
 
     const LOGIN_MAX = 32;
@@ -555,6 +571,7 @@ pub const TUI = struct {
         .{ .name = "/trust", .desc = "Save project trust decision for future sessions" },
         .{ .name = "/login", .desc = "Configure provider authentication", .takes_arg = true },
         .{ .name = "/logout", .desc = "Remove provider authentication" },
+        .{ .name = "/llama", .desc = "Manage llama.cpp router models" },
         .{ .name = "/new", .desc = "Start a new session" },
         .{ .name = "/compact", .desc = "Manually compact the session context" },
         .{ .name = "/resume", .desc = "Resume another session" },
@@ -647,6 +664,40 @@ pub const TUI = struct {
     /// Messages submitted while compaction runs (pi compactionQueuedMessages):
     /// "steer" = Enter, "followUp" = alt+Enter. Rendered above the editor.
     compact_queue: std.array_list.Managed(CompactQueueEntry),
+    // ---- /llama (pi extensions/llama): router model manager ----
+    /// Current sub-state (list / busy / confirm / download_input).
+    llama_sub: LlamaSub = .list,
+    /// Model list rows (owned; rebuilt from the catalog on open + after ops).
+    llama_rows: std.array_list.Managed(LlamaRow),
+    llama_sel: usize = 0,
+    /// The configured server URL (display only).
+    llama_server_url: [256]u8 = undefined,
+    llama_server_url_len: usize = 0,
+    /// Progress-bar fields (busy sub-state). Written by the worker thread;
+    /// read by the main loop under render_mutex (same convention as
+    /// compact_res/compact_err).
+    llama_busy_title: [96]u8 = undefined,
+    llama_busy_title_len: usize = 0,
+    llama_busy_model: [256]u8 = undefined,
+    llama_busy_model_len: usize = 0,
+    llama_busy_message: [160]u8 = undefined,
+    llama_busy_message_len: usize = 0,
+    llama_busy_ratio: f64 = 0,
+    llama_busy_detail: [160]u8 = undefined,
+    llama_busy_detail_len: usize = 0,
+    /// Unload-confirm target (confirm sub-state).
+    llama_confirm_model: [256]u8 = undefined,
+    llama_confirm_model_len: usize = 0,
+    llama_confirm_sel: usize = 0, // 0 = Yes, 1 = No
+    /// Background op thread (load/unload/download wait).
+    llama_thread: std.Thread = undefined,
+    llama_thread_active: bool = false,
+    llama_done: bool = false,
+    llama_done_ok: bool = false,
+    llama_done_msg: ?[]u8 = null,
+    /// Set by the main loop when Esc cancels a running op (worker checks it).
+    llama_abort: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    // (llama_abort uses .store/.load — see llamaAbortSet/llamaAbortClear below)
     /// Stateful input reader (batch reassembly + kitty release filtering).
     key_reader: keys.KeyReader = .{},
     /// Whether we enabled xterm modifyOtherKeys (kitty-unavailable fallback).
@@ -1817,6 +1868,16 @@ pub const TUI = struct {
                 self.loginKeySubmit();
                 return false;
             },
+            .llama => {
+                // pi LlamaView: Enter activates the selected row (load/unload
+                // /download input) or submits the download repo.
+                if (self.llama_sub == .download_input) {
+                    self.llamaDownloadSubmit();
+                } else {
+                    self.llamaListActivate();
+                }
+                return false;
+            },
             .files => {
                 self.applyFileCompletion();
                 return false;
@@ -2553,6 +2614,525 @@ pub const TUI = struct {
             if (std.mem.eql(u8, m.provider, target.provider) and std.mem.eql(u8, m.id, target.id)) return i;
         }
         return null;
+    }
+
+    // =====================================================================
+    // /llama — llama.cpp router model manager (pi extensions/llama).
+    //
+    // A modal with four sub-states (pi LlamaView): the model LIST (navigate +
+    // Enter to load/unload, plus a "Download model…" row), a BUSY progress bar
+    // (load/unload/download wait, Esc cancels), an unload CONFIRM, and the
+    // DOWNLOAD_INPUT repo box. Heavy waits run on a background thread (the
+    // compaction pattern): the worker writes progress fields + sets llama_done;
+    // the main loop polls llama_done, renders the bar, and on completion
+    // refreshes the catalog. Downloading a fresh model needs the HF flow
+    // (search → details → quant), which is out of scope for the first cut —
+    // the download row accepts an explicit `owner/name[:quant]` id.
+    // =====================================================================
+
+    /// Copy `s` into a fixed buffer (truncating); returns the used length.
+    fn copyInto(_: *TUI, buf: []u8, s: []const u8) usize {
+        const n = @min(s.len, buf.len);
+        @memcpy(buf[0..n], s[0..n]);
+        return n;
+    }
+
+    /// Open the /llama manager (pi showLlamaUi). Fetches the catalog; on a dead
+    /// server it notes the error and stays closed (pi keeps the built-in
+    /// catalog and reports the connection error).
+    pub fn openLlama(self: *TUI) void {
+        const cfg = self.cfg orelse return;
+        if (config.llamaAuth(self.alloc, self.io, cfg.base_dir, self.environ) catch null) |la| {
+            const su = self.alloc.dupe(u8, la.server_url) catch return;
+            self.llama_server_url_len = self.copyInto(self.llama_server_url[0..], su);
+            self.alloc.free(su);
+            var client = llama.Client.init(self.alloc, self.io, la.server_url, la.api_key) catch {
+                self.note("/llama: failed to initialise client", .{});
+                return;
+            };
+            defer client.deinit();
+            const catalog = client.list() catch {
+                self.note("/llama: could not reach the llama.cpp server (is it running?)", .{});
+                return;
+            };
+            defer llama.freeCatalog(catalog, self.alloc);
+            self.refreshLlamaRows(catalog);
+            self.llama_sel = 0;
+            self.llama_sub = .list;
+            self.menu_mode = .llama;
+            self.editor.clear() catch {};
+            self.force_full_repaint = true;
+            self.redraw();
+        } else {
+            self.note("Configure llama.cpp first: /login llama.cpp", .{});
+        }
+    }
+
+    /// Rebuild the model list from a catalog (pi classifyLlamaModels +
+    /// compareLlamaEntries: loaded first, then rank, then id; a "Download
+    /// model…" row is appended last).
+    fn refreshLlamaRows(self: *TUI, catalog: []const llama.RouterModel) void {
+        for (self.llama_rows.items) |*r| self.freeLlamaRow(r);
+        self.llama_rows.clearRetainingCapacity();
+        const classified = llama.classify(self.alloc, catalog) catch return;
+        defer self.alloc.free(classified);
+        // Sort: loaded (loaded||sleeping) first, then rank(kind), then id.
+        const Ctx = struct {};
+        std.sort.pdq(llama.Classified, classified, Ctx{}, struct {
+            fn less(_: Ctx, a: llama.Classified, b: llama.Classified) bool {
+                const al = llama.isLoaded(a.model) or (a.model.status_value != null and std.mem.eql(u8, a.model.status_value.?, "sleeping"));
+                const bl = llama.isLoaded(b.model) or (b.model.status_value != null and std.mem.eql(u8, b.model.status_value.?, "sleeping"));
+                if (al != bl) return al;
+                const ar = llama.rank(a.kind);
+                const br = llama.rank(b.kind);
+                if (ar != br) return ar < br;
+                return std.mem.order(u8, a.model.id, b.model.id) == .lt;
+            }
+        }.less);
+        for (classified) |e| {
+            const m = e.model;
+            const id = self.alloc.dupe(u8, m.id) catch continue;
+            const status_c = self.alloc.dupe(u8, m.status_value orelse "?") catch continue;
+            const kind = llama.label(self.alloc, e.kind, e.preset) catch "";
+            defer self.alloc.free(kind);
+            const kind_c = self.alloc.dupe(u8, kind) catch continue;
+            const ctx = llamaContextLabel(m);
+            const ctx_c = self.alloc.dupe(u8, ctx) catch continue;
+            self.llama_rows.append(LlamaRow{ .id = id, .status = status_c, .kind = kind_c, .context = ctx_c, .loaded = llama.isLoaded(m) }) catch continue;
+        }
+        // "Download model…" sentinel row (pi DOWNLOAD_VALUE). Fields are
+        // heap-allocated (even when empty) so freeLlamaRow can free them
+        // uniformly — a comptime "" literal would crash the allocator.
+        self.llama_rows.append(LlamaRow{
+            .id = self.alloc.dupe(u8, "\u{0}download") catch return,
+            .status = self.alloc.dupe(u8, "") catch return,
+            .kind = self.alloc.dupe(u8, "") catch return,
+            .context = self.alloc.dupe(u8, "") catch return,
+            .loaded = false,
+        }) catch {};
+    }
+
+    /// pi contextLabel: meta.n_ctx / n_ctx_train, else a --ctx-size/-c/-ctx arg.
+    fn llamaContextLabel(m: *const llama.RouterModel) []const u8 {
+        var buf: [16]u8 = undefined;
+        if (m.meta_n_ctx orelse m.meta_n_ctx_train) |c| {
+            return std.fmt.bufPrint(&buf, "{d}k", .{c / 1000}) catch "";
+        }
+        for (m.args, 0..) |a, i| {
+            if (i + 1 >= m.args.len) break;
+            if (std.mem.eql(u8, a, "--ctx-size") or std.mem.eql(u8, a, "-c") or std.mem.eql(u8, a, "-ctx")) {
+                const v = std.fmt.parseInt(usize, m.args[i + 1], 10) catch continue;
+                if (v > 0) return std.fmt.bufPrint(&buf, "{d}k", .{v / 1000}) catch "";
+            }
+        }
+        return "";
+    }
+
+    fn freeLlamaRow(self: *TUI, r: *LlamaRow) void {
+        self.alloc.free(r.id);
+        self.alloc.free(r.status);
+        self.alloc.free(r.kind);
+        self.alloc.free(r.context);
+    }
+
+    /// Enter on the list: load an unloaded model, unload a loaded one, or open
+    /// the download input for the sentinel row (pi showModels onSelect).
+    fn llamaListActivate(self: *TUI) void {
+        if (self.llama_sel >= self.llama_rows.items.len) return;
+        const r = &self.llama_rows.items[self.llama_sel];
+        if (r.id.len > 0 and r.id[0] == 0) {
+            // Download row → repo input box.
+            self.llama_sub = .download_input;
+            self.editor.clear() catch {};
+            self.redraw();
+            return;
+        }
+        if (r.loaded) {
+            // Loaded → confirm unload (pi unloadModel confirm).
+            self.llama_confirm_model_len = self.copyInto(self.llama_confirm_model[0..], r.id);
+            self.llama_confirm_sel = 0;
+            self.llama_sub = .confirm;
+            self.redraw();
+            return;
+        }
+        // Unloaded → load (pi loadModel). Other statuses are a no-op note.
+        if (std.mem.eql(u8, r.status, "unloaded")) {
+            self.startLlamaOp(.load, r.id);
+        } else {
+            self.note("{s} is {s}", .{ r.id, r.status });
+            self.redraw();
+        }
+    }
+
+    /// Enter on the download input: start a download for the typed repo id.
+    fn llamaDownloadSubmit(self: *TUI) void {
+        const raw = self.editor.getText() catch "";
+        const repo = std.mem.trim(u8, raw, " \t");
+        if (repo.len == 0) {
+            self.note("Enter a Hugging Face repo (owner/name[:quant])", .{});
+            self.redraw();
+            return;
+        }
+        const id = self.alloc.dupe(u8, repo) catch return;
+        self.llama_sub = .busy;
+        self.startLlamaOpId(.download, id);
+    }
+
+    /// Signal the running op to stop (Esc while busy).
+    fn llamaAbortSet(self: *TUI) void {
+        self.llama_abort.store(true, .release);
+    }
+
+    /// Enter on the unload confirm: Yes → unload the model; No → back to list.
+    fn llamaConfirmResolve(self: *TUI) void {
+        const id = self.llama_confirm_model[0..self.llama_confirm_model_len];
+        if (self.llama_confirm_sel == 0) {
+            // Yes → unload.
+            const dup = self.alloc.dupe(u8, id) catch return;
+            self.llama_sub = .list; // startLlamaOpId flips to .busy
+            self.startLlamaOpId(.unload, dup);
+        } else {
+            self.llama_sub = .list;
+            self.redraw();
+        }
+    }
+
+    /// Begin a background op (load/unload/download) for an owned id.
+    fn startLlamaOpId(self: *TUI, kind: LlamaOp, id: []u8) void {
+        self.joinLlamaThread();
+        self.llama_abort.store(false, .release);
+        self.llama_done = false;
+        self.llama_done_ok = false;
+        if (self.llama_done_msg) |m| self.alloc.free(m);
+        self.llama_done_msg = null;
+        self.llama_busy_title_len = self.copyInto(self.llama_busy_title[0..], switch (kind) {
+            .load => "Loading model",
+            .unload => "Unloading model",
+            .download => "Downloading model",
+        });
+        self.llama_busy_model_len = self.copyInto(self.llama_busy_model[0..], id);
+        self.llama_busy_message_len = self.copyInto(self.llama_busy_message[0..], "Starting…");
+        self.llama_busy_ratio = 0;
+        self.llama_busy_detail_len = 0;
+        const spawned = std.Thread.spawn(.{}, llamaOpThread, .{ self, kind, id }) catch {
+            self.alloc.free(id);
+            self.note("/llama: failed to start operation", .{});
+            self.llama_sub = .list;
+            self.redraw();
+            return;
+        };
+        self.llama_thread = spawned;
+        self.llama_thread_active = true;
+        self.llama_sub = .busy;
+        self.force_full_repaint = true;
+        self.redraw();
+    }
+
+    fn startLlamaOp(self: *TUI, kind: LlamaOp, id: []const u8) void {
+        const dup = self.alloc.dupe(u8, id) catch return;
+        self.startLlamaOpId(kind, dup);
+    }
+
+    /// The op kind being run on the background thread.
+    const LlamaOp = enum { load, unload, download };
+
+    /// Progress callback trampoline (runs on the worker's SSE/poll thread):
+    /// copies the progress into the TUI's busy fields (main loop renders them).
+    fn llamaProgressCb(progress: llama.Progress, user: ?*anyopaque) void {
+        const t = @as(*TUI, @ptrCast(@alignCast(user orelse return)));
+        t.llama_busy_message_len = t.copyInto(t.llama_busy_message[0..], progress.message);
+        t.llama_busy_ratio = progress.ratio orelse 0;
+        t.llama_busy_detail_len = t.copyInto(t.llama_busy_detail[0..], progress.detail orelse "");
+        progress.free(t.alloc);
+    }
+
+    /// Background op worker (pi runWithProgress): runs loadAndWait /
+    /// unloadAndWait / downloadAndWait with the TUI's progress callback + abort
+    /// flag, then sets llama_done. The transcript is NOT touched — the main
+    /// loop renders the result on its next poll (the compaction pattern).
+    fn llamaOpThread(t: *TUI, kind: LlamaOp, id: []u8) void {
+        defer t.alloc.free(id);
+        const cfg = t.cfg orelse {
+            t.llama_done_ok = false;
+            t.llama_done_msg = t.alloc.dupe(u8, "no config") catch null;
+            t.llama_done = true;
+            return;
+        };
+        const la = config.llamaAuth(t.alloc, t.io, cfg.base_dir, t.environ) catch null orelse {
+            t.llama_done_ok = false;
+            t.llama_done_msg = t.alloc.dupe(u8, "llama.cpp not configured") catch null;
+            t.llama_done = true;
+            return;
+        };
+        var client = llama.Client.init(t.alloc, t.io, la.server_url, la.api_key) catch {
+            t.llama_done_ok = false;
+            t.llama_done_msg = t.alloc.dupe(u8, "failed to init client") catch null;
+            t.llama_done = true;
+            return;
+        };
+        defer client.deinit();
+        const abort: *llama.Client.Abort = &t.llama_abort;
+        var failed = false;
+        switch (kind) {
+            .load => _ = client.loadAndWait(id, llamaProgressCb, t, abort) catch {
+                failed = true;
+            },
+            .unload => client.unloadAndWait(id, abort) catch {
+                failed = true;
+            },
+            .download => _ = client.downloadAndWait(id, llamaProgressCb, t, abort) catch {
+                failed = true;
+            },
+        }
+        if (t.llama_abort.load(.acquire)) {
+            t.llama_done_ok = false;
+            t.llama_done_msg = t.alloc.dupe(u8, "Cancelled") catch null;
+        } else if (failed) {
+            t.llama_done_ok = false;
+            t.llama_done_msg = t.alloc.dupe(u8, "failed") catch null;
+        } else {
+            t.llama_done_ok = true;
+            t.llama_done_msg = t.alloc.dupe(u8, switch (kind) {
+                .load => "Loaded",
+                .unload => "Unloaded",
+                .download => "Downloaded",
+            }) catch null;
+        }
+        t.llama_done = true;
+    }
+
+    /// Called from the main loop when the op thread sets llama_done: free the
+    /// result, note it, and refresh the catalog into the list.
+    fn finishLlamaOp(self: *TUI) void {
+        self.joinLlamaThread();
+        const ok = self.llama_done_ok;
+        const msg_opt = self.llama_done_msg;
+        self.llama_done_msg = null;
+        defer if (msg_opt) |m| self.alloc.free(m);
+        const msg: []const u8 = msg_opt orelse "done";
+        const id = self.llama_busy_model[0..self.llama_busy_model_len];
+        if (ok) {
+            self.note("{s} {s}", .{ msg, id });
+        } else if (msg_opt == null or !std.mem.eql(u8, msg_opt.?, "Cancelled")) {
+            self.note("/llama: {s} {s} failed ({s})", .{ id, self.llama_busy_title[0..self.llama_busy_title_len], msg_opt orelse "error" });
+        } else {
+            self.note("{s} cancelled", .{id});
+        }
+        self.refreshLlamaFromServer();
+        self.llama_sub = .list;
+        self.redraw();
+    }
+
+    /// Re-fetch the catalog from the server and rebuild the list (no-op on
+    /// failure — keeps the current rows).
+    fn refreshLlamaFromServer(self: *TUI) void {
+        const cfg = self.cfg orelse return;
+        if (config.llamaAuth(self.alloc, self.io, cfg.base_dir, self.environ) catch null) |la| {
+            var client = llama.Client.init(self.alloc, self.io, la.server_url, la.api_key) catch return;
+            defer client.deinit();
+            const catalog = client.list() catch return;
+            defer llama.freeCatalog(catalog, self.alloc);
+            self.refreshLlamaRows(catalog);
+            if (self.llama_sel >= self.llama_rows.items.len) self.llama_sel = 0;
+        }
+    }
+
+    /// Wait for the op thread (deinit + before starting a new op).
+    fn joinLlamaThread(self: *TUI) void {
+        if (self.llama_thread_active) {
+            self.llama_thread.join();
+            self.llama_thread_active = false;
+        }
+    }
+
+    /// Close the /llama modal (Esc). Cancels + joins a running op first.
+    pub fn closeLlama(self: *TUI) void {
+        if (self.llama_sub == .busy) {
+            self.llama_abort.store(true, .release);
+            self.joinLlamaThread();
+            if (self.llama_done_msg) |m| self.alloc.free(m);
+            self.llama_done_msg = null;
+        }
+        for (self.llama_rows.items) |*r| self.freeLlamaRow(r);
+        self.llama_rows.clearRetainingCapacity();
+        self.llama_sub = .list;
+        self.menu_mode = .hidden;
+        self.editor.clear() catch {};
+        self.redraw();
+    }
+
+    /// pi modelDescription: "kind · loaded · NNNk context" (muted, right of id).
+    fn llamaRowDesc(r: *const LlamaRow, buf: *[160]u8) []const u8 {
+        var w: usize = 0;
+        if (r.kind.len > 0) {
+            const n = @min(r.kind.len, buf.len -| w);
+            @memcpy(buf[w .. w + n], r.kind[0..n]);
+            w += n;
+        }
+        const sep = " · ";
+        if (r.loaded) {
+            if (w > 0) {
+                const n = @min(sep.len, buf.len -| w);
+                @memcpy(buf[w .. w + n], sep[0..n]);
+                w += n;
+            }
+            const nl = @min(6, buf.len -| w);
+            @memcpy(buf[w .. w + nl], "loaded");
+            w += nl;
+        } else if (!std.mem.eql(u8, r.status, "unloaded")) {
+            if (w > 0) {
+                const n = @min(sep.len, buf.len -| w);
+                @memcpy(buf[w .. w + n], sep[0..n]);
+                w += n;
+            }
+            const n = @min(r.status.len, buf.len -| w);
+            @memcpy(buf[w .. w + n], r.status[0..n]);
+            w += n;
+        }
+        if (r.loaded and r.context.len > 0) {
+            const n = @min(sep.len, buf.len -| w);
+            @memcpy(buf[w .. w + n], sep[0..n]);
+            w += n;
+            const n2 = @min(r.context.len, buf.len -| w);
+            @memcpy(buf[w .. w + n2], r.context[0..n2]);
+            w += n2;
+            const m = @min(9, buf.len -| w);
+            @memcpy(buf[w .. w + m], " context");
+            w += m;
+        }
+        return buf[0..w];
+    }
+
+    /// View height for the /llama modal (list / busy / confirm / input).
+    fn llamaViewHeight(self: *TUI) usize {
+        return switch (self.llama_sub) {
+            .list => {
+                // blank + url + blank + rows + scroll + blank + hint
+                const n = self.llama_rows.items.len;
+                const scroll: usize = if (n > 10) 1 else 0;
+                return 3 + @min(n, 10) + scroll + 2;
+            },
+            .busy => 8, // blank/title/model/blank/msg/bar/detail/hint
+            .confirm => 7, // blank/title/msg/blank/yes/no/hint
+            .download_input => 4, // blank/title/prompt/hint
+        };
+    }
+
+    /// Render the /llama modal into the frame (pi LlamaView.render).
+    fn renderLlamaView(self: *TUI, frame: *std.ArrayListUnmanaged([]u8)) void {
+        const muted = FG_MUTED();
+        const accent = "\x1b[38;2;167;152;215m";
+        const reset = ansi.RESET;
+        switch (self.llama_sub) {
+            .list => self.renderLlamaList(frame, muted, accent, reset),
+            .busy => self.renderLlamaBusy(frame, muted, accent, reset),
+            .confirm => self.renderLlamaConfirm(frame, muted, accent, reset),
+            .download_input => self.renderLlamaDownloadInput(frame, muted, accent, reset),
+        }
+    }
+
+    fn renderLlamaList(self: *TUI, frame: *std.ArrayListUnmanaged([]u8), muted: []const u8, accent: []const u8, reset: []const u8) void {
+        frame.append(self.alloc, "") catch return;
+        const url = self.llama_server_url[0..self.llama_server_url_len];
+        const ul = std.fmt.allocPrint(self.alloc, "  {s}{s}{s}", .{ muted, url, reset }) catch return;
+        frame.append(self.alloc, ul) catch return;
+        frame.append(self.alloc, "") catch return;
+        const total = self.llama_rows.items.len;
+        const visible = @min(total, 10);
+        const start: usize = if (self.llama_sel >= visible) @min(self.llama_sel - visible / 2, total -| visible) else 0;
+        for (0..visible) |v| {
+            const i = start + v;
+            if (i >= total) break;
+            const r = &self.llama_rows.items[i];
+            const selected = i == self.llama_sel;
+            const is_download = r.id.len > 0 and r.id[0] == 0;
+            var clean = std.array_list.Managed(u8).init(self.alloc);
+            defer clean.deinit();
+            clean.appendSlice(if (selected) "\u{2192} " else "  ") catch return;
+            if (selected) clean.appendSlice(accent) catch return;
+            if (is_download) {
+                clean.appendSlice("Download model…") catch return;
+                clean.appendSlice(reset) catch return;
+                clean.appendSlice(" ") catch return;
+                clean.appendSlice(muted) catch return;
+                clean.appendSlice("Hugging Face owner/name[:quant]") catch return;
+                clean.appendSlice(reset) catch return;
+            } else {
+                clean.appendSlice(r.id) catch return;
+                clean.appendSlice(reset) catch return;
+                clean.appendSlice(" ") catch return;
+                clean.appendSlice(muted) catch return;
+                var desc_buf: [160]u8 = undefined;
+                clean.appendSlice(llamaRowDesc(r, &desc_buf)) catch return;
+                clean.appendSlice(reset) catch return;
+            }
+            frame.append(self.alloc, clean.toOwnedSlice() catch return) catch return;
+        }
+        if (total > visible) {
+            const cnt = std.fmt.allocPrint(self.alloc, "  {s}({d}/{d}){s}", .{ muted, self.llama_sel + 1, total, reset }) catch return;
+            frame.append(self.alloc, cnt) catch return;
+        }
+        frame.append(self.alloc, "") catch return;
+        const hint = std.fmt.allocPrint(self.alloc, "  {s}Enter load/unload · Esc close{s}", .{ muted, reset }) catch return;
+        frame.append(self.alloc, hint) catch return;
+    }
+
+    fn renderLlamaBusy(self: *TUI, frame: *std.ArrayListUnmanaged([]u8), muted: []const u8, accent: []const u8, reset: []const u8) void {
+        frame.append(self.alloc, "") catch return;
+        const title = std.fmt.allocPrint(self.alloc, "  {s}{s}{s}", .{ accent, self.llama_busy_title[0..self.llama_busy_title_len], reset }) catch return;
+        frame.append(self.alloc, title) catch return;
+        const model = std.fmt.allocPrint(self.alloc, "  {s}", .{self.llama_busy_model[0..self.llama_busy_model_len]}) catch return;
+        frame.append(self.alloc, model) catch return;
+        frame.append(self.alloc, "") catch return;
+        const msg = std.fmt.allocPrint(self.alloc, "  {s}{s}{s}", .{ muted, self.llama_busy_message[0..self.llama_busy_message_len], reset }) catch return;
+        frame.append(self.alloc, msg) catch return;
+        const pct_int: u32 = @intFromFloat(self.llama_busy_ratio * 100);
+        const pct = std.fmt.allocPrint(self.alloc, "{d}%{s}", .{ pct_int, reset }) catch return;
+        // Progress bar (pi updateProgress: 40 cells, █/─).
+        const ratio = @max(0.0, @min(1.0, self.llama_busy_ratio));
+        const filled: usize = @intFromFloat(@as(f64, @floatFromInt(40)) * ratio);
+        var bar = std.array_list.Managed(u8).init(self.alloc);
+        defer bar.deinit();
+        bar.appendSlice(accent) catch return;
+        for (0..40) |k| {
+            bar.appendSlice(if (k < filled) "\u{2588}" else "\u{2500}") catch return;
+        }
+        bar.appendSlice(" ") catch return;
+        bar.appendSlice(pct) catch return;
+        frame.append(self.alloc, bar.toOwnedSlice() catch return) catch return;
+        if (self.llama_busy_detail_len > 0) {
+            const det = std.fmt.allocPrint(self.alloc, "  {s}{s}{s}", .{ muted, self.llama_busy_detail[0..self.llama_busy_detail_len], reset }) catch return;
+            frame.append(self.alloc, det) catch return;
+        }
+        const hint = std.fmt.allocPrint(self.alloc, "  {s}Esc to stop{s}", .{ muted, reset }) catch return;
+        frame.append(self.alloc, hint) catch return;
+    }
+
+    fn renderLlamaConfirm(self: *TUI, frame: *std.ArrayListUnmanaged([]u8), muted: []const u8, accent: []const u8, reset: []const u8) void {
+        frame.append(self.alloc, "") catch return;
+        const title = std.fmt.allocPrint(self.alloc, "  {s}Unload model?{s}", .{ accent, reset }) catch return;
+        frame.append(self.alloc, title) catch return;
+        const msg = std.fmt.allocPrint(self.alloc, "  {s}", .{self.llama_confirm_model[0..self.llama_confirm_model_len]}) catch return;
+        frame.append(self.alloc, msg) catch return;
+        frame.append(self.alloc, "") catch return;
+        const opts = [_][]const u8{ "Yes", "No" };
+        for (opts, 0..) |o, i| {
+            const selected = i == self.llama_confirm_sel;
+            const line = std.fmt.allocPrint(self.alloc, "  {s}{s}{s}{s}  {s}", .{ if (selected) "\u{2192} " else "  ", if (selected) accent else "", o, reset, if (selected) reset else "" }) catch return;
+            frame.append(self.alloc, line) catch return;
+        }
+        const hint = std.fmt.allocPrint(self.alloc, "  {s}↑/↓ choose · Enter confirm · Esc cancel{s}", .{ muted, reset }) catch return;
+        frame.append(self.alloc, hint) catch return;
+    }
+
+    fn renderLlamaDownloadInput(self: *TUI, frame: *std.ArrayListUnmanaged([]u8), muted: []const u8, accent: []const u8, reset: []const u8) void {
+        frame.append(self.alloc, "") catch return;
+        const title = std.fmt.allocPrint(self.alloc, "  {s}Download model{s}", .{ accent, reset }) catch return;
+        frame.append(self.alloc, title) catch return;
+        const prompt = std.fmt.allocPrint(self.alloc, "  {s}owner/name[:quant]{s}", .{ muted, reset }) catch return;
+        frame.append(self.alloc, prompt) catch return;
+        const hint = std.fmt.allocPrint(self.alloc, "  {s}Enter download · Esc back{s}", .{ muted, reset }) catch return;
+        frame.append(self.alloc, hint) catch return;
     }
 
     /// pi modelRuntime.logout: remove the stored credential (env vars and
@@ -5202,6 +5782,7 @@ pub const TUI = struct {
             .compact_res = null,
             .compact_err = null,
             .compact_queue = std.array_list.Managed(CompactQueueEntry).init(alloc),
+            .llama_rows = std.array_list.Managed(LlamaRow).init(alloc),
         };
         // pi: steeringMode / followUpMode come from settings (agent-session
         // bind). The TUI's own copy is for the settings selector only.
@@ -5767,6 +6348,7 @@ pub const TUI = struct {
         const ts_h: usize = if (self.menu_mode == .thinking_selector) self.thinkingSelectorViewHeight() else 0;
         const th_h: usize = if (self.menu_mode == .themes) self.themesViewHeight() else 0;
         const sc_h: usize = if (self.menu_mode == .scoped) self.scopedViewHeight() else 0;
+        const llama_h: usize = if (self.menu_mode == .llama) self.llamaViewHeight() else 0;
         // Login/logout selectors (pi OAuthSelectorComponent): title + search
         // line + list; the key dialog (LoginDialogComponent) shows title +
         // instructions instead.
@@ -5825,7 +6407,7 @@ pub const TUI = struct {
         // messages — “↳ alt+up to edit all queued messages”. Budgeted like
         // the queue rows so the frame never overruns the terminal.
         const q_hint_h: usize = if (live_q_h > 0) 1 else 0;
-        const fixed_bottom = editor_h + 4 + menu_h + count_line + trust_head + trust_foot + settings_h + ms_h + ts_h + th_h + sc_h + mcp_h + compact_q_h + live_q_h + q_hint_h + login_h;
+        const fixed_bottom = editor_h + 4 + menu_h + count_line + trust_head + trust_foot + settings_h + ms_h + ts_h + th_h + sc_h + llama_h + mcp_h + compact_q_h + live_q_h + q_hint_h + login_h;
         const transcript_h = if (self.height > fixed_bottom) self.height - fixed_bottom else 1;
 
         var frame: std.ArrayListUnmanaged([]u8) = .empty;
@@ -6061,6 +6643,11 @@ pub const TUI = struct {
         // 3.8 Scoped-models view header/footer (pi ScopedModelsSelector).
         if (self.menu_mode == .scoped and sc_h > 0) {
             self.renderScopedChrome(&frame);
+        }
+        // 3.81 /llama manager (pi LlamaView): server header + model list, or
+        // the busy progress bar / unload confirm / download input.
+        if (llama_h > 0) {
+            self.renderLlamaView(&frame);
         }
         // 3.9 Login/logout views (pi OAuthSelectorComponent +
         // LoginDialogComponent): title/search/list or the key-entry dialog.
@@ -11368,6 +11955,14 @@ pub const TUI = struct {
             return false;
         }
 
+        // pi extensions/llama: /llama opens the router model manager (list /
+        // load / unload / download). Needs a configured llama.cpp server.
+        if (std.mem.eql(u8, word, "/llama")) {
+            self.openLlama();
+            self.redraw();
+            return false;
+        }
+
         // /scoped-models — pi ScopedModelsSelector (Enter toggles, Esc closes).
         if (std.mem.eql(u8, word, "/scoped-models")) {
             self.openScopedModelsMenu();
@@ -11985,7 +12580,7 @@ pub const TUI = struct {
             // context.invalidate()). Without this the loop blocked on the
             // next keypress and the timer froze until some unrelated
             // redraw happened to repaint the row.
-            self.key_reader.poll = self.sv.hide_at_ms != null or self.flash_msg != null or self.wheel_frame_pending or self.drag_frame_pending or self.compacting or self.anyPendingShellTool() or self.mcp_connect_pending or self.force_full_repaint;
+            self.key_reader.poll = self.sv.hide_at_ms != null or self.flash_msg != null or self.wheel_frame_pending or self.drag_frame_pending or self.compacting or self.anyPendingShellTool() or self.mcp_connect_pending or self.force_full_repaint or self.llama_thread_active;
             const key = self.key_reader.nextKey() catch break;
             // Compaction finished on its worker thread: render the result and
             // flush the queue (main thread only, like a normal turn end).
@@ -11994,6 +12589,12 @@ pub const TUI = struct {
             if (self.compact_done) {
                 self.compact_done = false;
                 self.finishCompaction();
+            }
+            // /llama op finished on its worker thread: render the result
+            // (note + fresh catalog) and return to the list view.
+            if (self.llama_done) {
+                self.llama_done = false;
+                self.finishLlamaOp();
             }
             // Cursor-position report (the reply to a frame's DSR query): if
             // the hardware cursor is NOT where we parked it, the screen
@@ -12582,6 +13183,72 @@ pub const TUI = struct {
                     else => {},
                 }
                 continue; // swallow everything else while the selector is open
+            }
+            if (self.menu_mode == .llama) {
+                // /llama manager (pi LlamaView): arrows navigate the list;
+                // Enter activates the row (load/unload / download input);
+                // Esc cancels a busy op or closes; while busy only Esc acts.
+                if (self.llama_sub == .busy) {
+                    if (self.bindings.matches(key, .menu_close)) {
+                        self.llamaAbortSet();
+                    }
+                    continue;
+                }
+                if (self.llama_sub == .download_input) {
+                    if (self.bindings.matches(key, .menu_close)) {
+                        self.llama_sub = .list;
+                        self.redraw();
+                        continue;
+                    } else if (self.bindings.matches(key, .menu_confirm)) {
+                        self.llamaDownloadSubmit();
+                        continue;
+                    } else if (key == .backspace) {
+                        const t = self.editor.getText() catch "";
+                        if (t.len > 0) self.editor.replaceRange(t.len - 1, t.len, "") catch {};
+                        self.redraw();
+                        continue;
+                    } else if (key == .char) {
+                        const c = key.char;
+                        if (!c.ctrl and !c.alt) self.editor.insertBytes(&[_]u8{c.c}) catch {};
+                        self.redraw();
+                        continue;
+                    }
+                    continue;
+                }
+                if (self.llama_sub == .confirm) {
+                    if (self.bindings.matches(key, .menu_up) or self.bindings.matches(key, .menu_down)) {
+                        self.llama_confirm_sel ^= 1;
+                        self.redraw();
+                        continue;
+                    } else if (self.bindings.matches(key, .menu_close)) {
+                        self.llama_sub = .list;
+                        self.redraw();
+                        continue;
+                    } else if (self.bindings.matches(key, .menu_confirm)) {
+                        self.llamaConfirmResolve();
+                        continue;
+                    }
+                    continue;
+                }
+                // .list
+                if (self.bindings.matches(key, .menu_up)) {
+                    const n = self.llama_rows.items.len;
+                    if (n > 0) self.llama_sel = if (self.llama_sel == 0) n - 1 else self.llama_sel - 1;
+                    self.redraw();
+                    continue;
+                } else if (self.bindings.matches(key, .menu_down)) {
+                    const n = self.llama_rows.items.len;
+                    if (n > 0) self.llama_sel = if (self.llama_sel + 1 >= n) 0 else self.llama_sel + 1;
+                    self.redraw();
+                    continue;
+                } else if (self.bindings.matches(key, .menu_close)) {
+                    self.closeLlama();
+                    continue;
+                } else if (self.bindings.matches(key, .menu_confirm)) {
+                    _ = self.menuActivate();
+                    continue;
+                }
+                continue; // swallow everything else while the manager is open
             }
             if (self.menu_mode == .model_selector) {
                 // Model selector (pi ModelSelectorComponent): arrows navigate;
