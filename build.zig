@@ -299,6 +299,20 @@ pub fn build(b: *std.Build) void {
     const test_models_step = b.step("test:models", "Run the models.* registry/wire tests");
     test_models_step.dependOn(&run_models_tests.step);
 
+    // MCP client tests (per-server timeout / connect deadline): pure Zig.
+    const mcp_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/test_mcp.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
+    const mcp_tests = b.addTest(.{
+        .name = "mcp",
+        .root_module = mcp_test_mod,
+    });
+    const run_mcp_tests = b.addRunArtifact(mcp_tests);
+    const test_mcp_step = b.step("test:mcp", "Run the MCP client tests");
+    test_mcp_step.dependOn(&run_mcp_tests.step);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     const run_step = b.step("run", "Run the app");

@@ -387,11 +387,11 @@ fn applyMcpToolFilters(registry: *tools.Registry, exclude_list: ?[]const []const
 /// land within a loop iteration of the handshake completing. Tool schemas
 /// are rebuilt per LLM request, so late registration needs no prompt update.
 const McpConnect = struct {
-    /// Handshake deadline: a normal Node/Python MCP server answers
-    /// initialize in well under 5 s; 30 s is generous, and past it the
-    /// watchdog kills the pending children so the thread is guaranteed to
-    /// finish (see watchdog).
-    const CONNECT_TIMEOUT_MS: u64 = 30_000;
+    /// Global handshake cap: a normal Node/Python MCP server answers
+    /// initialize in well under 5 s. Each pending server is actually bounded by
+    /// ITS mcp.json `timeout` (see mcp.Server.connectDeadlineMs, pi default 60 s);
+    /// this cap only bounds the watchdog's own loop so it always exits.
+    const CONNECT_TIMEOUT_MS: u64 = 60_000;
 
     mgr: *mcp.Manager,
     cfgs: []mcp.ServerConfig, // ownership moves to the thread
@@ -405,13 +405,20 @@ const McpConnect = struct {
     registered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     /// Watchdog: a server that never answers `initialize` must not wedge
-    /// shutdown forever. After the deadline, kill the still-pending children
-    /// — the blocked handshake reads hit EOF and the connect pass finishes.
-    /// Exits promptly once `done` is set (the run thread joins us).
+    /// shutdown forever. Each pending server is killed once its OWN deadline
+    /// (mcp.json `timeout`, pi default 60 s) passes — the blocked handshake
+    /// reads hit EOF and the connect pass finishes. Exits promptly once `done`
+    /// is set (the run thread joins us).
     fn watchdog(self: *McpConnect) void {
         var waited_ms: u64 = 0;
         while (waited_ms < CONNECT_TIMEOUT_MS) : (waited_ms += 1000) {
             if (self.done.load(.acquire)) return;
+            for (self.mgr.servers.items) |s| {
+                if (s.connected) continue;
+                if (waited_ms >= mcp.connectDeadlineMs(s.timeout_s)) {
+                    if (s.child) |*c| c.kill(self.io);
+                }
+            }
             std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(1000), .real) catch return;
         }
         self.mgr.killPendingChildren();

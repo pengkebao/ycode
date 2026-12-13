@@ -53,7 +53,22 @@ pub const ServerConfig = struct {
     /// back to the stateless revision when rejected) or "2026-07-28"
     /// (stateless only, for servers that speak both).
     protocol: ?[]const u8 = null,
+    /// pi mcp.json `timeout`: per-request timeout in seconds (default 60).
+    /// Also bounds the connect handshake (pi connectTimeoutMs = min of the
+    /// restart timeout and this value); null = pi default.
+    timeout_s: ?u32 = null,
 };
+
+/// The connect-handshake deadline for one server, in milliseconds:
+/// mcp.json `timeout` (seconds, pi default 60) — pi bounds its connect with
+/// `min(restartTimeout, requestTimeout)`, and a normal server answers
+/// `initialize` in well under 5 s, so the per-request timeout is a generous
+/// handshake bound. The startup watchdog (main.zig) kills a still-pending
+/// child once this deadline passes, so a hung server is bounded by ITS
+/// configured timeout, not a global constant.
+pub fn connectDeadlineMs(timeout_s: ?u32) u64 {
+    return @as(u64, timeout_s orelse 60) * 1000;
+}
 
 /// A `toolExposure` entry: a tool name or `*` pattern, and its exposure.
 pub const ToolExposure = struct {
@@ -259,6 +274,9 @@ pub const Server = struct {
     connected: bool = false,
     /// mcp.json `protocol` ("auto"/null or "2026-07-28"), persisted for reconnects.
     protocol_cfg: ?[]const u8 = null,
+    /// mcp.json `timeout` (seconds, null = pi default 60); bounds the connect
+    /// handshake (the watchdog kills this server's child past its deadline).
+    timeout_s: ?u32 = null,
     /// Owned backing store for the stateless Mcp-Name header value; replaced
     /// per tools/call and freed in deinit (the header list borrows it only
     /// for the duration of the request).
@@ -509,6 +527,7 @@ pub const Manager = struct {
                 .headers = dupEnvVars(self.alloc, cfg.headers),
                 .source = self.alloc.dupe(u8, cfg.source) catch "user",
                 .enabled = cfg.enabled,
+                .timeout_s = cfg.timeout_s,
                 .protocol_cfg = if (cfg.protocol) |pr| self.alloc.dupe(u8, pr) catch null else null,
                 .stderr_tail = .init(self.alloc),
                 .http_client = .{ .allocator = self.alloc, .io = self.io },
@@ -1891,6 +1910,18 @@ pub fn parseEntry(alloc: std.mem.Allocator, name: []const u8, entry: std.json.Va
         }
     }
     if (strVal(o.get("protocol"))) |s| cfg.protocol = alloc.dupe(u8, s) catch return error.OutOfMemory;
+    // pi mcp.json `timeout`: per-request timeout in seconds (number).
+    if (o.get("timeout")) |tv| {
+        switch (tv) {
+            .integer => |n| {
+                if (n > 0 and n <= std.math.maxInt(u32)) cfg.timeout_s = @intCast(n);
+            },
+            .float => |f| {
+                if (f > 0 and f <= std.math.maxInt(u32)) cfg.timeout_s = @intFromFloat(f);
+            },
+            else => {},
+        }
+    }
     if (o.get("headers")) |hv| {
         const ho = switch (hv) {
             .object => |o2| o2,
