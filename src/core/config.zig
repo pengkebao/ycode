@@ -99,6 +99,10 @@ pub const TuiMode = enum { auto, regular, fullscreen };
 /// active direct tools (requests leave them out).
 pub const CodemodeMode = enum { on, only };
 
+/// pi-ai model `type`. Chat models drive the agent loop; classifier and image
+/// models are reachable only from codemode scripts via `models.*` (pi 1.9.1).
+pub const ModelType = enum { chat, classifier, image };
+
 /// pi quietStartup: false (full startup text) | "header" (logo + key hints
 /// only, no Model scope / resource lists) | true (logo only).
 pub const QuietStartup = enum { off, header, full };
@@ -130,6 +134,10 @@ pub fn httpIdleLabel(ms: u32) []const u8 {
 pub const Config = struct {
     base_dir: []u8,
     models: std.array_list.Managed(Model),
+    /// Non-chat models (classifier + image) for the codemode `models.*` API.
+    /// Kept separate from `models` so the /model chat selector never lists
+    /// them (pi model-registry: chat models are the selectable set).
+    special_models: std.array_list.Managed(Model),
     default_provider: ?[]u8 = null,
     default_model: ?[]u8 = null,
     /// defaultTools from settings.json (owned; each name dup'd). null = unset.
@@ -283,6 +291,18 @@ pub const Config = struct {
         cost_output: ?f64 = null,
         cost_cache_read: ?f64 = null,
         cost_cache_write: ?f64 = null,
+        /// pi-ai `type`. Classifier/image models also carry the per-image
+        /// output price (USD per image, pi cost.imageOutput) and the image
+        /// input/output modalities the wire protocol needs.
+        model_type: ModelType = .chat,
+        cost_image_output: ?f64 = null,
+        input_image: bool = false,
+        output_image: bool = false,
+        /// typesafe-system-one compat: "state-image-urls" | "assets" (image
+        /// input transport) and whether the TypeSafe-Danger-Zone-Images opt-in
+        /// header is required.
+        image_input_compat: ?[]u8 = null,
+        image_opt_in_header: bool = false,
     };
 
 
@@ -300,8 +320,20 @@ pub const Config = struct {
             alloc.free(m.api_key);
             alloc.free(m.api);
             for (m.thinking_level_map) |slot| if (slot) |s| alloc.free(s);
+            if (m.image_input_compat) |s| alloc.free(s);
         }
         self.models.deinit();
+        for (self.special_models.items) |m| {
+            alloc.free(m.provider);
+            alloc.free(m.id);
+            alloc.free(m.name);
+            alloc.free(m.base_url);
+            alloc.free(m.api_key);
+            alloc.free(m.api);
+            for (m.thinking_level_map) |slot| if (slot) |s| alloc.free(s);
+            if (m.image_input_compat) |s| alloc.free(s);
+        }
+        self.special_models.deinit();
         if (self.default_provider) |dp| alloc.free(dp);
         if (self.default_model) |dm| alloc.free(dm);
         if (self.theme_name) |tn| alloc.free(tn);
@@ -1386,6 +1418,7 @@ pub fn load(io: std.Io, alloc: std.mem.Allocator, environ: std.process.Environ) 
     var cfg = Config{
         .base_dir = "",
         .models = .init(alloc),
+        .special_models = .init(alloc),
     };
     errdefer cfg.deinit(alloc);
 
@@ -1772,19 +1805,64 @@ pub fn applyModelThinkingOverrides(self: *Config, alloc: std.mem.Allocator, io: 
 fn appendCatalogModels(alloc: std.mem.Allocator, cfg: *Config, po: std.json.ObjectMap, pid: []const u8, key: []const u8) !usize {
     const prov_base = Catalog.str(po, "baseUrl") orelse "";
     var added: usize = 0;
-    const mv = po.get("models") orelse return 0;
-    const marr = switch (mv) {
-        .array => |a| a,
-        else => return 0,
-    };
-    for (marr.items) |mi| {
-        const mo = switch (mi) {
-            .object => |o| o,
-            else => continue,
-        };
-        if (try appendCatalogModel(alloc, cfg, mo, pid, prov_base, key)) added += 1;
+    switch (po.get("models") orelse .null) {
+        .array => |a| for (a.items) |mi| switch (mi) {
+            .object => |o| {
+                if (try appendCatalogModel(alloc, cfg, o, pid, prov_base, key)) added += 1;
+            },
+            else => {},
+        },
+        else => {},
+    }
+    // Non-chat models (classifier + image) for the codemode `models.*` API.
+    switch (po.get("special") orelse .null) {
+        .array => |a| for (a.items) |mi| switch (mi) {
+            .object => |o| {
+                if (try appendSpecialModel(alloc, cfg, o, pid, prov_base, key)) added += 1;
+            },
+            else => {},
+        },
+        else => {},
     }
     return added;
+}
+
+/// Append one catalog classifier/image model to cfg.special_models (the
+/// codemode `models.*` registry); false when the object has no id/baseUrl.
+fn appendSpecialModel(alloc: std.mem.Allocator, cfg: *Config, mo: std.json.ObjectMap, pid: []const u8, prov_base: []const u8, key: []const u8) !bool {
+    const mid = Catalog.str(mo, "id") orelse return false;
+    const m_api = Catalog.str(mo, "api") orelse "";
+    const m_base = Catalog.str(mo, "baseUrl") orelse prov_base;
+    if (m_base.len == 0) return false;
+    const mtype: ModelType = if (std.mem.eql(u8, Catalog.str(mo, "type") orelse "", "image")) .image else .classifier;
+    var input_image = false;
+    var output_image = false;
+    if (Catalog.str(mo, "input")) |inp| {
+        input_image = std.mem.indexOf(u8, inp, "\"image\"") != null;
+    }
+    if (Catalog.str(mo, "output")) |outp| {
+        output_image = std.mem.indexOf(u8, outp, "\"image\"") != null;
+    }
+    try cfg.special_models.append(.{
+        .provider = try alloc.dupe(u8, pid),
+        .id = try alloc.dupe(u8, mid),
+        .name = try alloc.dupe(u8, Catalog.str(mo, "name") orelse mid),
+        .base_url = try alloc.dupe(u8, m_base),
+        .api = try alloc.dupe(u8, m_api),
+        .api_key = try alloc.dupe(u8, key),
+        .context_window = @intCast(numIn(mo, "ctx") orelse 128000),
+        .model_type = mtype,
+        .cost_input = floatIn(mo, "ci"),
+        .cost_output = floatIn(mo, "co"),
+        .cost_cache_read = floatIn(mo, "cr"),
+        .cost_cache_write = floatIn(mo, "cw"),
+        .cost_image_output = floatIn(mo, "io"),
+        .input_image = input_image,
+        .output_image = output_image,
+        .image_input_compat = if (Catalog.str(mo, "imageInput")) |s| try alloc.dupe(u8, s) else null,
+        .image_opt_in_header = boolIn(mo, "optIn", false),
+    });
+    return true;
 }
 
 /// Append one catalog model object to cfg.models; false when the object has

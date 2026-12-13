@@ -1,7 +1,17 @@
 #!/usr/bin/env python3
 """Generate src/ai/catalog.json from pi-ai's model catalog (pi 1.9.1).
-Only chat models on the four wire protocols rpi implements, from providers
-that authenticate via a plain API-key env var (matches pi env-api-keys.js).
+Chat models on the four wire protocols rpi implements, from providers that
+authenticate via a plain API-key env var (matches pi env-api-keys.js).
+
+Also emits a top-level "special" list (pi 1.9.1 codemode `models.*` support):
+classifier and image models on reachable wire protocols, so the codemode
+sandbox can run `models.classify()` / `models.generateImages()`.
+  typesafe-system-one        classifier (baseten/openrouter/typesafe/github-copilot/...)
+  openai-decisions           classifier (openai/github-copilot)
+  openrouter-images          image (POST /images, b64_json)
+  openrouter-chat-images     image (POST /chat/completions, modalities)
+Skipped: cloudflare-* (placeholder baseUrls), pi-image/pi-decision (radius),
+llama-cpp-classify (needs llama-server /tokenize//apply-template//completion).
 
 Excluded pi 1.9.1 providers and why:
   amazon-bedrock      AWS credential chain (no single env key)
@@ -22,6 +32,13 @@ PI_DATA = os.path.expanduser(
 OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src/ai/catalog.json")
 
 APIS = {"openai-completions", "anthropic-messages", "openai-responses", "google-generative-ai"}
+# Non-chat model types for the codemode `models.*` API (pi 1.9.1).
+SPECIAL_APIS = {
+    "typesafe-system-one",
+    "openai-decisions",
+    "openrouter-images",
+    "openrouter-chat-images",
+}
 # pi env-api-keys.js: some providers accept several vars; the catalog stores
 # the FIRST (primary) one — rpi resolves a single env var per provider.
 ENV = {
@@ -58,6 +75,7 @@ ENV = {
     "opencode": "OPENCODE_API_KEY",
     "opencode-go": "OPENCODE_API_KEY",
     "vercel-ai-gateway": "AI_GATEWAY_API_KEY",
+    "typesafe": "TYPESAFE_API_KEY",
     "xiaomi-token-plan-cn": "XIAOMI_TOKEN_PLAN_CN_API_KEY",
     "xiaomi-token-plan-ams": "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
     "xiaomi-token-plan-sgp": "XIAOMI_TOKEN_PLAN_SGP_API_KEY",
@@ -74,20 +92,35 @@ for f in sorted(glob.glob(PI_DATA + "/*.json")):
     except Exception:
         continue
     models = []
+    specials = []
     seen = set()
     for api, group in d.items():
-        if api not in APIS or not isinstance(group, dict):
+        if api not in APIS and api not in SPECIAL_APIS:
+            continue
+        if not isinstance(group, dict):
             continue
         for key, m in sorted(group.items()):
-            if not key.startswith("chat:") or not isinstance(m, dict):
+            if not isinstance(m, dict):
                 continue
+            if api in APIS:
+                if not key.startswith("chat:"):
+                    continue
+            else:
+                mtype = m.get("type")
+                if mtype not in ("classifier", "image"):
+                    continue
             mid = m.get("id")
-            if not mid or (pid, mid) in seen:
+            # A model id can be both chat and classifier (openai gpt-6-luna):
+            # dedupe per (provider, id, type), not per id.
+            mtype = "chat" if api in APIS else m.get("type")
+            if not mid or (pid, mid, mtype) in seen:
                 continue
             base = m.get("baseUrl", "")
             if not base:
                 continue  # azure-style: endpoint is user-supplied
-            seen.add((pid, mid))
+            if "{" in base or "}" in base:
+                continue  # cloudflare placeholders rpi does not interpolate
+            seen.add((pid, mid, mtype))
             cost = m.get("cost") or {}
             compat = m.get("compat") or {}
             tmap = m.get("thinkingLevelMap") or {}
@@ -98,6 +131,27 @@ for f in sorted(glob.glob(PI_DATA + "/*.json")):
                 # Keep only meaningful remappings (string values).
                 if isinstance(v, str) and v != lv:
                     filtered_map[lv] = v
+            if api in SPECIAL_APIS:
+                entry = {
+                    "type": m["type"],
+                    "id": mid,
+                    "name": m.get("name", mid),
+                    "api": m.get("api", api),
+                    "baseUrl": base,
+                    "input": m.get("input") or ["text"],
+                    "output": m.get("output") or [],
+                }
+                if cost.get("input") is not None: entry["ci"] = cost["input"]
+                if cost.get("output") is not None: entry["co"] = cost["output"]
+                if cost.get("cacheRead") is not None: entry["cr"] = cost["cacheRead"]
+                if cost.get("cacheWrite") is not None: entry["cw"] = cost["cacheWrite"]
+                if cost.get("imageOutput") is not None: entry["io"] = cost["imageOutput"]
+                if m.get("contextWindow"): entry["ctx"] = m["contextWindow"]
+                cm = m.get("compat") or {}
+                if cm.get("imageInput"): entry["imageInput"] = cm["imageInput"]
+                if "sendImageOptInHeader" in cm: entry["optIn"] = bool(cm["sendImageOptInHeader"])
+                specials.append(entry)
+                continue
             entry = {
                 "id": mid,
                 "name": m.get("name", mid),
@@ -116,9 +170,9 @@ for f in sorted(glob.glob(PI_DATA + "/*.json")):
             if tf: entry["tf"] = tf
             if filtered_map: entry["map"] = filtered_map
             models.append(entry)
-    if not models:
+    if not models and not specials:
         continue
-    base = models[0].get("baseUrl", "")
+    base = (models or specials)[0].get("baseUrl", "")
     name = {"openai": "OpenAI", "anthropic": "Anthropic", "google": "Google",
             "xai": "xAI", "zai": "Z.ai", "zai-coding-cn": "Z.ai Coding CN",
             "deepseek": "DeepSeek", "moonshotai": "Moonshot AI",
@@ -136,19 +190,24 @@ for f in sorted(glob.glob(PI_DATA + "/*.json")):
             "qwen-token-plan-individual": "Qwen Token Plan Individual",
             "qwen-token-plan-individual-cn": "Qwen Token Plan Individual CN",
             "opencode": "OpenCode", "opencode-go": "OpenCode Go",
+            "typesafe": "TypeSafe",
             "vercel-ai-gateway": "Vercel AI Gateway",
             "xiaomi-token-plan-cn": "Xiaomi Token Plan CN",
             "xiaomi-token-plan-ams": "Xiaomi Token Plan AMS",
             "xiaomi-token-plan-sgp": "Xiaomi Token Plan SGP"}.get(pid, pid)
-    providers[pid] = {
+    prov = {
         "id": pid, "name": name, "env": ENV[pid],
         "baseUrl": base,
-        "defaultModel": models[0]["id"],
+        "defaultModel": models[0]["id"] if models else (specials[0]["id"] if specials else ""),
         "models": models,
     }
+    if specials:
+        prov["special"] = specials
+    providers[pid] = prov
 
 out = {"providers": sorted(providers.values(), key=lambda p: p["id"])}
 total = sum(len(p["models"]) for p in out["providers"])
 with open(OUT, "w") as f:
     json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
-print(f"providers={len(out['providers'])} models={total} bytes={os.path.getsize(OUT)}")
+spec = sum(len(p.get("special", [])) for p in out["providers"])
+print(f"providers={len(out['providers'])} models={total} special={spec} bytes={os.path.getsize(OUT)}")
