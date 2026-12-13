@@ -2273,6 +2273,25 @@ pub const TUI = struct {
                 return std.mem.order(u8, a.name, b.name) == .lt;
             }
         }.f);
+        // pi: llama.cpp is a local-server provider not in the catalog; it
+        // appears in the login list so /login llama.cpp works (pi
+        // createLlamaProvider registers it as a provider with a login flow).
+        const llama_id = "llama.cpp";
+        const llama_name = "llama.cpp";
+        if (provider_ref) |ref| {
+            const r = std.mem.trim(u8, ref, " ");
+            if (r.len == 0 or std.ascii.eqlIgnoreCase(llama_id, r) or std.ascii.eqlIgnoreCase(llama_name, r)) {
+                if (self.login_len < LOGIN_MAX) {
+                    self.loginSetProvider(self.login_len, llama_id, llama_name, "LLAMA_BASE_URL");
+                    self.login_len += 1;
+                }
+            }
+        } else {
+            if (self.login_len < LOGIN_MAX) {
+                self.loginSetProvider(self.login_len, llama_id, llama_name, "LLAMA_BASE_URL");
+                self.login_len += 1;
+            }
+        }
         for (all) |p| {
             if (self.login_len >= LOGIN_MAX) break;
             if (provider_ref) |ref| {
@@ -2410,8 +2429,28 @@ pub const TUI = struct {
         @memcpy(self.login_prev_model[0..n], prev[0..n]);
         self.login_prev_model_len = n;
         self.menu_mode = .login_key;
-        self.login_secret = true;
+        // llama.cpp enters a server URL (not a secret); pi shows the URL as
+        // a plain text field with the default as a placeholder.
+        self.login_secret = !std.ascii.eqlIgnoreCase(provider_id, "llama.cpp");
         self.editor.clear() catch {};
+        if (std.ascii.eqlIgnoreCase(provider_id, "llama.cpp")) {
+            // Prefill the configured URL (else the default) so the user can
+            // just press Enter (pi placeholder = env ?? default).
+            blk: {
+                if (self.cfg) |cfg| {
+                    if (config.llamaAuth(self.alloc, self.io, cfg.base_dir, self.environ) catch null) |la| {
+                        const s = self.alloc.dupe(u8, la.server_url) catch {
+                            self.editor.setText("http://127.0.0.1:9931") catch {};
+                            break :blk;
+                        };
+                        // Ownership of s moves into the editor (setText dupe).
+                        self.editor.setText(s) catch self.alloc.free(s);
+                        break :blk;
+                    }
+                }
+                self.editor.setText("http://127.0.0.1:9931") catch {};
+            }
+        }
         self.force_full_repaint = true;
         self.freeMenuTextCache();
         self.redraw();
@@ -2419,8 +2458,10 @@ pub const TUI = struct {
 
     /// pi envApiKeyAuth login prompt message: "Enter <name>" where name is
     /// the auth method name (the env var for standard key providers).
+    /// llama.cpp asks for the server URL (pi createLlamaProvider login flow).
     fn loginKeyPromptName(self: *const TUI) []const u8 {
         const p = self.login_key_provider[0..self.login_key_provider_len];
+        if (std.ascii.eqlIgnoreCase(p, "llama.cpp")) return "llama.cpp server URL";
         const env = self.loginEnvOf(p);
         if (env.len > 0) return env;
         // The dialog can be opened without the selector (direct /login ref);
@@ -2429,6 +2470,13 @@ pub const TUI = struct {
             if (env2.len > 0) return env2;
         }
         return "API key";
+    }
+
+    /// true when the key dialog is configuring llama.cpp (URL entry, not a
+    /// secret key; pi createLlamaProvider login prompts a plain URL).
+    fn loginKeyIsLlama(self: *const TUI) bool {
+        const p = self.login_key_provider[0..self.login_key_provider_len];
+        return std.ascii.eqlIgnoreCase(p, "llama.cpp");
     }
 
     /// Catalog env var for a provider (owned scratch copy through a static
@@ -2535,6 +2583,10 @@ pub const TUI = struct {
     pub fn loginKeySubmit(self: *TUI) void {
         const pid = self.alloc.dupe(u8, self.login_key_provider[0..self.login_key_provider_len]) catch return;
         defer self.alloc.free(pid);
+        if (self.loginKeyIsLlama()) {
+            self.loginLlamaSubmit();
+            return;
+        }
         const key_raw = self.editor.getText() catch "";
         const key = std.mem.trim(u8, key_raw, " \t");
         if (key.len == 0) {
@@ -2594,6 +2646,95 @@ pub const TUI = struct {
         }
         self.force_full_repaint = true;
         self.redraw();
+    }
+
+    /// pi createLlamaProvider login: save the server URL as a llama.cpp
+    /// credential (auth.json env.LLAMA_BASE_URL) and verify the server is
+    /// reachable by listing its catalog. On success the models are injected
+    /// into the session so /model lists them.
+    fn loginLlamaSubmit(self: *TUI) void {
+        const cfg = self.cfg orelse return;
+        const url_raw = self.editor.getText() catch "";
+        const url = std.mem.trim(u8, url_raw, " \t");
+        if (url.len == 0) {
+            self.note("Enter the llama.cpp server URL (Escape to cancel)", .{});
+            self.redraw();
+            return;
+        }
+        const norm = llama.normalizeServerUrl(self.alloc, url) catch url;
+        defer if (norm.ptr != url.ptr) self.alloc.free(norm);
+        // pi: verify the server is reachable before saving (list()).
+        var client = llama.Client.init(self.alloc, self.io, norm, "") catch {
+            self.note("/login llama.cpp: could not initialise the client", .{});
+            return;
+        };
+        defer client.deinit();
+        const catalog = client.list() catch {
+            self.note("/login llama.cpp: could not reach the llama.cpp server at {s} (is it running?)", .{norm});
+            return;
+        };
+        // Save the credential (empty key → "local").
+        config.saveLlamaAuth(self.alloc, self.io, cfg.base_dir, norm, "") catch {
+            llama.freeCatalog(catalog, self.alloc);
+            self.note("/login llama.cpp: failed to write auth.json", .{});
+            return;
+        };
+        // Inject the selectable chat models into the session (pi syncCatalog).
+        const n = self.injectLlamaModels(catalog, norm);
+        llama.freeCatalog(catalog, self.alloc);
+        self.closeLoginViews();
+        self.menu_mode = .hidden;
+        self.editor.clear() catch {};
+        self.note("\x1b[90mConfigured llama.cpp server {s} ({d} model(s)). Credentials saved to {s}/auth.json\x1b[0m", .{ norm, n, cfg.base_dir });
+        self.force_full_repaint = true;
+        self.redraw();
+    }
+
+    /// Fetch the selectable chat models from a catalog and append them to
+    /// cfg.models (dedup by provider+id). Returns the count added.
+    fn injectLlamaModels(self: *TUI, catalog: []const llama.RouterModel, server_url: []const u8) usize {
+        const cfg = self.cfg orelse return 0;
+        const autoload = blk: {
+            var client = llama.Client.init(self.alloc, self.io, server_url, "") catch break :blk false;
+            defer client.deinit();
+            const p = client.props(null) catch break :blk false;
+            break :blk p.models_autoload == true;
+        };
+        const sel = llama.selectableEntries(self.alloc, catalog, autoload) catch return 0;
+        defer self.alloc.free(sel);
+        const inf = llama.inferenceUrl(self.alloc, server_url) catch return 0;
+        defer self.alloc.free(inf);
+        var added: usize = 0;
+        for (sel) |e| {
+            if (!llama.isChatModel(e.model)) continue;
+            const m = llama.toConfigModel(self.alloc, e.model, inf, null) catch continue;
+            // Skip if already present (provider+id).
+            var exists = false;
+            for (cfg.models.items) |*x| {
+                if (std.mem.eql(u8, x.provider, m.provider) and std.mem.eql(u8, x.id, m.id)) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (exists) {
+                self.freeLlamaModel(m);
+            } else {
+                cfg.models.append(m) catch continue;
+                added += 1;
+            }
+        }
+        return added;
+    }
+
+    /// Release the owned fields of a config.Model (mirrors config deinit).
+    fn freeLlamaModel(self: *TUI, m: config.Config.Model) void {
+        self.alloc.free(m.provider);
+        self.alloc.free(m.id);
+        self.alloc.free(m.name);
+        self.alloc.free(m.base_url);
+        self.alloc.free(m.api_key);
+        self.alloc.free(m.api);
+        for (m.thinking_level_map) |slot| if (slot) |s| self.alloc.free(s);
     }
 
     /// pi defaultModelPerProvider resolution for the freshly authenticated
