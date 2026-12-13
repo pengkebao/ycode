@@ -590,6 +590,15 @@ fn extUiRequestCb(udata: ?*anyopaque, req_json: [*:0]const u8) callconv(.c) [*c]
     return @ptrCast(r);
 }
 
+// Q3E: non-blocking extension UI state setters (ctx.ui.setStatus/...).
+// The C trampoline hands a `{"op":..., ...}` JSON string; the TUI applies it
+// under the render mutex and redraws. Runs on the calling thread (main or
+// the turn watcher) — never blocks.
+fn extUiStateCb(udata: ?*anyopaque, json: [*:0]const u8) callconv(.c) void {
+    const t: *tui.TUI = @ptrCast(@alignCast(udata orelse return));
+    t.applyExtUiState(std.mem.span(json));
+}
+
 fn extJsonStrField(o: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     return switch (o.get(key) orelse return null) {
         .string => |s| s,
@@ -2925,6 +2934,7 @@ pub fn main(init: std.process.Init) !void {
         ext.setAppendUsageCallback(&extAppendUsageCb, null);
         ext.setUiNotifyCallback(&extUiNotifyCb, @ptrCast(&t));
         ext.setUiRequestCallback(&extUiRequestCb, @ptrCast(&t));
+        ext.setUiStateCallback(&extUiStateCb, @ptrCast(&t));
         // Persisted history → visible transcript (pi: renderInitialMessages
         // runs whenever the session has messages — continue/resume/--session).
         t.replaySession();

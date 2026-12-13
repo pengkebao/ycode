@@ -62,6 +62,7 @@ extern "c" fn zpi_ext_free_c(p: ?*anyopaque) void;
 pub const ExtStringCallback = ?*const fn (udata: ?*anyopaque, json: [*:0]const u8) callconv(.c) void;
 extern "c" fn zpi_ext_set_append_usage(cb: ExtStringCallback, udata: ?*anyopaque) void;
 extern "c" fn zpi_ext_set_ui_notify(cb: ExtStringCallback, udata: ?*anyopaque) void;
+extern "c" fn zpi_ext_set_ui_state(cb: ExtStringCallback, udata: ?*anyopaque) void;
 
 // Q3D interactive UI callback: receives a request JSON string, runs a nested
 // blocking modal, and returns a malloc'd JSON value (null|true|false|"str").
@@ -492,6 +493,14 @@ pub fn setUiNotifyCallback(cb: ExtStringCallback, udata: ?*anyopaque) void {
     zpi_ext_set_ui_notify(cb, udata);
 }
 
+/// Wire the non-blocking `ctx.ui.setStatus/setWorkingMessage/setWorkingVisible/
+/// setWorkingIndicator/setHiddenThinkingLabel/setTitle` state setters (Q3E).
+/// The C trampoline hands a `{"op":..., ...}` JSON string to `cb`. Pass null
+/// to detach (the setters become no-ops).
+pub fn setUiStateCallback(cb: ExtStringCallback, udata: ?*anyopaque) void {
+    zpi_ext_set_ui_state(cb, udata);
+}
+
 /// Wire the interactive `ctx.ui.select/confirm/input/editor` callbacks (Q3D).
 /// The C trampoline hands a request JSON to `cb`, which runs a nested blocking
 /// modal and returns a malloc'd JSON value (null|true|false|"string"). Pass
@@ -660,7 +669,7 @@ fn q3dUiRequestCb(udata: ?*anyopaque, req_json: [*:0]const u8) callconv(.c) [*c]
     l.appendSlice(testing.allocator, "\n---\n") catch {};
     const res: []const u8 = if (std.mem.indexOf(u8, std.mem.span(req_json), "\"kind\":\"confirm\"") != null) "true" else "\"beta\"";
     const buf = std.heap.c_allocator.alloc(u8, res.len + 1) catch return null;
-    @memcpy(buf, res);
+    @memcpy(buf[0..res.len], res);
     buf[res.len] = 0;
     return @ptrCast(buf);
 }
@@ -698,6 +707,54 @@ test "extension: ctx.ui.select/confirm/input/editor callbacks (Q3D)" {
     try testing.expect(std.mem.indexOf(u8, q3d_req_seen.items, "\"kind\":\"input\",\"title\":\"Name?\",\"placeholder\":\"hint\"") != null);
     try testing.expect(std.mem.indexOf(u8, q3d_req_seen.items, "\"kind\":\"editor\",\"title\":\"Edit\",\"prefill\":\"prefill\"") != null);
     q3d_req_seen.deinit(testing.allocator);
+}
+
+var q3e_state_seen = std.ArrayListUnmanaged(u8).empty;
+
+/// Q3E fake TUI: records each `{"op":..., ...}` state JSON handed over by the
+/// C trampoline (the same path main.zig's applyExtUiState consumes).
+fn q3eStateCb(udata: ?*anyopaque, json: [*:0]const u8) callconv(.c) void {
+    const l: *std.ArrayListUnmanaged(u8) = @ptrCast(@alignCast(udata orelse return));
+    l.appendSlice(testing.allocator, std.mem.span(json)) catch {};
+    l.appendSlice(testing.allocator, "\n---\n") catch {};
+}
+
+test "extension: ctx.ui non-blocking state setters (Q3E)" {
+    var rt = try Runtime.init(testing.allocator);
+    defer rt.deinit();
+    setUiStateCallback(q3eStateCb, @ptrCast(&q3e_state_seen));
+    defer setUiStateCallback(null, null);
+    defer q3e_state_seen.deinit(testing.allocator);
+    const src =
+        \\export default function (pi) {
+        \\  pi.registerTool({
+        \\    name: "state",
+        \\    description: "ui state",
+        \\    parameters: { type: "object" },
+        \\    execute: async (id, params, signal, onUpdate, ctx) => {
+        \\      ctx.ui.setStatus("build", "compiling");
+        \\      ctx.ui.setWorkingMessage("Thinking hard");
+        \\      ctx.ui.setWorkingVisible(false);
+        \\      ctx.ui.setWorkingIndicator({ frames: ["a", "b"] });
+        \\      ctx.ui.setHiddenThinkingLabel("pondering");
+        \\      ctx.ui.setTitle("my title");
+        \\      ctx.ui.setFooter(undefined);
+        \\      ctx.ui.setHeader(undefined);
+        \\      return { content: [{ type: "text", text: "ok" }] };
+        \\    },
+        \\  });
+        \\}
+    ;
+    rt.loadModule(src, "state.js");
+    const out = rt.runTool(0, "{}") orelse return error.NoResult;
+    defer testing.allocator.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "ok") != null);
+    try testing.expect(std.mem.indexOf(u8, q3e_state_seen.items, "\"op\":\"status\",\"key\":\"build\",\"text\":\"compiling\"") != null);
+    try testing.expect(std.mem.indexOf(u8, q3e_state_seen.items, "\"op\":\"working_message\",\"text\":\"Thinking hard\"") != null);
+    try testing.expect(std.mem.indexOf(u8, q3e_state_seen.items, "\"op\":\"working_visible\",\"v\":false") != null);
+    try testing.expect(std.mem.indexOf(u8, q3e_state_seen.items, "\"op\":\"working_indicator\",\"frames\":[\"a\",\"b\"]") != null);
+    try testing.expect(std.mem.indexOf(u8, q3e_state_seen.items, "\"op\":\"hidden_thinking\",\"text\":\"pondering\"") != null);
+    try testing.expect(std.mem.indexOf(u8, q3e_state_seen.items, "\"op\":\"title\",\"text\":\"my title\"") != null);
 }
 
 test "extension: ctx.ui.select without TUI is non-interactive (Q3D)" {

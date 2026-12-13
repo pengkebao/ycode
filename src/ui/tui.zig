@@ -629,6 +629,15 @@ pub const TUI = struct {
     /// Spinner glyph set (spinner.frames): braille where the font has it
     /// (POSIX, Windows Terminal), the 1/8-block bar on classic conhost.
     spinner_frames: []const []const u8 = spinner.BRAILLE_FRAMES,
+    /// Q3E: extension UI state (ctx.ui.setStatus/setWorkingMessage/...).
+    /// Guarded by render_mutex; applied by applyExtUiState.
+    ext_working_message: ?[]u8 = null,
+    ext_working_visible: bool = true,
+    ext_hidden_thinking_label: ?[]u8 = null,
+    ext_status: ?[]u8 = null,
+    ext_status_key: ?[]u8 = null,
+    ext_title: ?[]u8 = null,
+    ext_spinner_frames: ?[]const []const u8 = null,
     last_tick_ns: u64 = 0,
     bash_mode: bool = false,
     render_mutex: std.Io.Mutex = std.Io.Mutex.init,
@@ -6975,6 +6984,100 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
         self.writeRaw("\x07");
     }
 
+    /// Q3E: apply an extension UI state JSON (ctx.ui.setStatus/...).
+    /// The C trampoline hands us `{"op":..., ...}`; we parse it and update the
+    /// corresponding TUI field under the render mutex. Non-blocking: the
+    /// extension call returns immediately and the next frame reflects it.
+    pub fn applyExtUiState(self: *TUI, json: []const u8) void {
+        const parsed = std.json.parseFromSlice(std.json.Value, self.alloc, json, .{}) catch return;
+        defer parsed.deinit();
+        const o = switch (parsed.value) {
+            .object => |obj| obj,
+            else => return,
+        };
+        const op = (o.get("op")) orelse return;
+        const name = switch (op) {
+            .string => |s| s,
+            else => return,
+        };
+        var text: ?[]const u8 = null;
+        if (o.get("text")) |tv| {
+            switch (tv) {
+                .string => |s| text = s,
+                else => {},
+            }
+        }
+        var key: ?[]const u8 = null;
+        if (o.get("key")) |kv| {
+            switch (kv) {
+                .string => |s| key = s,
+                else => {},
+            }
+        }
+        var v: bool = false;
+        if (o.get("v")) |bv| {
+            switch (bv) {
+                .bool => |b| v = b,
+                else => {},
+            }
+        }
+        self.render_mutex.lock(self.io) catch return;
+        defer self.render_mutex.unlock(self.io);
+        if (std.mem.eql(u8, name, "status")) {
+            if (self.ext_status) |old| self.alloc.free(old);
+            if (self.ext_status_key) |old| self.alloc.free(old);
+            self.ext_status = if (text) |t| self.alloc.dupe(u8, t) catch null else null;
+            self.ext_status_key = if (key) |k| self.alloc.dupe(u8, k) catch null else null;
+        } else if (std.mem.eql(u8, name, "working_message")) {
+            if (self.ext_working_message) |old| self.alloc.free(old);
+            self.ext_working_message = if (text) |t| self.alloc.dupe(u8, t) catch null else null;
+        } else if (std.mem.eql(u8, name, "working_visible")) {
+            self.ext_working_visible = v;
+        } else if (std.mem.eql(u8, name, "working_indicator")) {
+            // Custom spinner frames (deep-copied so they outlive `parsed`);
+            // an empty array hides the indicator.
+            var frames: []const []const u8 = &[_][]const u8{};
+            if (o.get("frames")) |fv| {
+                switch (fv) {
+                    .array => |arr| {
+                        var list = std.array_list.Managed([]const u8).init(self.alloc);
+                        for (arr.items) |item| {
+                            switch (item) {
+                                .string => |s| list.append(self.alloc.dupe(u8, s) catch continue) catch {},
+                                else => {},
+                            }
+                        }
+                        frames = list.toOwnedSlice() catch &[_][]const u8{};
+                    },
+                    else => {},
+                }
+            }
+            if (self.ext_spinner_frames) |old| self.alloc.free(old);
+            self.ext_spinner_frames = if (frames.len == 0) null else frames;
+            self.ext_working_visible = frames.len != 0;
+        } else if (std.mem.eql(u8, name, "hidden_thinking")) {
+            if (self.ext_hidden_thinking_label) |old| self.alloc.free(old);
+            self.ext_hidden_thinking_label = if (text) |t| self.alloc.dupe(u8, t) catch null else null;
+        } else if (std.mem.eql(u8, name, "title")) {
+            if (self.ext_title) |old| self.alloc.free(old);
+            self.ext_title = if (text) |t| self.alloc.dupe(u8, t) catch null else null;
+            if (self.ext_title) |t| {
+                self.writeRaw("\x1b]0;");
+                self.writeRaw(t);
+                self.writeRaw("\x07");
+            }
+        } else {
+            return;
+        }
+        self.redraw();
+    }
+
+    /// Q3E: the collapsed-thinking line (ctx.ui.setHiddenThinkingLabel override).
+    fn extHiddenThinkingLine(self: *TUI) ![]u8 {
+        const label: []const u8 = self.ext_hidden_thinking_label orelse "Thinking…";
+        return concatOwned(self.alloc, &.{ " ", THINKING_TEXT(), "\x1b[3m· ", label, "\x1b[0m" }) catch return error.OutOfMemory;
+    }
+
     fn envGet(self: *const TUI, name: []const u8) ?[]const u8 {
         return platform.envGet(self.environ, name);
     }
@@ -7808,11 +7911,16 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
         }
         // pi CompactionStatusIndicator: "Compacting context... (esc to cancel)"
         // rendered in the border while a manual /compact runs.
-        const label: []const u8 = if (self.compacting)
+        // Q3E: ctx.ui.setWorkingMessage overrides the label; ctx.ui.
+        // setWorkingIndicator overrides the spinner frames; setWorkingVisible
+        // (false) / setWorkingIndicator({frames: []}) hide the row.
+        if (!self.ext_working_visible) return self.borderLineMore(hidden);
+        const label: []const u8 = self.ext_working_message orelse (if (self.compacting)
             " Compacting context... (esc to cancel)"
         else
-            " Working";
-        const frame = self.spinner_frames[self.spinner_frame % self.spinner_frames.len];
+            " Working");
+        const spin_set = self.ext_spinner_frames orelse self.spinner_frames;
+        const frame = spin_set[self.spinner_frame % spin_set.len];
         // The frame's real cell count: conhost's CJK font draws the block
         // glyphs two cells wide (measured at startup by calibrateAmbiguous).
         // A hardcoded 1 made the border one column too long, so every spinner
@@ -7895,11 +8003,18 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
     /// The status line: usage stats on the left, the model on the right.
     fn statusLine(self: *TUI) ![]u8 {
         const model = self.session.model;
-        return footer.statsLine(self.alloc, self.footer_stats, .{
+        var line = footer.statsLine(self.alloc, self.footer_stats, .{
             .id = model.id,
             .provider = if (self.multi_provider) model.provider else null,
             .thinking = if (model.reasoning) levelStr(self.session.thinking_level) else null,
-        }, self.width);
+        }, self.width) catch return error.OutOfMemory;
+        // Q3E: ctx.ui.setStatus(key, text) shows the status in the footer.
+        if (self.ext_status) |st| {
+            const prefixed = try std.fmt.allocPrint(self.alloc, "{s}\x1b[2m · {s}\x1b[0m", .{ line, st });
+            self.alloc.free(line);
+            line = prefixed;
+        }
+        return line;
     }
 
     /// All transcript lines in display order: the scrollback blocks split
@@ -8011,7 +8126,7 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
                     if (b == idx) shut = true;
                 }
                 if (shut) {
-                    const line = concatOwned(self.alloc, &.{ " ", THINKING_TEXT(), "\x1b[3m· Thinking…\x1b[0m" }) catch break :blk null;
+                    const line = self.extHiddenThinkingLine() catch break :blk null;
                     break :blk line;
                 }
                 self.renderThinkingBlock(raw, &block);
@@ -9763,7 +9878,7 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
             if (self.thinking_collapsed) {
                 // Clicked shut: a single "Thinking…" line (pi's collapsed
                 // streaming-thinking display); clicking again expands.
-                if (concatOwned(self.alloc, &.{ " ", THINKING_TEXT(), "\x1b[3m· Thinking…\x1b[0m" })) |line| {
+                if (self.extHiddenThinkingLine()) |line| {
                     try out.append(self.alloc, line);
                     think_rows = 1;
                 } else |_| {}
