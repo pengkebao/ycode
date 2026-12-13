@@ -313,6 +313,20 @@ pub fn build(b: *std.Build) void {
     const test_mcp_step = b.step("test:mcp", "Run the MCP client tests");
     test_mcp_step.dependOn(&run_mcp_tests.step);
 
+    // Shell abstraction tests (E6 powershell wrapping + exec): native only.
+    const shell_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/test_shell.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
+    const shell_tests = b.addTest(.{
+        .name = "shell",
+        .root_module = shell_test_mod,
+    });
+    const run_shell_tests = b.addRunArtifact(shell_tests);
+    const test_shell_step = b.step("test:shell", "Run the shell abstraction tests");
+    test_shell_step.dependOn(&run_shell_tests.step);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     const run_step = b.step("run", "Run the app");

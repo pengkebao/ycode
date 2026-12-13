@@ -76,7 +76,7 @@ jobs:
         run: zig build
       - name: Test suites
         run: |
-          for t in js codemode codemode-tool extension keybindings llama models mcp; do
+          for t in js codemode codemode-tool extension keybindings llama models mcp shell; do
             echo "==> test:$t"
             zig build test:$t
           done

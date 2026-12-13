@@ -526,6 +526,113 @@ fn executeBash(_: *const Tool, args_json: []const u8, ctx: *ExecutionContext) To
     return .{ .content = text.toOwnedSlice() catch "", .is_error = is_error };
 }
 
+// ── powershell (Windows only, E6) ─────────────────────────────────
+//
+// pi's `powershell` tool: a dedicated shell tool that runs commands through
+// Windows PowerShell with a UTF-8 output prefix and a 5.1 exit-code suffix
+// (so a piped native command's stderr-as-error doesn't flip the exit code,
+// #8842). On non-Windows hosts the tool is not registered (pi throws
+// "powershell is only available on Windows"), so the LLM's `bash` tool —
+// which already falls back to PowerShell on Windows — is the only shell.
+
+const powershellParams = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"PowerShell command to execute\"},\"timeout\":{\"type\":\"number\",\"description\":\"Timeout in seconds (optional, no default timeout)\"}},\"required\":[\"command\"]}";
+
+const powershellDescription = std.fmt.comptimePrint(
+    "Execute a PowerShell command in the current working directory. Returns stdout and stderr. Output is truncated to last {d} lines or {d}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.",
+    .{ truncate.DEFAULT_MAX_LINES, truncate.DEFAULT_MAX_BYTES / 1024 });
+
+pub fn registerPowerShell(registry: *Registry) !void {
+    try registry.register(.{
+        .name = "powershell",
+        .description = powershellDescription,
+        .parameters_json = powershellParams,
+        .execute = executePowerShell,
+    });
+}
+
+fn executePowerShell(_: *const Tool, args_json: []const u8, ctx: *ExecutionContext) ToolResult {
+    var parsed_args = parseArgs(args_json, ctx.alloc) orelse
+        return err(ctx.alloc, "error: invalid JSON");
+    defer parsed_args.deinit();
+    const obj = parsed_args.value;
+
+    const command = getStr(obj, "command") orelse
+        return err(ctx.alloc, "error: missing command");
+    if (command.len == 0) return err(ctx.alloc, "error: empty command");
+
+    const timeout: ?f64 = getFloat(obj, "timeout");
+
+    // Wrap the user command with the UTF-8 prefix and (on Windows 5.1) the
+    // exit-code suffix. The result owns its buffer; free it after exec.
+    const full_cmd = shell.buildPowerShellCommand(ctx.alloc, command) catch
+        return err(ctx.alloc, "error: oom");
+    defer ctx.alloc.free(full_cmd);
+
+    var out = std.array_list.Managed(u8).init(ctx.alloc);
+    defer out.deinit();
+    const res = shell.exec(ctx.alloc, ctx.io, shell.powershellConfig(), full_cmd, .{
+        .timeout = timeout,
+        .abort_check = ctx.abort_check,
+        .abort_ctx = ctx.abort_ctx,
+        .on_data = ctx.on_output,
+        .on_data_ctx = ctx.on_output_ctx,
+    }, &out) catch |e| {
+        return .{
+            .content = std.fmt.allocPrint(ctx.alloc, "error: {s}", .{@errorName(e)}) catch "",
+            .is_error = true,
+        };
+    };
+
+    // Truncate the collected output (keep the tail).
+    const trunc = truncate.truncateTail(ctx.alloc, out.items) catch {
+        ctx.alloc.free(out.items);
+        return err(ctx.alloc, "error: oom");
+    };
+    defer ctx.alloc.free(trunc.content);
+
+    var text = std.array_list.Managed(u8).init(ctx.alloc);
+    defer text.deinit();
+    if (trunc.content.len == 0) {
+        text.appendSlice("(no output)") catch return err(ctx.alloc, "error: oom");
+    } else {
+        text.appendSlice(trunc.content) catch return err(ctx.alloc, "error: oom");
+    }
+
+    // Truncation marker + temp file.
+    var full_path: ?[]u8 = null;
+    defer if (full_path) |p| ctx.alloc.free(p);
+    if (trunc.truncated) {
+        full_path = saveFullOutput(ctx.alloc, ctx.io, out.items);
+        const marker = buildTruncationMarker(ctx.alloc, trunc, full_path);
+        if (marker) |m| {
+            text.appendSlice("\n\n") catch return err(ctx.alloc, "error: oom");
+            text.appendSlice(m) catch return err(ctx.alloc, "error: oom");
+            ctx.alloc.free(m);
+        }
+    }
+
+    // Status: timeout / aborted / exit code.
+    var is_error = false;
+    if (res.timed_out) {
+        const t = std.fmt.allocPrint(ctx.alloc, "\n\nCommand timed out after {d} seconds", .{timeout orelse 0}) catch "";
+        text.appendSlice(t) catch return err(ctx.alloc, "error: oom");
+        ctx.alloc.free(t);
+        is_error = true;
+    } else if (res.aborted) {
+        text.appendSlice("\n\nCommand aborted") catch return err(ctx.alloc, "error: oom");
+        is_error = true;
+    } else if (res.exit_code) |code| {
+        if (code != 0) {
+            const t = std.fmt.allocPrint(ctx.alloc, "\n\nCommand exited with code {d}", .{code}) catch "";
+            text.appendSlice(t) catch return err(ctx.alloc, "error: oom");
+            ctx.alloc.free(t);
+            is_error = true;
+        }
+    }
+
+    return .{ .content = text.toOwnedSlice() catch "", .is_error = is_error };
+}
+
 // ── read ────────────────────────────────────────────────────────────
 
 const readParams = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path to read\"},\"offset\":{\"type\":\"integer\",\"description\":\"Line number to start from (1-indexed)\"},\"limit\":{\"type\":\"integer\",\"description\":\"Maximum number of lines to read\"}},\"required\":[\"path\"]}";
@@ -1311,6 +1418,10 @@ pub fn registerFind(registry: *Registry) !void {
 
 pub fn registerAll(registry: *Registry) !void {
     try registerBash(registry);
+    // E6: a dedicated `powershell` tool, Windows only (pi's powershell.js).
+    // On other hosts the `bash` tool already falls back to PowerShell on
+    // Windows, and pi itself refuses to expose `powershell` off-Windows.
+    if (builtin.os.tag == .windows) try registerPowerShell(registry);
     try registerRead(registry);
     try registerWrite(registry);
     try registerEdit(registry);

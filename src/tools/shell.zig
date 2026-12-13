@@ -39,6 +39,49 @@ pub fn defaultConfig() ShellConfig {
         .{ .shell = "/bin/sh", .args = &.{"-c"} };
 }
 
+/// PowerShell-specific shell config (pi `getPowerShellConfig`): pwsh on PATH,
+/// falling back to Windows PowerShell 5.1. Used by the dedicated `powershell`
+/// tool (registered only on Windows). The exit suffix below only applies to
+/// 5.1 (`powershell.exe`), not PowerShell 7 (`pwsh.exe`), because 5.1 turns
+/// redirected native stderr into error records that set `$?` false (#8842).
+pub fn powershellConfig() ShellConfig {
+    return .{ .shell = "powershell", .args = &.{"-NoProfile", "-Command"} };
+}
+
+/// Prepend to every PowerShell command so native output is UTF-8 (pi
+/// `UTF8_OUTPUT_PREFIX`). Comptime-selected so it's a no-op off Windows.
+pub const POWERSHELL_UTF8_PREFIX = if (builtin.os.tag == .windows)
+    "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n"
+else
+    "";
+
+/// Append after a PowerShell command so a non-zero native exit (e.g. a piped
+/// `git push 2>&1` under 5.1) doesn't make the whole invocation exit 1 when
+/// the last failure is only a `NativeCommandError` record (pi
+/// `WINDOWS_POWERSHELL_EXIT_SUFFIX`). Only applied when the shell is
+/// `powershell.exe` (5.1) AND the user command doesn't end in a backtick
+/// (a trailing backtick would continue the last line into the suffix).
+pub const POWERSHELL_EXIT_SUFFIX = "\n;\nif ($?) { exit 0 }\nif (($LASTEXITCODE -eq 0) -and (\"$($Error[0].FullyQualifiedErrorId)\" -like \"NativeCommandError*\")) { exit 0 }\nexit 1";
+
+/// Decide whether the 5.1 exit suffix should be appended to a PowerShell
+/// command: only on Windows (where the `powershell` shell is 5.1) and only
+/// when the command does not end in a backtick (a trailing backtick would
+/// continue the user's last line into the suffix, so such commands are left
+/// unchanged — pi does the same). Split out so it's testable off-Windows.
+pub fn powershellNeedsSuffix(is_windows: bool, command: []const u8) bool {
+    return is_windows and command.len > 0 and !std.mem.endsWith(u8, command, "`");
+}
+
+/// Build the full command line for the powershell tool: UTF-8 prefix + the
+/// user command + the 5.1 exit suffix (when applicable). Returns an owned
+/// `[]u8` (caller frees) on success.
+pub fn buildPowerShellCommand(alloc: std.mem.Allocator, command: []const u8) ![]u8 {
+    if (powershellNeedsSuffix(builtin.os.tag == .windows, command)) {
+        return std.fmt.allocPrint(alloc, "{s}{s}{s}", .{ POWERSHELL_UTF8_PREFIX, command, POWERSHELL_EXIT_SUFFIX });
+    }
+    return std.fmt.allocPrint(alloc, "{s}{s}", .{ POWERSHELL_UTF8_PREFIX, command });
+}
+
 pub const ExecOptions = struct {
     /// Timeout in seconds (null = no timeout).
     timeout: ?f64 = null,
@@ -287,6 +330,43 @@ test "defaultConfig" {
     } else {
         try std.testing.expectEqualStrings("/bin/sh", cfg.shell);
     }
+}
+
+test "powershellNeedsSuffix: windows only, no trailing backtick" {
+    // Not on Windows -> never.
+    try std.testing.expect(!powershellNeedsSuffix(false, "Get-ChildItem"));
+    // On Windows, normal command -> yes.
+    try std.testing.expect(powershellNeedsSuffix(true, "Get-ChildItem"));
+    // A command ending in a space (not a backtick) still gets the suffix.
+    try std.testing.expect(powershellNeedsSuffix(true, "Get-ChildItem |"));
+    // Trailing backtick (line continuation) -> no, leave unchanged.
+    try std.testing.expect(!powershellNeedsSuffix(true, "foo `"));
+    // Empty command -> no.
+    try std.testing.expect(!powershellNeedsSuffix(true, ""));
+}
+
+test "buildPowerShellCommand: prefix always, suffix per platform" {
+    const alloc = std.testing.allocator;
+    const is_win = builtin.os.tag == .windows;
+    // Normal command.
+    const cmd1 = try buildPowerShellCommand(alloc, "Get-ChildItem");
+    if (is_win) {
+        try std.testing.expect(std.mem.startsWith(u8, cmd1, POWERSHELL_UTF8_PREFIX));
+        try std.testing.expect(std.mem.indexOf(u8, cmd1, "Get-ChildItem") != null);
+        try std.testing.expect(std.mem.indexOf(u8, cmd1, POWERSHELL_EXIT_SUFFIX) != null);
+    } else {
+        // Off-Windows: only the prefix (empty) + the command, no suffix.
+        try std.testing.expectEqualStrings(cmd1, "Get-ChildItem");
+    }
+    alloc.free(cmd1);
+    // Trailing backtick -> no suffix even on Windows.
+    const cmd2 = try buildPowerShellCommand(alloc, "foo `");
+    if (is_win) {
+        try std.testing.expect(std.mem.indexOf(u8, cmd2, POWERSHELL_EXIT_SUFFIX) == null);
+    } else {
+        try std.testing.expectEqualStrings(cmd2, "foo `");
+    }
+    alloc.free(cmd2);
 }
 
 const OnDataTest = struct {
