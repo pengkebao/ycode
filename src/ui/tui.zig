@@ -265,7 +265,7 @@ pub const TUI = struct {
     /// /llama sub-state (pi extensions/llama/ui.js LlamaView): the model list,
     /// a progress bar (load/unload/download), an unload confirm, or the
     /// download repo input.
-    const LlamaSub = enum { list, busy, confirm, download_input };
+    const LlamaSub = enum { list, busy, confirm, download_search, download_quant, download_gated };
 
     /// One row of the /llama model list (pi classifyLlamaModels + compare).
     const LlamaRow = struct {
@@ -689,6 +689,39 @@ pub const TUI = struct {
     llama_confirm_model: [256]u8 = undefined,
     llama_confirm_model_len: usize = 0,
     llama_confirm_sel: usize = 0, // 0 = Yes, 1 = No
+    // ---- /llama Hugging Face download flow (pi HuggingFaceSearch) ----
+    /// Search results (owned; swapped in from the search thread on poll).
+    hf_results: std.array_list.Managed(llama.HfSearchHit),
+    hf_sel: usize = 0,
+    /// Status line ("Type at least 2 characters" / "Searching…" / error).
+    hf_status: [256]u8 = undefined,
+    hf_status_len: usize = 0,
+    /// The query currently displayed (owned; null until first search).
+    hf_query: ?[]u8 = null,
+    /// Debounced query waiting to be searched (owned).
+    hf_pending: ?[]u8 = null,
+    /// Monotonic-ms deadline for the pending search (null = none).
+    hf_search_at: ?u64 = null,
+    /// Background search/details thread + completion flag (compaction pattern).
+    hf_op: enum { none, search, details } = .none,
+    hf_thread: std.Thread = undefined,
+    hf_thread_active: bool = false,
+    hf_done: bool = false,
+    hf_done_ok: bool = false,
+    hf_done_err: ?[]u8 = null,
+    /// The selected repo id (owned) once the user picks a result.
+    hf_repo: ?[]u8 = null,
+    /// Pending results list from the search thread (main thread adopts it).
+    hf_results_in: ?std.array_list.Managed(llama.HfSearchHit) = null,
+    /// Pending details from the details thread (main thread adopts it).
+    hf_details_in: ?llama.HfDetails = null,
+    /// Quantization list for the quant selector (owned; from details).
+    hf_quants: []const llama.HfQuant = &.{},
+    hf_quant_sel: usize = 0,
+    /// Whether the picked repo is gated (needs HF_TOKEN access).
+    hf_gated: bool = false,
+    /// True once the user has moved the selection (pi selectionTouched).
+    hf_sel_touched: bool = false,
     /// Background op thread (load/unload/download wait).
     llama_thread: std.Thread = undefined,
     llama_thread_active: bool = false,
@@ -1234,7 +1267,7 @@ pub const TUI = struct {
         // Modal dialogs (settings, session/tree/fork pickers, the /mcp
         // manager, scoped-models) are not driven by editor text.
         switch (self.menu_mode) {
-            .settings, .sessions, .tree, .forksel, .mcp, .mcp_server, .mcp_tools, .mcp_exposure, .trust, .scoped, .model_selector, .thinking_selector, .themes, .login_select, .login_key, .logout_select => return,
+            .settings, .sessions, .tree, .forksel, .mcp, .mcp_server, .mcp_tools, .mcp_exposure, .trust, .scoped, .model_selector, .thinking_selector, .themes, .login_select, .login_key, .logout_select, .llama => return,
             else => {},
         }
         const text = self.editor.getText() catch {
@@ -1890,10 +1923,9 @@ pub const TUI = struct {
             },
             .llama => {
                 // pi LlamaView: Enter activates the selected row (load/unload
-                // /download input) or submits the download repo.
-                if (self.llama_sub == .download_input) {
-                    self.llamaDownloadSubmit();
-                } else {
+                // /download search). The download sub-states handle their own
+                // keys in the main loop.
+                if (self.llama_sub == .list) {
                     self.llamaListActivate();
                 }
                 return false;
@@ -2907,10 +2939,8 @@ pub const TUI = struct {
         if (self.llama_sel >= self.llama_rows.items.len) return;
         const r = &self.llama_rows.items[self.llama_sel];
         if (r.id.len > 0 and r.id[0] == 0) {
-            // Download row → repo input box.
-            self.llama_sub = .download_input;
-            self.editor.clear() catch {};
-            self.redraw();
+            // Download row → Hugging Face search box (pi downloadModel).
+            self.openLlamaDownload();
             return;
         }
         if (r.loaded) {
@@ -2930,18 +2960,306 @@ pub const TUI = struct {
         }
     }
 
-    /// Enter on the download input: start a download for the typed repo id.
-    fn llamaDownloadSubmit(self: *TUI) void {
+    /// Release the owned Hugging Face flow state (pi HuggingFaceSearch.close).
+    fn freeHfState(self: *TUI) void {
+        for (self.hf_results.items) |*h| {
+            self.alloc.free(h.id);
+        }
+        self.hf_results.clearRetainingCapacity();
+        if (self.hf_query) |q| self.alloc.free(q);
+        self.hf_query = null;
+        if (self.hf_pending) |q| self.alloc.free(q);
+        self.hf_pending = null;
+        self.hf_search_at = null;
+        if (self.hf_done_err) |e| self.alloc.free(e);
+        self.hf_done_err = null;
+        if (self.hf_results_in) |in| {
+            for (in.items) |*h| self.alloc.free(h.id);
+            in.deinit();
+            self.hf_results_in = null;
+        }
+        if (self.hf_details_in) |d| {
+            d.free(self.alloc);
+            self.hf_details_in = null;
+        }
+        if (self.hf_repo) |r| self.alloc.free(r);
+        self.hf_repo = null;
+        self.freeHfQuants();
+        self.hf_done = false;
+        self.hf_done_ok = false;
+        self.hf_op = .none;
+        self.hf_thread_active = false;
+        self.hf_sel = 0;
+        self.hf_quant_sel = 0;
+        self.hf_gated = false;
+        self.hf_sel_touched = false;
+    }
+
+    fn freeHfQuants(self: *TUI) void {
+        for (self.hf_quants) |q| self.alloc.free(q.name);
+        if (self.hf_quants.len > 0) self.alloc.free(@constCast(self.hf_quants));
+        self.hf_quants = &.{};
+    }
+
+    /// Open the download flow (pi downloadModel → ui.searchModels): a live
+    /// Hugging Face search box. The editor holds the query.
+    pub fn openLlamaDownload(self: *TUI) void {
+        self.freeHfState();
+        self.hf_status_len = self.copyInto(self.hf_status[0..], "Type at least 2 characters");
+        self.llama_sub = .download_search;
+        self.editor.clear() catch {};
+        self.redraw();
+    }
+
+    /// pi HuggingFaceSearch.scheduleSearch: debounce 500 ms, then search on a
+    /// background thread (the HTTP call must not block the render loop).
+    fn hfScheduleSearch(self: *TUI) void {
         const raw = self.editor.getText() catch "";
-        const repo = std.mem.trim(u8, raw, " \t");
-        if (repo.len == 0) {
-            self.note("Enter a Hugging Face repo (owner/name[:quant])", .{});
+        defer self.alloc.free(raw);
+        const query = std.mem.trim(u8, raw, " \t");
+        if (self.hf_pending) |p| self.alloc.free(p);
+        self.hf_pending = self.alloc.dupe(u8, query) catch null;
+        self.hf_search_at = platform.nowMillis(self.io) + 500;
+    }
+
+    /// Called from the main loop each tick: fire the pending search once its
+    /// debounce deadline passes and no op is in flight.
+    fn hfTick(self: *TUI) void {
+        if (self.llama_sub != .download_search) return;
+        if (self.hf_search_at == null) return;
+        if (self.hf_thread_active) return;
+        if (platform.nowMillis(self.io) < self.hf_search_at.?) return;
+        if (self.hf_pending) |q| {
+            if (q.len < 2) {
+                self.hf_status_len = self.copyInto(self.hf_status[0..], "Type at least 2 characters");
+                self.hf_search_at = null;
+                self.redraw();
+                return;
+            }
+            self.hfStartSearch();
+        }
+    }
+
+    /// pi HuggingFaceSearch.runSearch: run the query on a worker thread.
+    fn hfStartSearch(self: *TUI) void {
+        const q = self.hf_pending orelse return;
+        self.hf_pending = null;
+        self.hf_search_at = null;
+        self.hf_status_len = self.copyInto(self.hf_status[0..], "Searching Hugging Face\u{2026}");
+        self.hf_op = .search;
+        self.hf_done = false;
+        self.hf_done_ok = false;
+        const dup = self.alloc.dupe(u8, q) catch {
+            self.alloc.free(q);
+            return;
+        };
+        self.alloc.free(q);
+        const spawned = std.Thread.spawn(.{}, hfSearchThread, .{ self, dup }) catch {
+            self.alloc.free(dup);
+            self.hf_op = .none;
+            self.hf_status_len = self.copyInto(self.hf_status[0..], "search failed to start");
+            self.redraw();
+            return;
+        };
+        self.hf_thread = spawned;
+        self.hf_thread_active = true;
+        self.redraw();
+    }
+
+    /// Background search worker (compaction pattern): writes hf_done; the main
+    /// loop polls it and adopts hf_results_in (the thread must not touch the
+    /// array_list the renderer reads).
+    fn hfSearchThread(t: *TUI, query: []u8) void {
+        defer t.alloc.free(query);
+        const token = llama.findHfToken(t.alloc, t.io, t.environ) catch null;
+        defer if (token) |x| t.alloc.free(x);
+        var hf = llama.HfClient.init(t.alloc, t.io, token orelse "", llama.HfClient.DEFAULT_BASE_URL) catch {
+            t.hf_done_ok = false;
+            t.hf_done_err = t.alloc.dupe(u8, "failed to init HF client") catch null;
+            t.hf_done = true;
+            return;
+        };
+        defer hf.deinit();
+        const hits = hf.search(query) catch |err| {
+            t.hf_done_ok = false;
+            t.hf_done_err = t.alloc.dupe(u8, @errorName(err)) catch null;
+            t.hf_done = true;
+            return;
+        };
+        // Move the hits into a fresh list the main thread will adopt.
+        var out = std.array_list.Managed(llama.HfSearchHit).init(t.alloc);
+        for (hits) |h| out.append(h) catch {};
+        if (hits.len > 0) t.alloc.free(hits);
+        t.hf_results_in = out;
+        t.hf_done_ok = true;
+        t.hf_done = true;
+    }
+
+    /// Background details worker (pi downloadModel "Loading model details").
+    fn hfDetailsThread(t: *TUI, id: []u8) void {
+        defer t.alloc.free(id);
+        const token = llama.findHfToken(t.alloc, t.io, t.environ) catch null;
+        defer if (token) |x| t.alloc.free(x);
+        var hf = llama.HfClient.init(t.alloc, t.io, token orelse "", llama.HfClient.DEFAULT_BASE_URL) catch {
+            t.hf_done_ok = false;
+            t.hf_done_err = t.alloc.dupe(u8, "failed to init HF client") catch null;
+            t.hf_done = true;
+            return;
+        };
+        defer hf.deinit();
+        const d = hf.details(id) catch |err| {
+            t.hf_done_ok = false;
+            t.hf_done_err = t.alloc.dupe(u8, @errorName(err)) catch null;
+            t.hf_done = true;
+            return;
+        };
+        t.hf_details_in = d;
+        t.hf_done_ok = true;
+        t.hf_done = true;
+    }
+
+    /// pi HuggingFaceSearch: the Enter key. A typed owner/repository that the
+    /// user has NOT moved away from wins (exact match); otherwise the selected
+    /// result. Then the details are fetched on a background thread.
+    fn hfSearchActivate(self: *TUI) void {
+        const raw = self.editor.getText() catch "";
+        defer self.alloc.free(raw);
+        const query = std.mem.trim(u8, raw, " \t");
+        var chosen: ?[]u8 = null;
+        if (!self.hf_sel_touched and hfLooksLikeRepo(query)) {
+            chosen = self.alloc.dupe(u8, query) catch null;
+        } else if (self.hf_results.items.len > 0 and self.hf_sel < self.hf_results.items.len) {
+            chosen = self.alloc.dupe(u8, self.hf_results.items[self.hf_sel].id) catch null;
+        }
+        if (chosen == null) return;
+        // Cancel any in-flight search.
+        self.hf_search_at = null;
+        if (self.hf_pending) |p| self.alloc.free(p);
+        self.hf_pending = null;
+        if (self.hf_repo) |r| self.alloc.free(r);
+        self.hf_repo = chosen;
+        self.hf_op = .details;
+        self.hf_done = false;
+        self.hf_done_ok = false;
+        self.hf_details_in = null;
+        self.hf_status_len = self.copyInto(self.hf_status[0..], "Loading model details\u{2026}");
+        const dup = self.alloc.dupe(u8, chosen.?) catch return;
+        const spawned = std.Thread.spawn(.{}, hfDetailsThread, .{ self, dup }) catch {
+            self.alloc.free(dup);
+            self.hf_op = .none;
+            self.hf_status_len = self.copyInto(self.hf_status[0..], "details failed to start");
+            self.redraw();
+            return;
+        };
+        self.hf_thread = spawned;
+        self.hf_thread_active = true;
+        self.redraw();
+    }
+
+    /// `owner/repository` or `owner/repository:quant` (pi exact-match regex).
+    fn hfLooksLikeRepo(s: []const u8) bool {
+        if (std.mem.indexOfScalar(u8, s, ' ') != null) return false;
+        if (std.mem.indexOfScalar(u8, s, '/') == null) return false;
+        return true;
+    }
+
+    /// Called from the main loop when the search/details thread sets hf_done.
+    fn hfFinishOp(self: *TUI) void {
+        self.hfThreadJoin();
+        const ok = self.hf_done_ok;
+        const op = self.hf_op;
+        self.hf_done = false;
+        if (self.hf_done_err) |e| {
+            self.alloc.free(e);
+            self.hf_done_err = null;
+        }
+        switch (op) {
+            .search => {
+                if (ok and self.hf_results_in != null) {
+                    const in = self.hf_results_in.?;
+                    // Adopt the fresh results (move the buffer), freeing the
+                    // old ids.
+                    for (self.hf_results.items) |*h| self.alloc.free(h.id);
+                    self.hf_results.items = in.items;
+                    self.hf_results.capacity = in.capacity;
+                    self.hf_results_in = null;
+                    self.hf_sel = 0;
+                    if (self.hf_results.items.len == 0) {
+                        self.hf_status_len = self.copyInto(self.hf_status[0..], "No GGUF models found");
+                    } else {
+                        self.hf_status_len = 0;
+                    }
+                } else {
+                    self.hf_status_len = self.copyInto(self.hf_status[0..], "search failed");
+                }
+            },
+            .details => {
+                if (ok and self.hf_details_in != null) {
+                    const d = self.hf_details_in.?;
+                    self.hf_details_in = null;
+                    self.hfAdoptDetails(d);
+                } else {
+                    self.hf_status_len = self.copyInto(self.hf_status[0..], "failed to load model details");
+                    self.llama_sub = .download_search;
+                }
+            },
+            .none => {},
+        }
+        self.hf_op = .none;
+        self.redraw();
+    }
+
+    fn hfThreadJoin(self: *TUI) void {
+        if (self.hf_thread_active) {
+            self.hf_thread.join();
+            self.hf_thread_active = false;
+        }
+    }
+
+    /// Adopt a fetched HfDetails: store the quant list + gated flag, then
+    /// route to the gated confirm (if gated) or the quant selector (if quants
+    /// exist and no quant was pre-picked) or straight to the download.
+    fn hfAdoptDetails(self: *TUI, d: llama.HfDetails) void {
+        self.alloc.free(d.id); // the picked repo is already in hf_repo
+        self.freeHfQuants();
+        self.hf_quants = d.quantizations; // ownership moves here
+        self.hf_gated = d.gated;
+        self.hf_quant_sel = 0;
+        // The picked repo may carry a :quant suffix (pi parsed.quantization).
+        const repo = self.hf_repo orelse return;
+        const prequant = blk: {
+            if (std.mem.lastIndexOfScalar(u8, repo, ':')) |c| {
+                break :blk repo[c + 1 ..];
+            }
+            break :blk null;
+        };
+        if (self.hf_gated) {
+            self.llama_sub = .download_gated;
             self.redraw();
             return;
         }
-        const id = self.alloc.dupe(u8, repo) catch return;
-        self.llama_sub = .busy;
-        self.startLlamaOpId(.download, id);
+        if (prequant == null and self.hf_quants.len > 0) {
+            self.llama_sub = .download_quant;
+            self.redraw();
+            return;
+        }
+        // No quant to choose: download the repo as-is.
+        self.startHfDownload(repo, prequant);
+    }
+
+    /// pi downloadModel final step: build `id[:quant]` and runWithProgress
+    /// (the existing busy sub-state + downloadAndWait op thread).
+    fn startHfDownload(self: *TUI, id: []const u8, quant: ?[]const u8) void {
+        // Free the flow state we no longer need (keep nothing; the op thread
+        // owns its own id copy).
+        self.freeHfState();
+        const model = blk: {
+            if (quant) |q| {
+                break :blk std.fmt.allocPrint(self.alloc, "{s}:{s}", .{ id, q }) catch return;
+            }
+            break :blk std.fmt.allocPrint(self.alloc, "{s}", .{ id }) catch return;
+        };
+        self.startLlamaOpId(.download, model);
     }
 
     // ---- Q3D: interactive extension UI (ctx.ui.select/confirm/input/editor) ----
@@ -3293,6 +3611,10 @@ pub const TUI = struct {
             if (self.llama_done_msg) |m| self.alloc.free(m);
             self.llama_done_msg = null;
         }
+        // A search/details op may still be in flight; join it and release the
+        // owned Hugging Face flow state.
+        self.hfThreadJoin();
+        self.freeHfState();
         for (self.llama_rows.items) |*r| self.freeLlamaRow(r);
         self.llama_rows.clearRetainingCapacity();
         self.llama_sub = .list;
@@ -3354,7 +3676,16 @@ pub const TUI = struct {
             },
             .busy => 8, // blank/title/model/blank/msg/bar/detail/hint
             .confirm => 7, // blank/title/msg/blank/yes/no/hint
-            .download_input => 4, // blank/title/prompt/hint
+            .download_search => {
+                // blank/title/prompt/blank/results/status/hint
+                const n = self.hf_results.items.len;
+                return 4 + @min(n, 8) + 1 + 1;
+            },
+            .download_quant => {
+                // blank/title/repo/blank/quants/hint
+                return 4 + @min(self.hf_quants.len, 8) + 1;
+            },
+            .download_gated => 8, // blank/title/msg/blank/continue/back/hint
         };
     }
 
@@ -3427,7 +3758,9 @@ pub const TUI = struct {
             .list => self.renderLlamaList(frame, muted, accent, reset),
             .busy => self.renderLlamaBusy(frame, muted, accent, reset),
             .confirm => self.renderLlamaConfirm(frame, muted, accent, reset),
-            .download_input => self.renderLlamaDownloadInput(frame, muted, accent, reset),
+            .download_search => self.renderHfSearch(frame, muted, accent, reset),
+            .download_quant => self.renderHfQuants(frame, muted, accent, reset),
+            .download_gated => self.renderHfGated(frame, muted, accent, reset),
         }
     }
 
@@ -3525,14 +3858,120 @@ pub const TUI = struct {
         frame.append(self.alloc, hint) catch return;
     }
 
-    fn renderLlamaDownloadInput(self: *TUI, frame: *std.ArrayListUnmanaged([]u8), muted: []const u8, accent: []const u8, reset: []const u8) void {
+    /// pi HuggingFaceSearch.render: title + prompt + result rows ("→ id
+    ///   12.3k downloads") + status + hint.
+    fn renderHfSearch(self: *TUI, frame: *std.ArrayListUnmanaged([]u8), muted: []const u8, accent: []const u8, reset: []const u8) void {
         frame.append(self.alloc, "") catch return;
         const title = std.fmt.allocPrint(self.alloc, "  {s}Download model{s}", .{ accent, reset }) catch return;
         frame.append(self.alloc, title) catch return;
-        const prompt = std.fmt.allocPrint(self.alloc, "  {s}owner/name[:quant]{s}", .{ muted, reset }) catch return;
+        const prompt = std.fmt.allocPrint(self.alloc, "  {s}Model name or owner/repository[:quant]{s}", .{ muted, reset }) catch return;
         frame.append(self.alloc, prompt) catch return;
-        const hint = std.fmt.allocPrint(self.alloc, "  {s}Enter download · Esc back{s}", .{ muted, reset }) catch return;
+        frame.append(self.alloc, "") catch return;
+        const total = self.hf_results.items.len;
+        const visible = @min(total, 8);
+        const start: usize = if (self.hf_sel >= visible) @min(self.hf_sel - visible / 2, total -| visible) else 0;
+        for (0..visible) |v| {
+            const i = start + v;
+            if (i >= total) break;
+            const h = &self.hf_results.items[i];
+            const selected = i == self.hf_sel;
+            var b = std.array_list.Managed(u8).init(self.alloc);
+            defer b.deinit();
+            b.appendSlice(if (selected) "\u{2192} " else "  ") catch return;
+            if (selected) b.appendSlice(accent) catch return;
+            b.appendSlice(h.id) catch return;
+            b.appendSlice(reset) catch return;
+            b.appendSlice(muted) catch return;
+            b.appendSlice("  ") catch return;
+            b.appendSlice(compactCount(h.downloads)) catch return;
+            b.appendSlice(" downloads") catch return;
+            frame.append(self.alloc, b.toOwnedSlice() catch return) catch return;
+        }
+        if (self.hf_status_len > 0) {
+            const st = std.fmt.allocPrint(self.alloc, "  {s}{s}{s}", .{ muted, self.hf_status[0..self.hf_status_len], reset }) catch return;
+            frame.append(self.alloc, st) catch return;
+        }
+        const hint = std.fmt.allocPrint(self.alloc, "  {s}↑/↓ move · Enter select · Esc back{s}", .{ muted, reset }) catch return;
         frame.append(self.alloc, hint) catch return;
+    }
+
+    /// pi quant selector: title + repo + quant rows ("Q4_K_M · 4.7 GB ·
+    /// recommended") + hint.
+    fn renderHfQuants(self: *TUI, frame: *std.ArrayListUnmanaged([]u8), muted: []const u8, accent: []const u8, reset: []const u8) void {
+        frame.append(self.alloc, "") catch return;
+        const title = std.fmt.allocPrint(self.alloc, "  {s}Select quantization{s}", .{ accent, reset }) catch return;
+        frame.append(self.alloc, title) catch return;
+        if (self.hf_repo) |repo| {
+            const rp = std.fmt.allocPrint(self.alloc, "  {s}{s}{s}", .{ muted, repo, reset }) catch return;
+            frame.append(self.alloc, rp) catch return;
+        }
+        frame.append(self.alloc, "") catch return;
+        const total = self.hf_quants.len;
+        const visible = @min(total, 8);
+        const start: usize = if (self.hf_quant_sel >= visible) @min(self.hf_quant_sel - visible / 2, total -| visible) else 0;
+        for (0..visible) |v| {
+            const i = start + v;
+            if (i >= total) break;
+            const q = self.hf_quants[i];
+            const selected = i == self.hf_quant_sel;
+            var b = std.array_list.Managed(u8).init(self.alloc);
+            defer b.deinit();
+            b.appendSlice(if (selected) "\u{2192} " else "  ") catch return;
+            if (selected) b.appendSlice(accent) catch return;
+            b.appendSlice(q.name) catch return;
+            b.appendSlice(reset) catch return;
+            if (q.size) |sz| {
+                b.appendSlice(muted) catch return;
+                b.appendSlice("  ") catch return;
+                const szs = llama.formatBytes(self.alloc, sz) catch return;
+                defer self.alloc.free(szs);
+                b.appendSlice(szs) catch return;
+            }
+            if (std.ascii.eqlIgnoreCase(q.name, "Q4_K_M")) {
+                b.appendSlice(muted) catch return;
+                b.appendSlice("  · recommended") catch return;
+            }
+            frame.append(self.alloc, b.toOwnedSlice() catch return) catch return;
+        }
+        const hint = std.fmt.allocPrint(self.alloc, "  {s}↑/↓ move · Enter download · Esc back{s}", .{ muted, reset }) catch return;
+        frame.append(self.alloc, hint) catch return;
+    }
+
+    /// pi gated confirm: "Hugging Face access required" message + Continue/Back.
+    fn renderHfGated(self: *TUI, frame: *std.ArrayListUnmanaged([]u8), muted: []const u8, accent: []const u8, reset: []const u8) void {
+        frame.append(self.alloc, "") catch return;
+        const title = std.fmt.allocPrint(self.alloc, "  {s}Hugging Face access required{s}", .{ accent, reset }) catch return;
+        frame.append(self.alloc, title) catch return;
+        var repo: []const u8 = "";
+        if (self.hf_repo) |r| repo = r;
+        const msg1 = std.fmt.allocPrint(self.alloc, "  {s}{s}{s}", .{ muted, repo, reset }) catch return;
+        frame.append(self.alloc, msg1) catch return;
+        const msg2 = std.fmt.allocPrint(self.alloc, "  {s}Accept the access terms at:{s}", .{ muted, reset }) catch return;
+        frame.append(self.alloc, msg2) catch return;
+        const url = std.fmt.allocPrint(self.alloc, "  https://huggingface.co/{s}", .{repo}) catch return;
+        frame.append(self.alloc, url) catch return;
+        const msg3 = std.fmt.allocPrint(self.alloc, "  {s}The llama.cpp server needs HF_TOKEN with access.{s}", .{ muted, reset }) catch return;
+        frame.append(self.alloc, msg3) catch return;
+        const cont = std.fmt.allocPrint(self.alloc, "{s}  Continue{s}", .{ if (self.llama_confirm_sel == 0) accent else muted, reset }) catch return;
+        frame.append(self.alloc, cont) catch return;
+        const back = std.fmt.allocPrint(self.alloc, "{s}  Back{s}", .{ if (self.llama_confirm_sel == 1) accent else muted, reset }) catch return;
+        frame.append(self.alloc, back) catch return;
+        const hint = std.fmt.allocPrint(self.alloc, "  {s}↑/↓ move · Enter select · Esc cancel{s}", .{ muted, reset }) catch return;
+        frame.append(self.alloc, hint) catch return;
+    }
+
+    /// pi compactCount: 1234 → "1.2k", 1_234_567 → "1.2M".
+    fn compactCount(n: u64) []const u8 {
+        const S = struct {
+            var buf: [16]u8 = undefined;
+        };
+        if (n >= 1_000_000) {
+            return std.fmt.bufPrint(&S.buf, "{d}.{d}M", .{ n / 1_000_000, (n % 1_000_000) / 100_000 }) catch "";
+        }
+        if (n >= 1_000) {
+            return std.fmt.bufPrint(&S.buf, "{d}.{d}k", .{ n / 1_000, (n % 1_000) / 100 }) catch "";
+        }
+        return std.fmt.bufPrint(&S.buf, "{d}", .{n}) catch "";
     }
 
     /// pi modelRuntime.logout: remove the stored credential (env vars and
@@ -6183,6 +6622,7 @@ pub const TUI = struct {
             .compact_err = null,
             .compact_queue = std.array_list.Managed(CompactQueueEntry).init(alloc),
             .llama_rows = std.array_list.Managed(LlamaRow).init(alloc),
+            .hf_results = std.array_list.Managed(llama.HfSearchHit).init(alloc),
         };
         // pi: steeringMode / followUpMode come from settings (agent-session
         // bind). The TUI's own copy is for the settings selector only.
@@ -13022,7 +13462,7 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
             // context.invalidate()). Without this the loop blocked on the
             // next keypress and the timer froze until some unrelated
             // redraw happened to repaint the row.
-            self.key_reader.poll = self.sv.hide_at_ms != null or self.flash_msg != null or self.wheel_frame_pending or self.drag_frame_pending or self.compacting or self.anyPendingShellTool() or self.mcp_connect_pending or self.force_full_repaint or self.llama_thread_active;
+            self.key_reader.poll = self.sv.hide_at_ms != null or self.flash_msg != null or self.wheel_frame_pending or self.drag_frame_pending or self.compacting or self.anyPendingShellTool() or self.mcp_connect_pending or self.force_full_repaint or self.llama_thread_active or self.hf_thread_active or self.hf_search_at != null;
             const key = self.key_reader.nextKey() catch break;
             // Compaction finished on its worker thread: render the result and
             // flush the queue (main thread only, like a normal turn end).
@@ -13038,6 +13478,14 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
                 self.llama_done = false;
                 self.finishLlamaOp();
             }
+            // /llama Hugging Face search/details finished on its worker thread
+            // (adopt the results / route to the quant selector).
+            if (self.hf_done) {
+                self.hfFinishOp();
+            }
+            // Debounced Hugging Face search: fire once its 500 ms deadline
+            // passes (pi HuggingFaceSearch.scheduleSearch).
+            self.hfTick();
             // Cursor-position report (the reply to a frame's DSR query): if
             // the hardware cursor is NOT where we parked it, the screen
             // moved behind the diff model's back — a stray scroll from any
@@ -13636,23 +14084,120 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
                     }
                     continue;
                 }
-                if (self.llama_sub == .download_input) {
+                if (self.llama_sub == .download_search) {
+                    // pi HuggingFaceSearch.handleInput: arrows move (touched),
+                    // Enter picks (typed repo wins until touched), Esc back,
+                    // printable keys edit the query (debounced search).
                     if (self.bindings.matches(key, .menu_close)) {
+                        self.freeHfState();
                         self.llama_sub = .list;
                         self.redraw();
                         continue;
                     } else if (self.bindings.matches(key, .menu_confirm)) {
-                        self.llamaDownloadSubmit();
+                        self.hfSearchActivate();
+                        continue;
+                    } else if (self.bindings.matches(key, .menu_up)) {
+                        if (self.hf_results.items.len > 0) {
+                            self.hf_sel = if (self.hf_sel == 0) self.hf_results.items.len - 1 else self.hf_sel - 1;
+                            self.hf_sel_touched = true;
+                            self.redraw();
+                        }
+                        continue;
+                    } else if (self.bindings.matches(key, .menu_down)) {
+                        if (self.hf_results.items.len > 0) {
+                            self.hf_sel = if (self.hf_sel + 1 >= self.hf_results.items.len) 0 else self.hf_sel + 1;
+                            self.hf_sel_touched = true;
+                            self.redraw();
+                        }
                         continue;
                     } else if (key == .backspace) {
                         const t = self.editor.getText() catch "";
                         if (t.len > 0) self.editor.replaceRange(t.len - 1, t.len, "") catch {};
+                        self.hf_sel_touched = false;
+                        self.hfScheduleSearch();
                         self.redraw();
                         continue;
                     } else if (key == .char) {
                         const c = key.char;
-                        if (!c.ctrl and !c.alt) self.editor.insertBytes(&[_]u8{c.c}) catch {};
+                        if (!c.ctrl and !c.alt and c.c >= 0x20 and c.c != 127) {
+                            self.editor.insertBytes(&[_]u8{c.c}) catch {};
+                            self.hf_sel_touched = false;
+                            self.hfScheduleSearch();
+                            self.redraw();
+                            continue;
+                        }
+                    } else if (key == .text) {
+                        const t = key.text;
+                        self.editor.insertBytes(t.bytes[0..t.len]) catch {};
+                        self.hf_sel_touched = false;
+                        self.hfScheduleSearch();
                         self.redraw();
+                        continue;
+                    }
+                    continue;
+                }
+                if (self.llama_sub == .download_quant) {
+                    // pi quant selector: arrows move, Enter downloads, Esc back
+                    // to search.
+                    if (self.bindings.matches(key, .menu_close)) {
+                        self.llama_sub = .download_search;
+                        self.redraw();
+                        continue;
+                    } else if (self.bindings.matches(key, .menu_up)) {
+                        if (self.hf_quants.len > 0) {
+                            self.hf_quant_sel = if (self.hf_quant_sel == 0) self.hf_quants.len - 1 else self.hf_quant_sel - 1;
+                            self.redraw();
+                        }
+                        continue;
+                    } else if (self.bindings.matches(key, .menu_down)) {
+                        if (self.hf_quants.len > 0) {
+                            self.hf_quant_sel = if (self.hf_quant_sel + 1 >= self.hf_quants.len) 0 else self.hf_quant_sel + 1;
+                            self.redraw();
+                        }
+                        continue;
+                    } else if (self.bindings.matches(key, .menu_confirm)) {
+                        const repo = self.hf_repo orelse continue;
+                        const q = if (self.hf_quants.len > 0 and self.hf_quant_sel < self.hf_quants.len)
+                            self.hf_quants[self.hf_quant_sel].name
+                        else
+                            null;
+                        self.startHfDownload(repo, q);
+                        continue;
+                    }
+                    continue;
+                }
+                if (self.llama_sub == .download_gated) {
+                    // pi gated confirm: Continue / Back.
+                    if (self.bindings.matches(key, .menu_close)) {
+                        self.freeHfState();
+                        self.llama_sub = .list;
+                        self.redraw();
+                        continue;
+                    } else if (self.bindings.matches(key, .menu_up) or self.bindings.matches(key, .menu_down)) {
+                        self.llama_confirm_sel ^= 1;
+                        self.redraw();
+                        continue;
+                    } else if (self.bindings.matches(key, .menu_confirm)) {
+                        if (self.llama_confirm_sel == 0) {
+                            // Continue → quant selector (or download if none).
+                            const repo = self.hf_repo orelse continue;
+                            const prequant = blk: {
+                                if (std.mem.lastIndexOfScalar(u8, repo, ':')) |c| {
+                                    break :blk repo[c + 1 ..];
+                                }
+                                break :blk null;
+                            };
+                            if (prequant == null and self.hf_quants.len > 0) {
+                                self.llama_sub = .download_quant;
+                                self.redraw();
+                            } else {
+                                self.startHfDownload(repo, prequant);
+                            }
+                        } else {
+                            // Back → search.
+                            self.llama_sub = .download_search;
+                            self.redraw();
+                        }
                         continue;
                     }
                     continue;
@@ -13687,7 +14232,7 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
                     self.closeLlama();
                     continue;
                 } else if (self.bindings.matches(key, .menu_confirm)) {
-                    _ = self.menuActivate();
+                    self.llamaListActivate();
                     continue;
                 }
                 continue; // swallow everything else while the manager is open

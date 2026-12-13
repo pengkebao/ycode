@@ -1144,6 +1144,25 @@ pub const HfDetails = struct {
     }
 };
 
+/// Percent-encode a string for use in a URI path/query component (std.Uri.encode
+/// was removed in 0.17). Unreserved characters pass through; everything else is
+/// %XX. The result is owned by the caller.
+pub fn uriEncode(alloc: std.mem.Allocator, s: []const u8) ![]u8 {
+    var out = std.array_list.Managed(u8).init(alloc);
+    errdefer out.deinit();
+    for (s) |c| {
+        if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == '~' or c == '/' or c == ':') {
+            try out.append(c);
+        } else {
+            try out.append(0x25); // '%'
+            const hex = "0123456789ABCDEF";
+            try out.append(hex[c >> 4]);
+            try out.append(hex[c & 0x0f]);
+        }
+    }
+    return out.toOwnedSlice();
+}
+
 /// The Hugging Face API client (pi huggingface.js HuggingFaceClient).
 pub const HfClient = struct {
     alloc: std.mem.Allocator,
@@ -1159,7 +1178,7 @@ pub const HfClient = struct {
             .alloc = alloc,
             .io = io,
             .token = token,
-            .base_url = std.mem.trimRight(u8, base_url, "/"),
+            .base_url = std.mem.trimEnd(u8, base_url, "/"),
             .client = .{ .allocator = alloc, .io = io },
         };
     }
@@ -1171,8 +1190,11 @@ pub const HfClient = struct {
     /// `GET /api/models?search=&filter=gguf&sort=downloads&direction=-1&limit=20`
     /// → the top GGUF repos by downloads (pi huggingface.js search).
     pub fn search(self: *HfClient, query: []const u8) ![]HfSearchHit {
-        const q = std.Uri.encode(query, .query);
-        const body = try self.get("/api/models?search=" ++ q ++ "&filter=gguf&sort=downloads&direction=-1&limit=20");
+        const q = uriEncode(self.alloc, query) catch return &.{};
+        defer self.alloc.free(q);
+        const path = try std.fmt.allocPrint(self.alloc, "/api/models?search={s}&filter=gguf&sort=downloads&direction=-1&limit=20", .{q});
+        defer self.alloc.free(path);
+        const body = try self.get(path);
         defer self.alloc.free(body);
         const parsed = std.json.parseFromSlice(std.json.Value, self.alloc, body, .{}) catch return &.{};
         const arr = switch (parsed.value) {
@@ -1206,8 +1228,11 @@ pub const HfClient = struct {
     /// `GET /api/models/<id>?blobs=true` → the repo's GGUF quantizations with
     /// sizes (pi huggingface.js details). Q4_K_M sorts first, then by size.
     pub fn details(self: *HfClient, id: []const u8) !HfDetails {
-        const enc = std.Uri.encode(id, .path);
-        const body = try self.get("/api/models/" ++ enc ++ "?blobs=true");
+        const enc = uriEncode(self.alloc, id) catch return HfDetails{ .id = try self.alloc.dupe(u8, id), .gated = false, .quantizations = &.{} };
+        defer self.alloc.free(enc);
+        const path = try std.fmt.allocPrint(self.alloc, "/api/models/{s}?blobs=true", .{enc});
+        defer self.alloc.free(path);
+        const body = try self.get(path);
         defer self.alloc.free(body);
         const parsed = std.json.parseFromSlice(std.json.Value, self.alloc, body, .{}) catch return HfDetails{ .id = try self.alloc.dupe(u8, id), .gated = false, .quantizations = &.{} };
         var out_id = try self.alloc.dupe(u8, id);
@@ -1242,7 +1267,7 @@ pub const HfClient = struct {
                                     if (f.get("rfilename")) |rv| switch (rv) {
                                         .string => |rf| {
                                             if (isMmproj(rf)) continue;
-                                            const quant = quantOfFilename(self.alloc, rf) orelse continue;
+                                            const quant = quantOfFilename(self.alloc, rf) catch continue orelse continue;
                                             defer self.alloc.free(quant);
                                             var found: ?usize = null;
                                             for (names.items, 0..) |n, i| {
