@@ -12,14 +12,14 @@
 
 | | |
 |---|---|
-| 对标 | pi 1.7.0 基线 + 1.8/1.9 核心波次（MCP 2026-07-28✅、tool_search/deferred exposure✅、catalog 1.9.1、`<model>` 段、Kitty/modifyOtherKeys 键盘协议） |
+| 对标 | pi 1.7.0 基线 + 1.8/1.9 核心波次（MCP 2026-07-28✅、tool_search/deferred exposure✅、catalog 1.9.1✅、`<model>` 段✅、Kitty/modifyOtherKeys 键盘协议✅、C5 export/keybindings✅、QuickJS vendor + codemode + 扩展系统 Q1–Q3✅、llama.cpp 集成 C3 大部分✅） |
 | 平台 | macOS ✅（日常主开发机）· Linux ✅（aarch64 Alpine 容器实测：`-p` / bash 工具 / 会话持久化 / `-c` / pty TUI 流式回复）· Windows ✅（真实环境 8 轮修复，conhost + Windows Terminal，32/64 位交叉编译） |
 | 交叉编译矩阵 | 9 目标全绿：macOS arm64/x64 · Linux arm64/x64（glibc 静态 / musl 静态）· Windows x64/arm64/x86 |
 | Linux 二进制 | glibc 目标 ~25MB（静态链入 glibc + debug_info，可 strip）/ musl 目标 ~25MB 纯静态零依赖；容器实测 glibc 静态版在 Alpine（musl 系统）上直接可跑——不依赖系统 libc |
-| 规模 | ~52k 行 Zig / 60 文件 / **1042** 测试 / 170 提交 |
+| 规模 | ~67k 行 Zig / 75 文件（含 vendor QuickJS）/ 测试 1042+ / 332 提交 |
 | 构建 | `zig build`（ReleaseFast 默认）· `zig build -Dtarget=x86_64-windows-gnu`；双平台构建是提交门禁 |
-| 最近里程碑 | `/settings` 全接线 + 持久化（`88c2ca1`）· argv double-free 修复（`ada3dfb`）· Windows 输入/鼠标/渲染 8 轮（`ae7a6d6`…`c070b53`）· 32 位 x86 Windows 交叉编译（`c070b53`） |
-| 未完成 | `/share` 后端 · Mermaid 渲染 · cache warming · E6 powershell 工具 · Windows CI 矩阵 · MCP 握手超时（启动慢疑似根因，待 Windows 侧复测数据） |
+| 最近里程碑（1.8/1.9 波次） | QuickJS vendor（Q1）· codemode 沙箱+store+api()（Q2）· 扩展系统 Q3A/B/C（`bb0b428`）· C5 export 统计+keybindings 警告（`167f8bd`）· llama.cpp：catalog/HTTP/SSE+HF/选择/auth/启动注入（`1bc8afe`…`c89705a`）· **`/llama` TUI 对话框（P3，`15b277d`，真实 router E2E 过）** |
+| 未完成 | **C3 尾巴**：`/login llama.cpp`（P2c）· `--models-dir`/`--hf-repo` CLI 参数 · download 的 HF search→select→quant 交互流；**Q3 尾巴**：`ctx.ui.select/confirm/input/editor` 交互式阻塞回调；**Q2 尾巴**：`models.classify()`/`generateImages()`；旧账：`/share` 后端 · Mermaid 渲染 · cache warming · E6 powershell 工具 · Windows CI 矩阵 · MCP 握手超时 |
 
 ### 1.8/1.9 对齐波次（2026-12-11 拍板）
 
