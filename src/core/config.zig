@@ -103,6 +103,15 @@ pub const CodemodeMode = enum { on, only };
 /// models are reachable only from codemode scripts via `models.*` (pi 1.9.1).
 pub const ModelType = enum { chat, classifier, image };
 
+/// Parse a pi model-type string ("chat" | "classifier" | "image").
+pub fn parseModelType(s: ?[]const u8) ?ModelType {
+    const v = s orelse "";
+    if (std.mem.eql(u8, v, "chat")) return .chat;
+    if (std.mem.eql(u8, v, "classifier")) return .classifier;
+    if (std.mem.eql(u8, v, "image")) return .image;
+    return null;
+}
+
 /// pi quietStartup: false (full startup text) | "header" (logo + key hints
 /// only, no Model scope / resource lists) | true (logo only).
 pub const QuietStartup = enum { off, header, full };

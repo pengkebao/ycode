@@ -8,6 +8,7 @@ const aiprovider = @import("../ai/provider.zig");
 const sse = @import("../ai/sse.zig");
 const events = @import("events.zig");
 const tools = @import("../tools/registry.zig");
+const codemode = @import("../tools/codemode.zig");
 const config = @import("config.zig");
 const ss = @import("session_store.zig");
 const compact = @import("compaction.zig");
@@ -449,6 +450,33 @@ pub const Session = struct {
         self.exec_ctx.store_save_ctx = self;
     }
 
+    /// Wire the codemode `models.*` provider (classifier + image models).
+    /// `chat`/`special` borrow the config's model rows (they must outlive the
+    /// session). When there are no special models the provider is left null and
+    /// the `models` global is absent from the sandbox (pi: models.* only when
+    /// classifier/image models are registered). No-op-safe to call after the
+    /// session is at its final address.
+    pub fn wireModelsProvider(self: *Session, chat: []const config.Config.Model, special: []const config.Config.Model) void {
+        if (special.len == 0) return;
+        const prov = self.alloc.create(codemode.ModelsProvider) catch return;
+        prov.* = .{
+            .chat = chat,
+            .special = special,
+            .io = self.io,
+            .record_usage = modelsRecordUsage,
+            .record_usage_ctx = self,
+        };
+        self.exec_ctx.models_provider = prov;
+    }
+
+    /// `recordUsage` target for classifier/image calls: forwards to the session
+    /// store (null-safe). `user` is the Session.
+    fn modelsRecordUsage(user: ?*anyopaque, kind: []const u8, provider: []const u8, model: []const u8, usage_json: []const u8) void {
+        const self: *Session = @ptrCast(@alignCast(user.?));
+        const st = self.store orelse return;
+        st.recordUsage(kind, provider, model, usage_json, null);
+    }
+
     /// Set the codemode presentation mode (settings.json "codemode.mode").
     /// Called from each entry point after Session.init.
     pub fn setCodemodeMode(self: *Session, mode: config.CodemodeMode) void {
@@ -473,6 +501,7 @@ pub const Session = struct {
         for (self.followup_queue.items) |t| self.alloc.free(t);
         self.followup_queue.deinit(self.alloc);
         if (self.cwd_owned) self.alloc.free(self.exec_ctx.cwd);
+        if (self.exec_ctx.models_provider) |mp| self.alloc.destroy(@as(*codemode.ModelsProvider, @ptrFromInt(@intFromPtr(mp))));
         if (self.last_error_message) |m| self.alloc.free(m);
         if (self.compaction_error_message) |m| self.alloc.free(m);
         // Every provider the session was given is released here, exactly once.

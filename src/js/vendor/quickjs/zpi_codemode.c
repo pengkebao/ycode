@@ -36,6 +36,15 @@ int zpi_cm_api_count = 0;
  * or NULL on error (see zpi_cm_tool_error / zpi_cm_tool_err). Set by the
  * runner before a run. */
 char *(*zpi_cm_executor)(const char *name, const char *args_json, void *user) = 0;
+
+/* The Zig models.* executor: (method, args_json) -> malloc'd JSON result
+ * string, or NULL on error (message via zpi_cm_tool_set_error). The per-run
+ * provider (a *ModelsProvider) is held separately in zpi_cm_models_provider so
+ * it doesn't collide with the context opaque (which is the Sandbox). Both are
+ * set by the codemode tool for the duration of a run; NULL disables the global. */
+char *(*zpi_cm_models_executor)(const char *method, const char *args_json) = 0;
+void *zpi_cm_models_provider = 0;
+void zpi_cm_models_set_provider(void *p) { zpi_cm_models_provider = p; }
 int zpi_cm_tool_error = 0;
 char zpi_cm_tool_err[512];
 void zpi_cm_tool_set_error(const char *msg) {
@@ -278,6 +287,51 @@ JSValue zpi_cm_store_fn(JSContext *ctx, JSValueConst this_val, int argc, JSValue
     JS_FreeCString(ctx, key);
     JS_FreeValue(ctx, obj);
     return JS_UNDEFINED;
+}
+
+/* models.* dispatch: serialize args to JSON, call the Zig models executor,
+ * parse the JSON result back into a JS value. The 5 models methods all route
+ * through here with a distinct `method` string. pi's classify/generateImages
+ * do NOT throw on provider errors — the result carries stopReason "error" —
+ * so a NULL return (a real failure, e.g. unknown method) is the only throw. */
+JSValue zpi_cm_models_call(JSContext *ctx, JSValueConst this_val, int argc,
+                           JSValueConst *argv, int magic, JSValue *func_data) {
+    (void)this_val; (void)func_data;
+    static const char *methods[] = {
+        "getModelsOfType", "getAvailableOfType", "getModelOfType",
+        "classify", "generateImages",
+    };
+    if (magic < 0 || magic > 4)
+        return zpi_cm_throw(ctx, "codemode: bad models method");
+    if (!zpi_cm_models_executor)
+        return zpi_cm_throw(ctx, "codemode: models unavailable");
+    /* Build the args array: every element is embedded raw (JS_DupValue). A
+     * string arg arrives as a JSON string; an object/array arg arrives as a
+     * JSON object/array. Zig unpacks positionally and re-serializes object
+     * args as needed. (Stringifying strings here would double-encode them.) */
+    JSValue arr = JS_NewArray(ctx);
+    for (int i = 0; i < argc && i < 3; i++) {
+        JS_SetPropertyUint32(ctx, arr, (uint32_t)i, JS_DupValue(ctx, argv[i]));
+    }
+    JSValue jarr = JS_JSONStringify(ctx, arr, 0, 0);
+    JS_FreeValue(ctx, arr);
+    if (JS_IsException(jarr)) return JS_EXCEPTION;
+    const char *args = JS_ToCString(ctx, jarr);
+    JS_FreeValue(ctx, jarr);
+    if (!args) return JS_EXCEPTION;
+    char *args_dup = (char *)malloc(strlen(args) + 1);
+    if (!args_dup) { JS_FreeCString(ctx, args); return zpi_cm_throw(ctx, "codemode: oom"); }
+    strcpy(args_dup, args);
+    JS_FreeCString(ctx, args);
+    zpi_cm_tool_clear_error();
+    char *result = zpi_cm_models_executor(methods[magic], args_dup);
+    free(args_dup);
+    if (!result)
+        return zpi_cm_throw(ctx, zpi_cm_tool_error ? zpi_cm_tool_err : "models call failed");
+    JSValue v = JS_ParseJSON(ctx, result, strlen(result), "<models>");
+    free(result);
+    if (JS_IsException(v)) return JS_EXCEPTION;
+    return v;
 }
 
 /* `load(key)`: read a JSON value from the store. */

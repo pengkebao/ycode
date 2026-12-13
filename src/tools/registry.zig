@@ -110,6 +110,12 @@ pub const ExecutionContext = struct {
     /// Null when the caller has no session store.
     store_save: ?*const fn (user: ?*anyopaque, alloc: std.mem.Allocator, set_json: []const u8, deleted: []const []const u8) void = null,
     store_save_ctx: ?*anyopaque = null,
+    /// The codemode `models.*` provider (a `*codemode.ModelsProvider`:
+    /// classifier + image model catalog + io + optional usage hook). The
+    /// codemode tool installs it into the C global (`zpi_cm_models_provider`)
+    /// for the duration of a run so the `models.*` trampoline can reach it;
+    /// null disables the `models` global.
+    models_provider: ?*anyopaque = null,
 };
 
 pub const Registry = struct {

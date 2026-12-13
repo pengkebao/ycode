@@ -13,7 +13,14 @@
 const std = @import("std");
 const tools = @import("registry.zig");
 const cm = @import("../js/codemode.zig");
+const models_api = @import("../ai/models_api.zig");
 const testing = std.testing;
+
+// C ABI for the models.* trampoline (zpi_codemode.c).
+extern "c" var zpi_cm_models_executor: ?*const fn (method: [*:0]const u8, args_json: [*:0]const u8) ?[*:0]u8;
+extern "c" var zpi_cm_models_provider: ?*anyopaque;
+extern "c" fn zpi_cm_tool_set_error(msg: [*:0]const u8) void;
+extern "c" fn zpi_cm_models_set_provider(p: ?*anyopaque) void;
 
 const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
@@ -33,6 +40,166 @@ const RunState = struct {
     /// Exposed tool names (parallel to `idxs`).
     names: []const []const u8,
 };
+
+/// The `models.*` provider state handed to the sandbox for a run. The
+/// codemode tool installs it into the C global (zpi_cm_models_provider) for
+/// the duration of the run so the C trampoline can reach it. The session owns
+/// the allocation and its model slices.
+pub const ModelsProvider = struct {
+    /// The session's chat + special (classifier/image) model rows.
+    chat: []const models_api.Model,
+    special: []const models_api.Model,
+    io: std.Io,
+    /// Record classifier/image usage to the session store (null = no store).
+    record_usage: ?*const fn (ctx: ?*anyopaque, kind: []const u8, provider: []const u8, model: []const u8, usage_json: []const u8) void = null,
+    record_usage_ctx: ?*anyopaque = null,
+};
+
+/// C entry for the models.* trampoline. Reads the provider from the C global
+/// (zpi_cm_models_provider) set by executeCodemode. Returns a C-allocated
+/// (std.heap.c_allocator) JSON string, or null on hard failure (message via
+/// zpi_cm_tool_set_error).
+fn modelsInvoke(method: [*:0]const u8, args_json: [*:0]const u8) ?[*:0]u8 {
+    const alloc = std.heap.c_allocator;
+    const prov = @as(*ModelsProvider, @ptrFromInt(@intFromPtr(zpi_cm_models_provider)));
+    const mname = cstr(method);
+    const a = cstr(args_json);
+    // args_json is a JSON array of the positional args (the C trampoline packs
+    // them; object args arrive raw, string args as JSON strings).
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, a, .{ .ignore_unknown_fields = true }) catch {
+        zpi_cm_tool_set_error("models: bad args");
+        return null;
+    };
+    var arr: []const std.json.Value = &.{};
+    switch (parsed.value) {
+        .array => |a2| arr = a2.items,
+        else => {},
+    }
+    var reg = models_api.Registry.init(alloc, prov.io, prov.chat, prov.special) catch {
+        parsed.deinit();
+        zpi_cm_tool_set_error("models: init failed");
+        return null;
+    };
+    defer reg.deinit();
+    defer parsed.deinit();
+
+    var result: ?[]u8 = null;
+    errdefer if (result) |r| alloc.free(r);
+
+    if (std.mem.eql(u8, mname, "getModelsOfType")) {
+        const mtype = models_api.parseModelType(argStr(arr, 0)) orelse return modelsSetErr(@as([*:0]const u8, @ptrCast("models: bad type")));
+        const provider = argStr(arr, 1);
+        result = reg.getModelsOfTypeJson(mtype, provider) catch return modelsSetErr(@as([*:0]const u8, @ptrCast("models: oom")));
+    } else if (std.mem.eql(u8, mname, "getAvailableOfType")) {
+        const mtype = models_api.parseModelType(argStr(arr, 0)) orelse return modelsSetErr(@as([*:0]const u8, @ptrCast("models: bad type")));
+        const provider = argStr(arr, 1);
+        result = reg.getAvailableOfTypeJson(mtype, provider) catch return modelsSetErr(@as([*:0]const u8, @ptrCast("models: oom")));
+    } else if (std.mem.eql(u8, mname, "getModelOfType")) {
+        const mtype = models_api.parseModelType(argStr(arr, 0)) orelse return modelsSetErr(@as([*:0]const u8, @ptrCast("models: bad type")));
+        const provider = argStr(arr, 1) orelse return modelsSetErr(@as([*:0]const u8, @ptrCast("models: missing provider")));
+        const id = argStr(arr, 2) orelse return modelsSetErr(@as([*:0]const u8, @ptrCast("models: missing id")));
+        result = reg.getModelOfTypeJson(mtype, provider, id) catch return modelsSetErr(@as([*:0]const u8, @ptrCast("models: oom")));
+    } else if (std.mem.eql(u8, mname, "classify")) {
+        const model = modelRef(arr, 0) orelse return modelsSetErr(@as([*:0]const u8, @ptrCast("models: missing model")));
+        const ctx = argRawJson(arr, 1) orelse return modelsSetErr(@as([*:0]const u8, @ptrCast("models: missing context")));
+        var mif = reg.getModelOfType(.classifier, model.provider, model.id) catch return modelsSetErr(@as([*:0]const u8, @ptrCast("models: lookup")));
+        _ = mif orelse return modelsSetErr(@as([*:0]const u8, @ptrCast("models: unknown model")));
+        result = reg.classify(&mif.?, ctx) catch |e| {
+            if (e == error.UnknownModel) return modelsSetErr(@as([*:0]const u8, @ptrCast("models: unknown model")));
+            return modelsSetErr(@as([*:0]const u8, @ptrCast("models: classify failed")));
+        };
+        recordUsage(prov, "classify", model.provider, model.id, result.?);
+    } else if (std.mem.eql(u8, mname, "generateImages")) {
+        const model = modelRef(arr, 0) orelse return modelsSetErr(@as([*:0]const u8, @ptrCast("models: missing model")));
+        const ctx = argRawJson(arr, 1) orelse return modelsSetErr(@as([*:0]const u8, @ptrCast("models: missing context")));
+        var opts: ?[]const u8 = null;
+        if (arr.len > 2) opts = argRawJson(arr, 2);
+        var mif = reg.getModelOfType(.image, model.provider, model.id) catch return modelsSetErr(@as([*:0]const u8, @ptrCast("models: lookup")));
+        _ = mif orelse return modelsSetErr(@as([*:0]const u8, @ptrCast("models: unknown model")));
+        result = reg.generateImages(&mif.?, ctx, opts) catch |e| {
+            if (e == error.UnknownModel) return modelsSetErr(@as([*:0]const u8, @ptrCast("models: unknown model")));
+            return modelsSetErr(@as([*:0]const u8, @ptrCast("models: generateImages failed")));
+        };
+        recordUsage(prov, "image", model.provider, model.id, result.?);
+    } else {
+        return modelsSetErr(@as([*:0]const u8, @ptrCast("models: unknown method")));
+    }
+
+    // The Registry (and this fn) allocate with std.heap.c_allocator. The C
+    // layer uses strlen, so NUL-terminate the result before handing it over.
+    const res = result.?;
+    const withnul = alloc.alloc(u8, res.len + 1) catch {
+        alloc.free(res);
+        zpi_cm_tool_set_error("models: oom");
+        return null;
+    };
+    std.mem.copyForwards(u8, withnul, res);
+    withnul[res.len] = 0;
+    alloc.free(res);
+    return @ptrCast(withnul);
+}
+
+/// Set the C error message and return null (a helper for the models trampoline).
+fn modelsSetErr(msg: [*:0]const u8) ?[*:0]u8 {
+    zpi_cm_tool_set_error(msg);
+    return null;
+}
+
+fn cstr(p: [*:0]const u8) []const u8 {
+    var len: usize = 0;
+    while (p[len] != 0) len += 1;
+    return p[0..len];
+}
+
+/// Element `i` as a string (null when absent / not a string).
+fn argStr(arr: []const std.json.Value, i: usize) ?[]const u8 {
+    if (i >= arr.len) return null;
+    switch (arr[i]) {
+        .string => |s| return s,
+        else => return null,
+    }
+}
+
+/// Element `i` re-serialized to a JSON string (objects/arrays arrive raw from
+/// the C trampoline; re-serialize so the Registry's parser sees a JSON object).
+fn argRawJson(arr: []const std.json.Value, i: usize) ?[]const u8 {
+    if (i >= arr.len) return null;
+    return std.json.Stringify.valueAlloc(std.heap.c_allocator, arr[i], .{}) catch null;
+}
+
+fn modelRef(arr: []const std.json.Value, i: usize) ?struct { provider: []const u8, id: []const u8 } {
+    if (i >= arr.len) return null;
+    const o = switch (arr[i]) {
+        .object => |o| o,
+        else => return null,
+    };
+    const provider = switch (o.get("provider") orelse .null) {
+        .string => |s| s,
+        else => return null,
+    };
+    const id = switch (o.get("id") orelse .null) {
+        .string => |s| s,
+        else => return null,
+    };
+    return .{ .provider = provider, .id = id };
+}
+
+fn recordUsage(prov: *ModelsProvider, kind: []const u8, provider: []const u8, model: []const u8, result_json: []const u8) void {
+    const rec = prov.record_usage orelse return;
+    // Extract the `usage` object from the result (if present) and pass it.
+    const alloc = std.heap.c_allocator;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, result_json, .{ .ignore_unknown_fields = true }) catch return;
+    defer parsed.deinit();
+    const root = switch (parsed.value) {
+        .object => |o| o,
+        else => return,
+    };
+    if (root.get("usage")) |u| {
+        const uj = std.json.Stringify.valueAlloc(alloc, u, .{}) catch return;
+        defer alloc.free(uj);
+        rec(prov.record_usage_ctx, kind, provider, model, uj);
+    }
+}
 
 /// Register the codemode tool. It is declared to the model and callable by the
 /// model; scripts can reach every other active tool (including codemode itself,
@@ -123,6 +290,19 @@ fn executeCodemode(_: *const tools.Tool, args_json: []const u8, ctx: *tools.Exec
             break;
         };
     }
+    // models.* availability: enabled when the session handed us a provider
+    // (chat + classifier/image catalog + io + optional usage hook). Install the
+    // C executor + provider globals for the duration of the run; the sandbox's
+    // setup() installs the `models` object when has_models is set.
+    var models_enabled = false;
+    if (ctx.models_provider) |mp| {
+        sandbox.has_models = true;
+        zpi_cm_models_executor = modelsInvoke;
+        zpi_cm_models_provider = mp;
+        models_enabled = true;
+    }
+    // Clear once the (synchronous) run finishes, so a later run that has no
+    // provider never sees a stale executor/provider.
     if (ok) {
         sandbox.setup() catch {
             ok = false;
@@ -131,15 +311,27 @@ fn executeCodemode(_: *const tools.Tool, args_json: []const u8, ctx: *tools.Exec
     if (!ok) {
         sandbox.deinit();
         alloc.destroy(state);
+        zpi_cm_models_executor = null;
+        zpi_cm_models_provider = null;
         return .{ .content = alloc.dupe(u8, "error: sandbox setup failed") catch "", .is_error = true };
     }
 
     const result = sandbox.run(code, timeout_ms, initial_store) catch |err| {
         sandbox.deinit();
         alloc.destroy(state);
+        if (models_enabled) {
+            zpi_cm_models_executor = null;
+            zpi_cm_models_provider = null;
+        }
         if (initial_store_owned) alloc.free(initial_store);
         return .{ .content = alloc.dupe(u8, @errorName(err)) catch "", .is_error = true };
     };
+    // The run is synchronous; clear the models globals now so they never leak
+    // into a later run that has no provider.
+    if (models_enabled) {
+        zpi_cm_models_executor = null;
+        zpi_cm_models_provider = null;
+    }
     defer sandbox.freeResult(&result);
     defer sandbox.deinit();
     defer alloc.destroy(state);

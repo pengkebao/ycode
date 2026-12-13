@@ -2588,7 +2588,7 @@ pub fn main(init: std.process.Init) !void {
     defer {
         if (codemode_block) |b| alloc.free(b);
     }
-    codemode_block = try sp.buildCodemodeBlock(alloc, tool_snippets.items);
+    codemode_block = try sp.buildCodemodeBlock(alloc, tool_snippets.items, cfg.special_models.items.len > 0);
     const system_prompt = try if (no_context_files)
         sp.buildFromSnippetsNoContext(alloc, tool_snippets.items, cwd_abs, append_system_prompt, system_prompt_override, skills_block, model_ref, codemode_block)
     else
@@ -2602,6 +2602,7 @@ pub fn main(init: std.process.Init) !void {
     // Wire the codemode store closures (read session.store at call time, so
     // they track adoptStore() swaps and the no-store case alike).
     session.wireCodemodeStore();
+    session.wireModelsProvider(cfg.models.items, cfg.special_models.items);
     session.setCodemodeMode(cfg.codemode_mode);
     // K1/K2 stdout event sink (JsonSink); released after every mode block.
     var stdout_sink: ?agent.JsonSink = null;

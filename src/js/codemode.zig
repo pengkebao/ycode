@@ -53,6 +53,8 @@ extern "c" fn zpi_cm_exit_fn(ctx: ?*JSContext, this_val: JSValue, argc: c_int, a
 extern "c" fn zpi_cm_store_fn(ctx: ?*JSContext, this_val: JSValue, argc: c_int, argv: ?*JSValue) JSValue;
 extern "c" fn zpi_cm_load_fn(ctx: ?*JSContext, this_val: JSValue, argc: c_int, argv: ?*JSValue) JSValue;
 extern "c" fn zpi_cm_api_fn(ctx: ?*JSContext, this_val: JSValue, argc: c_int, argv: ?*JSValue) JSValue;
+extern "c" fn zpi_cm_models_call(ctx: ?*JSContext, this_val: JSValue, argc: c_int, argv: ?*JSValue, magic: c_int, func_data: ?*JSValue) JSValue;
+extern "c" var zpi_cm_models_executor: ?*const fn (method: [*:0]const u8, args_json: [*:0]const u8) ?[*:0]u8;
 extern "c" var zpi_cm_api_names: [512][128]u8;
 extern "c" var zpi_cm_api_descs: [512][512]u8;
 extern "c" var zpi_cm_api_count: c_int;
@@ -140,6 +142,9 @@ pub const Sandbox = struct {
     store_buf: []u8,
     name_buf: []u8,
     tools: std.ArrayListUnmanaged(Tool),
+    /// Install a `models` global (the 5 models.* methods) during setup().
+    /// The executor is set by the caller via `setModelsExecutor` before run().
+    has_models: bool = false,
 
     pub const OUT_CAP: usize = 16 * 1024 * 1024;
     pub const STORE_CAP: usize = 1 * 1024 * 1024;
@@ -270,11 +275,42 @@ pub const Sandbox = struct {
             alloc.free(n);
         }
         _ = JS_SetPropertyStr(ctx, tools_obj, "console".ptr, console_obj);
+
+        // models.* global (Q2 tail): the 5 methods are C functions that route
+        // through zpi_cm_models_call with a distinct magic (method index).
+        if (self.has_models) {
+            const models_obj = JS_NewObject(ctx);
+            const mnames = comptime [_][]const u8{
+                "getModelsOfType",
+                "getAvailableOfType",
+                "getModelOfType",
+                "classify",
+                "generateImages",
+            };
+            for (mnames, 0..) |mn, i| {
+                const cfn = zpi_cm_new_cfunction_magic(ctx, &zpi_cm_models_call, @as([*:0]const u8, @ptrCast(mn.ptr)), 3, @as(c_int, @intCast(i)));
+                if (zpi_js_is_exception(cfn) != 0) {
+                    zpi_js_free_value(ctx, cfn);
+                    zpi_js_free_value(ctx, models_obj);
+                    zpi_js_free_value(ctx, tools_obj);
+                    return Error.ScriptError;
+                }
+                _ = JS_SetPropertyStr(ctx, models_obj, @as([*:0]const u8, @ptrCast(mn.ptr)), cfn); // steals cfn
+            }
+            _ = JS_SetPropertyStr(ctx, tools_obj, "models".ptr, models_obj); // steals models_obj
+        }
         zpi_js_free_value(ctx, tools_obj);
     }
 
-    /// Copy tool names into name_buf (NUL-terminated) and point the C name
-    /// table at them.
+    /// Enable the `models` global and point the C models executor at `exec`
+    /// (a callconv(.c) closure that resolves against the session's model
+    /// registry). The executor is installed at run() time (with the sandbox
+    /// bound) so the C side can reach per-run state.
+    pub fn setModelsExecutor(self: *Sandbox, exec: ?*const fn (method: [*:0]const u8, args_json: [*:0]const u8) ?[*:0]u8) void {
+        self.has_models = exec != null;
+        zpi_cm_models_executor = exec;
+    }
+
     /// Copy tool names into name_buf (NUL-terminated) and point the C name
     /// table at them.
     fn publishNames(self: *Sandbox) Error!void {

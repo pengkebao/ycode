@@ -26,6 +26,11 @@ const config = @import("../core/config.zig");
 pub const Model = config.Config.Model;
 const ModelType = config.ModelType;
 
+/// Parse a pi model-type string ("chat" | "classifier" | "image").
+pub fn parseModelType(s: ?[]const u8) ?ModelType {
+    return config.parseModelType(s);
+}
+
 pub const Error = error{
     Transport,
     HttpStatus,
@@ -202,6 +207,127 @@ pub const Registry = struct {
         self.alloc.free(list);
     }
 
+    // ── JSON variants (for the codemode sandbox) ───────────────────────
+
+    /// Serialize one ModelInfo to a JSON object (pi's modelInfo shape; headers
+    /// and credentials are never included).
+    pub fn modelInfoJson(self: *Registry, mi: *const ModelInfo) ![]u8 {
+        var out = std.array_list.Managed(u8).init(self.alloc);
+        errdefer out.deinit();
+        out.append('{') catch return error.OOM;
+        out.appendSlice("\"provider\":") catch return error.OOM;
+        qsJson(&out, mi.provider) catch return error.OOM;
+        out.appendSlice(",\"id\":") catch return error.OOM;
+        qsJson(&out, mi.id) catch return error.OOM;
+        out.appendSlice(",\"name\":") catch return error.OOM;
+        qsJson(&out, mi.name) catch return error.OOM;
+        out.appendSlice(",\"api\":") catch return error.OOM;
+        qsJson(&out, mi.api) catch return error.OOM;
+        out.appendSlice(",\"baseUrl\":") catch return error.OOM;
+        qsJson(&out, mi.baseUrl) catch return error.OOM;
+        out.appendSlice(",\"type\":") catch return error.OOM;
+        qsJson(&out, mi.type) catch return error.OOM;
+        out.appendSlice(",\"input\":[") catch return error.OOM;
+        for (mi.input, 0..) |m, i| {
+            if (i > 0) out.append(',') catch return error.OOM;
+            qsJson(&out, m) catch return error.OOM;
+        }
+        out.appendSlice("],\"output\":[") catch return error.OOM;
+        for (mi.output, 0..) |m, i| {
+            if (i > 0) out.append(',') catch return error.OOM;
+            qsJson(&out, m) catch return error.OOM;
+        }
+        out.append(']') catch return error.OOM;
+        if (mi.contextWindow) |cw| {
+            out.appendSlice(",\"contextWindow\":") catch return error.OOM;
+            const s = std.fmt.allocPrint(self.alloc, "{d}", .{cw}) catch return error.OOM;
+            defer self.alloc.free(s);
+            out.appendSlice(s) catch return error.OOM;
+        }
+        out.appendSlice(",\"cost\":{") catch return error.OOM;
+        var first = true;
+        // Inline cost fields (no closure: Zig 0.17 nested fns can't capture
+        // mutable locals).
+        if (mi.cost.input) |v| {
+            if (!first) out.append(',') catch return error.OOM;
+            first = false;
+            out.appendSlice("\"input\":") catch return error.OOM;
+            appendFloat(&out, v) catch return error.OOM;
+        }
+        if (mi.cost.output) |v| {
+            if (!first) out.append(',') catch return error.OOM;
+            first = false;
+            out.appendSlice("\"output\":") catch return error.OOM;
+            appendFloat(&out, v) catch return error.OOM;
+        }
+        if (mi.cost.cacheRead) |v| {
+            if (!first) out.append(',') catch return error.OOM;
+            first = false;
+            out.appendSlice("\"cacheRead\":") catch return error.OOM;
+            appendFloat(&out, v) catch return error.OOM;
+        }
+        if (mi.cost.cacheWrite) |v| {
+            if (!first) out.append(',') catch return error.OOM;
+            first = false;
+            out.appendSlice("\"cacheWrite\":") catch return error.OOM;
+            appendFloat(&out, v) catch return error.OOM;
+        }
+        if (mi.cost.imageOutput) |v| {
+            if (!first) out.append(',') catch return error.OOM;
+            first = false;
+            out.appendSlice("\"imageOutput\":") catch return error.OOM;
+            appendFloat(&out, v) catch return error.OOM;
+        }
+        out.appendSlice("}}") catch return error.OOM;
+        return out.toOwnedSlice() catch error.OOM;
+    }
+
+    /// `models.getModelsOfType(type, provider?)` as a JSON array of ModelInfo.
+    pub fn getModelsOfTypeJson(self: *Registry, mtype: ModelType, provider: ?[]const u8) ![]u8 {
+        const list = try self.getModelsOfType(mtype, provider);
+        errdefer self.freeModels(list);
+        var out = std.array_list.Managed(u8).init(self.alloc);
+        errdefer out.deinit();
+        out.append('[') catch return error.OOM;
+        for (list, 0..) |mi, i| {
+            if (i > 0) out.append(',') catch return error.OOM;
+            const mj = try self.modelInfoJson(&mi);
+            defer self.alloc.free(mj);
+            out.appendSlice(mj) catch return error.OOM;
+        }
+        out.append(']') catch return error.OOM;
+        return out.toOwnedSlice() catch error.OOM;
+    }
+
+    /// `models.getAvailableOfType(type, provider?)` as a JSON array of ModelInfo.
+    pub fn getAvailableOfTypeJson(self: *Registry, mtype: ModelType, provider: ?[]const u8) ![]u8 {
+        const list = try self.getAvailableOfType(mtype, provider);
+        errdefer self.freeModels(list);
+        var out = std.array_list.Managed(u8).init(self.alloc);
+        errdefer out.deinit();
+        out.append('[') catch return error.OOM;
+        for (list, 0..) |mi, i| {
+            if (i > 0) out.append(',') catch return error.OOM;
+            const mj = try self.modelInfoJson(&mi);
+            defer self.alloc.free(mj);
+            out.appendSlice(mj) catch return error.OOM;
+        }
+        out.append(']') catch return error.OOM;
+        return out.toOwnedSlice() catch error.OOM;
+    }
+
+    /// `models.getModelOfType(type, provider, id)` as a single ModelInfo
+    /// (JSON `null` when absent).
+    pub fn getModelOfTypeJson(self: *Registry, mtype: ModelType, provider: []const u8, id: []const u8) ![]u8 {
+        const mi = try self.getModelOfType(mtype, provider, id);
+        if (mi) |m2| {
+            // getModelOfType returns a borrowed (non-allocated) ModelInfo; no
+            // free needed.
+            return self.modelInfoJson(&m2);
+        }
+        return try self.alloc.dupe(u8, "null");
+    }
+
     // ── classify ────────────────────────────────────────────────────────
 
     /// `models.classify(model, context)`. `context_json` is the script's
@@ -210,7 +336,7 @@ pub const Registry = struct {
     /// thrown — the script checks stopReason/errorMessage).
     pub fn classify(self: *Registry, mi: *const ModelInfo, context_json: []const u8) ![]u8 {
         const model = self.resolve(mi) catch return self.errResult(mi.api, mi.provider, mi.id, "Unknown model");
-        const ctx = try parseClassifierContext(self, context_json);
+        var ctx = try parseClassifierContext(self, context_json);
         defer freeClassifierContext(self, &ctx);
 
         if (std.mem.eql(u8, model.api, "typesafe-system-one")) {
@@ -219,7 +345,11 @@ pub const Registry = struct {
         if (std.mem.eql(u8, model.api, "openai-decisions")) {
             return classifyOpenAi(self, model, &ctx);
         }
-        return self.errResult(model.api, model.provider, model.id, "Unsupported classifier api: " ++ model.api);
+        {
+            const msg = std.fmt.allocPrint(self.alloc, "Unsupported classifier api: {s}", .{model.api}) catch return self.errResult(model.api, model.provider, model.id, "Unsupported classifier api");
+            defer self.alloc.free(msg);
+            return self.errResult(model.api, model.provider, model.id, msg);
+        }
     }
 
     // ── generateImages ──────────────────────────────────────────────────
@@ -229,7 +359,7 @@ pub const Registry = struct {
     /// size?}` or null. Returns an owned AssistantImages JSON string.
     pub fn generateImages(self: *Registry, mi: *const ModelInfo, context_json: []const u8, options_json: ?[]const u8) ![]u8 {
         const model = self.resolve(mi) catch return self.errResult(mi.api, mi.provider, mi.id, "Unknown model");
-        const ctx = try parseImagesContext(self, context_json);
+        var ctx = try parseImagesContext(self, context_json);
         defer freeImagesContext(self, &ctx);
         var opts = ImagesOptions{};
         if (options_json) |oj| opts = try parseImagesOptions(self, oj);
@@ -240,7 +370,11 @@ pub const Registry = struct {
         if (std.mem.eql(u8, model.api, "openrouter-chat-images")) {
             return imagesOpenRouterChat(self, model, &ctx, &opts);
         }
-        return self.errResult(model.api, model.provider, model.id, "Unsupported image api: " ++ model.api);
+        {
+            const msg = std.fmt.allocPrint(self.alloc, "Unsupported image api: {s}", .{model.api}) catch return self.errResult(model.api, model.provider, model.id, "Unsupported image api");
+            defer self.alloc.free(msg);
+            return self.errResult(model.api, model.provider, model.id, msg);
+        }
     }
 
     /// Resolve a script ModelInfo back to the live cfg row (credentials live
@@ -363,14 +497,14 @@ fn classifySystemOne(self: *Registry, model: *const Model, ctx: *const Classifie
             for (ctx.images, 0..) |img, i| {
                 _ = img;
                 if (i > 0) body.append(',') catch return error.OOM;
-                tryAppendAssetName(&body, self.alloc, i);
+                tryAppendAssetName(&body, self.alloc, i) catch return error.OOM;
             }
             body.append(',') catch return error.OOM;
             body.appendSlice(ctx.state_json) catch return error.OOM;
             body.appendSlice("],\"assets\":{") catch return error.OOM;
             for (ctx.images, 0..) |img, i| {
                 if (i > 0) body.append(',') catch return error.OOM;
-                tryAppendAssetName(&body, self.alloc, i);
+                tryAppendAssetName(&body, self.alloc, i) catch return error.OOM;
                 body.appendSlice("\":{\"type\":\"image\",\"format\":\"") catch return error.OOM;
                 const fmt = if (std.mem.eql(u8, img.mime, "image/png")) "png" else "jpeg";
                 body.appendSlice(fmt) catch return error.OOM;
@@ -1393,19 +1527,24 @@ fn post(self: *Registry, model: *const Model, url_str: []const u8, body: []const
         &[_]u8{};
     defer if (model.api_key.len > 0) self.alloc.free(auth);
 
+    // Custom headers (pi IMAGE_OPT_IN_HEADERS for native TypeSafe image input).
+    // A kept-alive array_list buffer: stable (single append, no growth) across
+    // request() + sendBodyComplete, so the slice aliases safely.
+    var extra_headers = std.array_list.Managed(std.http.Header).init(self.alloc);
+    defer extra_headers.deinit();
+    if (image_opt_in) {
+        extra_headers.append(.{ .name = "TypeSafe-Danger-Zone-Images", .value = "true" }) catch return error.OOM;
+    }
     var request = self.client.request(.POST, uri, .{
         .headers = .{
             .content_type = .{ .override = "application/json" },
             .authorization = if (model.api_key.len > 0) .{ .override = auth } else .omit,
         },
+        .extra_headers = extra_headers.items,
         .keep_alive = false,
     }) catch return error.Transport;
     if (request.connection) |conn| conn.closing = true;
     defer request.deinit();
-    // pi IMAGE_OPT_IN_HEADERS for native TypeSafe image input.
-    if (image_opt_in) {
-        _ = try request.setHeader("TypeSafe-Danger-Zone-Images", "true");
-    }
     request.sendBodyComplete(@constCast(body)) catch return error.Transport;
     var response = request.receiveHead(&[_]u8{}) catch return error.Transport;
     var rbuf: [8192]u8 = undefined;
@@ -1431,6 +1570,12 @@ fn post(self: *Registry, model: *const Model, url_str: []const u8, body: []const
 
 /// Append s as JSON string content (no surrounding quotes; call sites own
 /// the quotes). Same escaping as writeJsonEsc.
+fn qsJson(out: *std.array_list.Managed(u8), s: []const u8) !void {
+    out.append('"') catch return error.OOM;
+    writeJsonStr(out, s) catch return error.OOM;
+    out.append('"') catch return error.OOM;
+}
+
 fn writeJsonStr(out: *std.array_list.Managed(u8), s: []const u8) !void {
     return writeJsonEsc(out, s);
 }
