@@ -166,6 +166,13 @@ for f in sorted(glob.glob(PI_DATA + "/*.json")):
             if cost.get("output") is not None: entry["co"] = cost["output"]
             if cost.get("cacheRead") is not None: entry["cr"] = cost["cacheRead"]
             if cost.get("cacheWrite") is not None: entry["cw"] = cost["cacheWrite"]
+            # pi-ai promptCache: {short, long} cache-entry TTLs in seconds.
+            # Drives cache warming (re-send the prompt with a 1-token cap
+            # before the entry expires). Only ~34 models (mainly Anthropic)
+            # have this; absent for the rest.
+            pc = m.get("promptCache")
+            if isinstance(pc, dict):
+                entry["pc"] = {k: pc[k] for k in ("short", "long") if pc.get(k) is not None}
             tf = compat.get("thinkingFormat")
             if tf: entry["tf"] = tf
             if filtered_map: entry["map"] = filtered_map

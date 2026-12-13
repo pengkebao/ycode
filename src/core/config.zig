@@ -300,6 +300,13 @@ pub const Config = struct {
         cost_output: ?f64 = null,
         cost_cache_read: ?f64 = null,
         cost_cache_write: ?f64 = null,
+        /// pi-ai `promptCache`: cache-entry TTLs in seconds for the "short"
+        /// and "long" retention tiers. Drives cache warming — re-sending the
+        /// prompt (1-token cap) before the entry it wrote expires. null = the
+        /// model has no cache lifetime for that tier (most models; only ~25,
+        /// mainly Anthropic, carry this).
+        prompt_cache_short_s: ?u32 = null,
+        prompt_cache_long_s: ?u32 = null,
         /// pi-ai `type`. Classifier/image models also carry the per-image
         /// output price (USD per image, pi cost.imageOutput) and the image
         /// input/output modalities the wire protocol needs.
@@ -1920,8 +1927,31 @@ fn appendCatalogModel(alloc: std.mem.Allocator, cfg: *Config, mo: std.json.Objec
         .cost_output = floatIn(mo, "co"),
         .cost_cache_read = floatIn(mo, "cr"),
         .cost_cache_write = floatIn(mo, "cw"),
+        .prompt_cache_short_s = promptCacheTier(mo, "short"),
+        .prompt_cache_long_s = promptCacheTier(mo, "long"),
     });
     return true;
+}
+
+/// Read the `short`/`long` cache TTL (seconds) from a catalog model's
+/// `pc` object (pi-ai promptCache). Returns null when absent.
+fn promptCacheTier(mo: std.json.ObjectMap, tier: []const u8) ?u32 {
+    if (mo.get("pc")) |pc| {
+        if (pc == .object) {
+            if (pc.object.get(tier)) |v| {
+                switch (v) {
+                    .integer => |n| {
+                        if (n > 0 and n <= std.math.maxInt(u32)) return @intCast(n);
+                    },
+                    .float => |f| {
+                        if (f > 0 and f <= std.math.maxInt(u32)) return @intFromFloat(f);
+                    },
+                    else => {},
+                }
+            }
+        }
+    }
+    return null;
 }
 
 /// One row of the /login provider selector (pi OAuthSelectorComponent's

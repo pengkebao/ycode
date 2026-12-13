@@ -327,6 +327,20 @@ pub fn build(b: *std.Build) void {
     const test_shell_step = b.step("test:shell", "Run the shell abstraction tests");
     test_shell_step.dependOn(&run_shell_tests.step);
 
+    // Cache-warming economics (M4): pure policy module.
+    const cw_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/test_cache_warming.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
+    const cw_tests = b.addTest(.{
+        .name = "cache_warming",
+        .root_module = cw_test_mod,
+    });
+    const run_cw_tests = b.addRunArtifact(cw_tests);
+    const test_cw_step = b.step("test:cache-warming", "Run the cache-warming economics tests");
+    test_cw_step.dependOn(&run_cw_tests.step);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     const run_step = b.step("run", "Run the app");
