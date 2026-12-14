@@ -2000,6 +2000,9 @@ pub fn main(init: std.process.Init) !void {
         const env = init.minimal.environ;
         stream_guard.idle_timeout_ms = @intCast(cfg.http_idle_timeout_ms);
         stream_guard.data_timeout_ms = @intCast(cfg.http_idle_timeout_ms);
+        // settings.retry.provider: provider-layer attempts + server-delay cap.
+        ai.sse_settings.provider_max_retries = cfg.retry.provider_max_retries;
+        ai.sse_settings.max_server_retry_ms = @intCast(cfg.retry.provider_max_retry_delay_ms);
         if (platform.envGet(env, "ZPI_HTTP_IDLE_TIMEOUT_MS")) |raw| {
             if (std.fmt.parseInt(i64, raw, 10)) |ms| {
                 if (ms >= 0) stream_guard.idle_timeout_ms = ms;
@@ -2618,6 +2621,7 @@ pub fn main(init: std.process.Init) !void {
     var stdout_sink: ?agent.JsonSink = null;
     alloc.free(system_prompt);
     session.compaction = cfg.compaction;
+    session.retry_cfg = cfg.retry;
 
     // Session store (B)
     var sessions_dir_alloc: ?[]u8 = null;

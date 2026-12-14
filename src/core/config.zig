@@ -19,6 +19,48 @@ const platform = @import("../platform.zig");
 const compact = @import("compaction.zig");
 const command_tools = @import("../tools/command_tools.zig");
 
+/// pi SETTINGS_DEFAULTS.retry + RetrySettingsSchema.
+pub const RetrySettings = struct {
+    /// Agent-layer auto-retry of a round that failed with a transient
+    /// provider error (settings.retry.enabled, default true).
+    enabled: bool = true,
+    /// Agent-layer attempts after the first (settings.retry.maxRetries, default 3).
+    max_retries: u32 = 3,
+    /// Exponential backoff base in ms: 2s, 4s, 8s (settings.retry.baseDelayMs).
+    base_delay_ms: u32 = 2000,
+    /// Cap on the agent-layer delay (settings.retry.maxAgentDelayMs).
+    max_agent_delay_ms: u32 = 60_000,
+    /// Provider-layer attempts after the first (settings.retry.provider.maxRetries,
+    /// default 3 — pi leaves it to the SDK, whose default is 2 + the
+    /// retryProviderRequest budget; 3 matches zpi's historical behaviour).
+    provider_max_retries: u32 = 3,
+    /// Maximum server-requested delay before failing
+    /// (settings.retry.provider.maxRetryDelayMs, default 60 s).
+    provider_max_retry_delay_ms: u32 = 60_000,
+
+    /// Backoff for the Nth agent retry (1-based): base · 2^(n-1), capped.
+    pub fn agentDelayMs(self: RetrySettings, attempt: usize) i64 {
+        const n = @max(attempt, 1); // 1-based; 0 is treated as the first retry
+        const exp = @min(n, 16); // 2^16 · 2 s is far above any cap
+        const raw = @as(i64, self.base_delay_ms) * (@as(i64, 1) << @intCast(exp - 1));
+        return @min(raw, @as(i64, self.max_agent_delay_ms));
+    }
+};
+
+/// Settings-panel choices for retry.maxRetries ("0" = retry off).
+pub const RETRY_ATTEMPT_CHOICES = [_]u32{ 0, 1, 2, 3, 5 };
+
+pub fn retryAttemptsLabel(n: u32) []const u8 {
+    return switch (n) {
+        0 => "off",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        5 => "5",
+        else => "custom",
+    };
+}
+
 /// Model thinking/reasoning effort level. Drives the TUI border color (pi's
 /// theme maps each level to a color: off=gray, low=blue, medium=indigo,
 /// high=purple, xhigh=magenta, max=red) and the reasoning effort sent to the
@@ -152,6 +194,9 @@ pub const Config = struct {
     /// defaultTools from settings.json (owned; each name dup'd). null = unset.
     default_tools: ?[]const []const u8 = null,
     compaction: compact.Settings = compact.DEFAULT_SETTINGS,
+    /// settings.json "retry" (pi RetrySettingsSchema): agent-layer auto-retry
+    /// policy. Provider-layer knobs ride under "retry.provider".
+    retry: RetrySettings = .{},
     /// settings.json "fullscreenScrollbar" (pi default "auto": shows on
     /// scroll activity, hides after a second).
     fullscreen_scrollbar: ScrollbarMode = .auto,
@@ -738,6 +783,25 @@ pub const Config = struct {
             if (numIn(obj, "keepRecentTokens")) |n| self.compaction.keep_recent_tokens = @intCast(n);
             self.compaction.enabled = boolIn(obj, "enabled", self.compaction.enabled);
         }
+        // retry: { enabled, maxRetries, baseDelayMs, maxAgentDelayMs,
+        //          provider: { maxRetries, maxRetryDelayMs } }
+        if (root.get("retry")) |rv| {
+            if (rv == .object) {
+                const robj = rv.object;
+                self.retry.enabled = boolIn(robj, "enabled", self.retry.enabled);
+                if (numIn(robj, "maxRetries")) |n| self.retry.max_retries = @intCast(@min(n, 20));
+                if (numIn(robj, "baseDelayMs")) |n| self.retry.base_delay_ms = @intCast(@min(n, 600_000));
+                if (numIn(robj, "maxAgentDelayMs")) |n| self.retry.max_agent_delay_ms = @intCast(@min(n, 3_600_000));
+                if (robj.get("provider")) |pv| {
+                    if (pv == .object) {
+                        if (numIn(pv.object, "maxRetries")) |n| self.retry.provider_max_retries = @intCast(@min(n, 20));
+                        if (numIn(pv.object, "maxRetryDelayMs")) |n| self.retry.provider_max_retry_delay_ms = @intCast(@min(n, 3_600_000));
+                    }
+                }
+                // Legacy (pi: deprecated) retry.maxDelayMs → provider.maxRetryDelayMs.
+                if (numIn(robj, "maxDelayMs")) |n| self.retry.provider_max_retry_delay_ms = @intCast(@min(n, 3_600_000));
+            }
+        }
         // defaultThinkingLevel: "off".."max" (pi defaultThinkingLevel).
         if (strIn(root, "defaultThinkingLevel")) |dl| {
             self.default_thinking_level = ThinkingLevel.fromStr(dl);
@@ -936,6 +1000,33 @@ pub fn loadProjectSettings(self: *Config, alloc: std.mem.Allocator, io: std.Io, 
             .all => "all",
         } });
         if (self.http_idle_timeout_ms != 300_000) try root.object.put(arena, "httpIdleTimeoutMs", .{ .integer = self.http_idle_timeout_ms });
+        // retry: only the sub-keys that differ from pi's defaults (nested
+        // object merged over whatever is already in the file).
+        {
+            const d = RetrySettings{};
+            var ro = std.json.ObjectMap.empty;
+            if (root.object.get("retry")) |old_r| {
+                if (old_r == .object) {
+                    var it = old_r.object.iterator();
+                    while (it.next()) |e| try ro.put(arena, e.key_ptr.*, e.value_ptr.*);
+                }
+            }
+            if (self.retry.enabled != d.enabled) try ro.put(arena, "enabled", .{ .bool = self.retry.enabled });
+            if (self.retry.max_retries != d.max_retries) try ro.put(arena, "maxRetries", .{ .integer = @intCast(self.retry.max_retries) });
+            if (self.retry.base_delay_ms != d.base_delay_ms) try ro.put(arena, "baseDelayMs", .{ .integer = @intCast(self.retry.base_delay_ms) });
+            if (self.retry.max_agent_delay_ms != d.max_agent_delay_ms) try ro.put(arena, "maxAgentDelayMs", .{ .integer = @intCast(self.retry.max_agent_delay_ms) });
+            var po = std.json.ObjectMap.empty;
+            if (ro.get("provider")) |old_p| {
+                if (old_p == .object) {
+                    var it = old_p.object.iterator();
+                    while (it.next()) |e| try po.put(arena, e.key_ptr.*, e.value_ptr.*);
+                }
+            }
+            if (self.retry.provider_max_retries != d.provider_max_retries) try po.put(arena, "maxRetries", .{ .integer = @intCast(self.retry.provider_max_retries) });
+            if (self.retry.provider_max_retry_delay_ms != d.provider_max_retry_delay_ms) try po.put(arena, "maxRetryDelayMs", .{ .integer = @intCast(self.retry.provider_max_retry_delay_ms) });
+            if (po.count() > 0) try ro.put(arena, "provider", .{ .object = po });
+            if (ro.count() > 0) try root.object.put(arena, "retry", .{ .object = ro });
+        }
         if (!self.fullscreen_copy_on_select) try root.object.put(arena, "fullscreenCopyOnSelect", .{ .bool = false });
         if (self.fullscreen_exit_output == .resume_hint) try root.object.put(arena, "fullscreenExitOutput", .{ .string = "resume-hint" });
         if (self.transport != .auto) try root.object.put(arena, "transport", .{ .string = switch (self.transport) {

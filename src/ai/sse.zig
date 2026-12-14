@@ -5,6 +5,8 @@
 
 const std = @import("std");
 const stream_guard = @import("stream_guard.zig");
+const retry_policy = @import("retry_policy.zig");
+pub const retry = retry_policy;
 
 pub const SseOutcome = enum { ok, transport_error, retryable_status, fatal_status };
 
@@ -61,7 +63,14 @@ fn parseLeadingInt(s: []const u8) ?i64 {
 /// Server-requested delays above this fail immediately instead of sleeping
 /// (pi DEFAULT_MAX_RETRY_DELAY_MS): a gateway asking for 10 minutes is not a
 /// blip, and the user would rather see the error than a frozen "Retrying".
-pub const MAX_SERVER_RETRY_MS: i64 = 60_000;
+/// Configurable: settings.retry.provider.maxRetryDelayMs (main.zig installs
+/// it at startup, like the stream_guard timeouts). 0 = no limit.
+pub var max_server_retry_ms: i64 = 60_000;
+
+/// Provider-layer attempts after the first, shared by all four adapters
+/// (settings.retry.provider.maxRetries, default 3). pi leaves this to the
+/// SDK; zpi's providers own their retry loop, so it lives here.
+pub var provider_max_retries: usize = 3;
 
 /// Per-process handoff from the transport (which sees the response head) to
 /// the provider retry loop (which only gets a StreamOutcome): the
@@ -92,34 +101,7 @@ pub fn takeRetryAfterMs() ?i64 {
 /// provider and the agent retry loops must stop immediately. CN and EN
 /// keywords; ASCII is lowercased before matching.
 pub fn isQuotaExhausted(detail: []const u8) bool {
-    const lower = blk: {
-        var b: [1024]u8 = undefined;
-        var w: usize = 0;
-        for (detail) |c| {
-            if (w >= b.len) break;
-            b[w] = switch (c) {
-                'A'...'Z' => 'a' + (c - 'A'),
-                else => c,
-            };
-            w += 1;
-        }
-        break :blk b[0..w];
-    };
-    const needles = [_][]const u8{
-        "quota", "usage limit", "insufficient",
-        "weekly", "monthly",
-        "\xe4\xb8\x8a\xe9\x99\x90", // 上限
-        "\xe9\x99\x90\xe9\x87\x8f", // 限额
-        "\xe9\x85\x8d\xe9\x80\x9d", // 配额
-        "\xe6\xaf\x8f\xe5\x91\xa8", // 每周
-        "\xe6\xaf\x8f\xe6\x9c\x88", // 每月
-        "\xe4\xbd\x99\xe9\x83\xbd", // 余额
-        "\xe5\x85\x85\xe5\x80\xbc", // 充值
-    };
-    for (needles) |n| {
-        if (std.mem.indexOf(u8, lower, n) != null) return true;
-    }
-    return false;
+    return retry_policy.isQuotaExhausted(detail);
 }
 
 /// Collapse a stored error detail into a single truncated line for the
@@ -385,23 +367,6 @@ pub fn postSse(
     return .ok;
 }
 
-test "isQuotaExhausted: quota/billing bodies yes, transient 429/5xx no" {
-    // The real-world trigger: CN weekly/monthly cap with a reset time.
-    try std.testing.expect(isQuotaExhausted(
-        "429: {\"error\":{\"code\":\"1310\",\"message\":\"您已达到每周/每月使用上限，您的限额将在 2026-11-23 16:39:42 重置。\"}}",
-    ));
-    // EN variants.
-    try std.testing.expect(isQuotaExhausted("429: {\"error\":{\"message\":\"You have exceeded your monthly quota\"}}"));
-    try std.testing.expect(isQuotaExhausted("insufficient credits, please top up"));
-    try std.testing.expect(isQuotaExhausted("429: 配额已用完，请充值"));
-    // Transient rate blips / server hiccups are NOT quota exhaustion.
-    try std.testing.expect(!isQuotaExhausted("429: {\"error\":{\"message\":\"Rate limit exceeded, retry after 5s\"}}"));
-    try std.testing.expect(!isQuotaExhausted("502: Bad Gateway"));
-    try std.testing.expect(!isQuotaExhausted("no response: ReadFailed"));
-    try std.testing.expect(!isQuotaExhausted(""));
-    // ASCII case-insensitive.
-    try std.testing.expect(isQuotaExhausted("QUOTA EXHAUSTED FOR THIS SUBSCRIPTION PERIOD"));
-}
 
 test "formatDetail: trims, flattens newlines, caps length" {
     var buf: [512]u8 = undefined;

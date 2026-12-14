@@ -375,6 +375,22 @@ pub fn build(b: *std.Build) void {
     const test_cwr_step = b.step("test:cache-warmer", "Run the cache-warmer scheduler tests");
     test_cwr_step.dependOn(&run_cwr_tests.step);
 
+    // Pure provider-layer modules (no QuickJS, no libc beyond std): the
+    // retry-policy tables and the SSE transport helpers.
+    const retry_tests = b.addTest(.{
+        .name = "retry_policy",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/ai/retry_policy.zig"), .target = target }),
+    });
+    const test_retry_step = b.step("test:retry-policy", "Run the provider retry classification tests");
+    test_retry_step.dependOn(&b.addRunArtifact(retry_tests).step);
+
+    const sse_tests = b.addTest(.{
+        .name = "sse",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/ai/sse.zig"), .target = target }),
+    });
+    const test_sse_step = b.step("test:sse", "Run the SSE transport + retry-after tests");
+    test_sse_step.dependOn(&b.addRunArtifact(sse_tests).step);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     const run_step = b.step("run", "Run the app");

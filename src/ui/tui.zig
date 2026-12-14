@@ -318,6 +318,7 @@ pub const TUI = struct {
         transport,
         share_destination,
         http_idle_timeout,
+        retry_attempts,
         cache_warming,
         hide_thinking,
         mermaid,
@@ -359,6 +360,7 @@ pub const TUI = struct {
         .{ .kind = .transport, .label = "Transport", .desc = "Preferred transport for providers that support multiple transports", .values = &.{ "sse", "websocket", "websocket-cached", "auto" } },
         .{ .kind = .share_destination, .label = "Session share destination", .desc = "Where to upload sessions with /share (auto prefers Radius when authenticated, otherwise GitHub Gist)", .values = &.{ "auto", "gist", "radius" } },
         .{ .kind = .http_idle_timeout, .label = "HTTP idle timeout", .desc = "Maximum idle gap while waiting for HTTP headers or body chunks. Disable for local models that pause longer than five minutes.", .values = &.{ "30 sec", "1 min", "2 min", "5 min", "disabled" } },
+        .{ .kind = .retry_attempts, .label = "Auto retry", .desc = "Retries of a turn that failed with a transient provider error (overload, 429, 5xx, stream drop), exponential backoff 2s/4s/8s. Quota and billing errors never retry.", .values = &.{ "off", "1", "2", "3", "5" } },
         .{ .kind = .cache_warming, .label = "Cache warming", .desc = "off; streaming while the agent runs; idle also between runs while continuation stays profitable", .values = &.{ "off", "streaming", "idle" } },
         .{ .kind = .hide_thinking, .label = "Hide thinking", .desc = "Hide thinking blocks in assistant responses", .values = &.{ "true", "false" } },
         .{ .kind = .mermaid, .label = "Mermaid diagrams", .desc = "Render Mermaid code blocks as Unicode diagrams", .values = &.{ "off", "final", "streaming" } },
@@ -4273,6 +4275,11 @@ pub const TUI = struct {
                 .radius => "radius",
             } else "auto",
             .http_idle_timeout => config.httpIdleLabel(if (cfg) |c| c.http_idle_timeout_ms else 300_000),
+            .retry_attempts => blk: {
+                const c = cfg orelse break :blk "3";
+                if (!c.retry.enabled) break :blk "off";
+                break :blk config.retryAttemptsLabel(c.retry.max_retries);
+            },
             .cache_warming => if (cfg) |c| switch (c.cache_warming) {
                 .off => "off",
                 .streaming => "streaming",
@@ -4429,6 +4436,12 @@ pub const TUI = struct {
                         stream_guard.data_timeout_ms = @intCast(ch.ms);
                     }
                 }
+            },
+            .retry_attempts => {
+                // Live: Session.retry_cfg is read at every round failure.
+                cfg.retry.enabled = !std.mem.eql(u8, next, "off");
+                cfg.retry.max_retries = std.fmt.parseInt(u32, next, 10) catch 3;
+                self.session.retry_cfg = cfg.retry;
             },
             .cache_warming => {
                 cfg.cache_warming = if (std.mem.eql(u8, next, "off"))

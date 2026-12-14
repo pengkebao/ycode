@@ -6,6 +6,7 @@
 const std = @import("std");
 const config = @import("../core/config.zig");
 const openai = @import("openai.zig");
+pub const sse_settings = openai.sse_settings;
 const anthropic = @import("anthropic.zig");
 const google = @import("google.zig");
 const responses = @import("responses.zig");

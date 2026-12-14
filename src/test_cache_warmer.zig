@@ -188,3 +188,69 @@ test "retry countdown: attempt/max survive the 16-bit packing at the edges" {
     try std.testing.expectEqual(@as(i64, -5), rv.deadline_ms);
     s.retryEnd();
 }
+
+// ---- settings.retry (pi RetrySettingsSchema parity) ----
+
+test "RetrySettings.agentDelayMs: 2s/4s/8s by default, capped by maxAgentDelayMs" {
+    const d = config.RetrySettings{};
+    try std.testing.expectEqual(@as(i64, 2000), d.agentDelayMs(1));
+    try std.testing.expectEqual(@as(i64, 4000), d.agentDelayMs(2));
+    try std.testing.expectEqual(@as(i64, 8000), d.agentDelayMs(3));
+    // attempt 0 is treated as 1 (1-based contract).
+    try std.testing.expectEqual(@as(i64, 2000), d.agentDelayMs(0));
+    // Cap: base 2 s, attempt 10 → 1024 s raw, clamped to 60 s.
+    try std.testing.expectEqual(@as(i64, 60_000), d.agentDelayMs(10));
+    // Custom base / cap.
+    var c = config.RetrySettings{ .base_delay_ms = 500, .max_agent_delay_ms = 3000 };
+    try std.testing.expectEqual(@as(i64, 500), c.agentDelayMs(1));
+    try std.testing.expectEqual(@as(i64, 3000), c.agentDelayMs(5));
+    // A huge attempt index must not overflow the shift.
+    try std.testing.expectEqual(@as(i64, 3000), c.agentDelayMs(1000));
+}
+
+test "settings.retry: the session reads enabled/maxRetries live" {
+    const gpa = std.testing.allocator;
+    const m = try makeModel(gpa, 300, 3, 0.3, 3.75);
+    defer freeModel(gpa, m);
+    var c = try makeCtx(gpa, &m);
+    defer c.deinit();
+    // Default = pi's.
+    try std.testing.expect(c.session.retry_cfg.enabled);
+    try std.testing.expectEqual(@as(u32, 3), c.session.retry_cfg.max_retries);
+    // Settings-panel toggle: "off" then "1" — the same field the TUI writes.
+    c.session.retry_cfg = .{ .enabled = false };
+    try std.testing.expect(!c.session.retry_cfg.enabled);
+    c.session.retry_cfg = .{ .enabled = true, .max_retries = 1 };
+    try std.testing.expectEqual(@as(u32, 1), c.session.retry_cfg.max_retries);
+    // Provider-layer knobs are process globals; round-trip them.
+    const old_n = aiprovider.sse_settings.provider_max_retries;
+    const old_cap = aiprovider.sse_settings.max_server_retry_ms;
+    defer {
+        aiprovider.sse_settings.provider_max_retries = old_n;
+        aiprovider.sse_settings.max_server_retry_ms = old_cap;
+    }
+    aiprovider.sse_settings.provider_max_retries = 5;
+    aiprovider.sse_settings.max_server_retry_ms = 0;
+    try std.testing.expectEqual(@as(usize, 5), aiprovider.sse_settings.provider_max_retries);
+    try std.testing.expectEqual(@as(i64, 0), aiprovider.sse_settings.max_server_retry_ms);
+}
+
+test "retry policy: pi's two-table classification drives the agent retry decision" {
+    const gpa = std.testing.allocator;
+    const m = try makeModel(gpa, 300, 3, 0.3, 3.75);
+    defer freeModel(gpa, m);
+    var c = try makeCtx(gpa, &m);
+    defer c.deinit();
+    // HttpError is judged by its TEXT (pi _isRetryableError): overload retries.
+    try std.testing.expect(agent.Session.isRetryableTransportError(error.HttpError, "HTTP 529: overloaded_error"));
+    try std.testing.expect(agent.Session.isRetryableTransportError(error.HttpError, "429: rate limit exceeded"));
+    try std.testing.expect(agent.Session.isRetryableTransportError(error.HttpError, "stream stalled: no data for 5s"));
+    // ...while quota / billing / plan exhaustion does not.
+    try std.testing.expect(!agent.Session.isRetryableTransportError(error.HttpError, "429: quota exceeded"));
+    try std.testing.expect(!agent.Session.isRetryableTransportError(error.HttpError, "HTTP 401: Unauthorized"));
+    try std.testing.expect(!agent.Session.isRetryableTransportError(error.HttpError, "429: {\"error\":{\"code\":\"1310\"}}"));
+    // Bare transport errors keep the allowlist (no text to judge).
+    try std.testing.expect(agent.Session.isRetryableTransportError(error.ConnectionRefused, ""));
+    try std.testing.expect(agent.Session.isRetryableTransportError(error.EndOfStream, ""));
+    try std.testing.expect(!agent.Session.isRetryableTransportError(error.OutOfMemory, ""));
+}

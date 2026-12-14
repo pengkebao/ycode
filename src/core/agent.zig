@@ -802,7 +802,8 @@ pub const Session = struct {
     tool_args_last_ms: i64 = 0,
     tool_args_last_len: usize = 0,
     /// Max auto-retries per round (pi settings.retry.maxRetries default 3).
-    retry_max: usize = 3,
+    /// Agent-layer retry policy (pi settings.retry). Defaults = pi's.
+    retry_cfg: config.RetrySettings = .{},
     /// pi isRecoverableLength: one compact-and-retry when a round is cut by
     /// `finish_reason=length` below the model's output limit (context
     /// pressure / provider-side truncation).
@@ -2007,7 +2008,7 @@ pub const Session = struct {
     /// baseDelayMs=2000): 2s, 4s, 8s. The provider layer has already done its
     /// own short-backoff retries by the time this runs.
     pub fn transportRetryDelayMs(attempt: usize) i64 {
-        return 2000 * @as(i64, @intCast(std.math.pow(u64, 2, @max(attempt, 1) - 1)));
+        return (config.RetrySettings{}).agentDelayMs(@max(attempt, 1));
     }
 
     /// Snapshot of an in-progress auto-retry, for the UI (pi RetryStatusIndicator
@@ -2076,9 +2077,13 @@ pub const Session = struct {
     /// and surfaces HttpError only after ITS budget is exhausted — retrying
     /// again here matches pi, where a failed response IS an error message
     /// re-judged by the same pattern list).
-    pub fn isRetryableTransportError(e: anyerror) bool {
+    pub fn isRetryableTransportError(e: anyerror, error_text: []const u8) bool {
         return switch (e) {
-            error.HttpError, // provider budget exhausted (transport or retryable status)
+            // Provider budget exhausted. pi _isRetryableError → isRetryableAssistantError:
+            // judge the MESSAGE (status + body), so a 429 "quota exceeded"
+            // or an exhausted plan fails here while an overloaded / 5xx /
+            // stream-drop HttpError gets the agent-layer retry budget.
+            error.HttpError => sse.retry.isRetryable(error_text),
             error.ConnectionRefused,
             error.ConnectionResetByPeer,
             error.ConnectionTimedOut,
@@ -2282,8 +2287,7 @@ pub const Session = struct {
                     self.emit(.tool_info, "\n[auto-compact: context overflow — compacting and retrying]\n");
                     _ = self.runCompactionReasoned(null, "overflow") catch {};
                     continue; // rebuild wire messages against the compacted context
-                } else if (isRetryableTransportError(e) and self.retry_attempt < self.retry_max and
-                    !sse.isQuotaExhausted(round_provider.lastErrorText())) {
+                } else if (self.retry_cfg.enabled and isRetryableTransportError(e, round_provider.lastErrorText()) and self.retry_attempt < self.retry_cfg.max_retries) {
                     // pi retryAssistantCall: a transient transport failure
                     // (connect refused, stream drop, 5xx) retries at the AGENT
                     // layer too — the provider already retried 3× with short
@@ -2307,10 +2311,10 @@ pub const Session = struct {
                     else
                         en;
                     var rb: [1024]u8 = undefined;
-                    const rmsg = std.fmt.bufPrint(&rb, "\n[connection lost ({s}) — retrying {d}/{d}]\n", .{ what_full, self.retry_attempt, self.retry_max }) catch "\n[connection lost — retrying]\n";
+                    const rmsg = std.fmt.bufPrint(&rb, "\n[connection lost ({s}) — retrying {d}/{d}]\n", .{ what_full, self.retry_attempt, self.retry_cfg.max_retries }) catch "\n[connection lost — retrying]\n";
                     self.emit(.tool_info, rmsg);
-                    const delay_ms = Session.transportRetryDelayMs(self.retry_attempt);
-                    if (!self.retrySleep(self.retry_attempt, self.retry_max, delay_ms, what_full)) {
+                    const delay_ms = self.retry_cfg.agentDelayMs(self.retry_attempt);
+                    if (!self.retrySleep(self.retry_attempt, self.retry_cfg.max_retries, delay_ms, what_full)) {
                         text_buf.deinit();
                         thinking_buf.deinit();
                         tool_calls.deinit();
@@ -2382,13 +2386,13 @@ pub const Session = struct {
                 // failures (settings.retry, default 3, exponential backoff);
                 // the failed round left no assistant message in the context,
                 // so the same round is simply rebuilt and re-requested.
-                if (self.retry_attempt < self.retry_max) {
+                if (self.retry_cfg.enabled and self.retry_attempt < self.retry_cfg.max_retries) {
                     self.retry_attempt += 1;
                     const delay_ms = Session.emptyRetryDelayMs(self.retry_attempt);
                     var rb: [64]u8 = undefined;
-                    const rmsg = std.fmt.bufPrint(&rb, "\n[empty response — retrying ({d}/{d})]\n", .{ self.retry_attempt, self.retry_max }) catch "\n[empty response — retrying]\n";
+                    const rmsg = std.fmt.bufPrint(&rb, "\n[empty response — retrying ({d}/{d})]\n", .{ self.retry_attempt, self.retry_cfg.max_retries }) catch "\n[empty response — retrying]\n";
                     self.emit(.tool_info, rmsg);
-                    if (!self.retrySleep(self.retry_attempt, self.retry_max, delay_ms, "empty response")) return;
+                    if (!self.retrySleep(self.retry_attempt, self.retry_cfg.max_retries, delay_ms, "empty response")) return;
                     continue;
                 }
                 return error.EmptyResponse;

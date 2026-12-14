@@ -58,8 +58,6 @@ pub const ResponsesProvider = struct {
         self.alloc.free(self.base_url);
     }
 
-    const max_retries: usize = 3;
-
 
         /// Emit a retry notice through the session's output callback (TUI
         /// shows it in the scrollback; print mode ignores tool_info). Best
@@ -81,7 +79,7 @@ pub const ResponsesProvider = struct {
             else
                 what;
             var buf: [1024]u8 = undefined;
-            const note = std.fmt.bufPrint(&buf, "\n[connection lost ({s}) — retrying {d}/{d}]\n", .{ what_full, attempt, max_retries - 1 }) catch return;
+            const note = std.fmt.bufPrint(&buf, "\n[connection lost ({s}) — retrying {d}/{d}]\n", .{ what_full, attempt, sse.provider_max_retries - 1 }) catch return;
             session.emit(.tool_info, note);
         }
 
@@ -128,7 +126,7 @@ pub const ResponsesProvider = struct {
             );
             if (outcome == .ok) return;
             if (session.isAborted()) return error.Aborted;
-            if (attempt >= max_retries) return error.HttpError;
+            if (attempt >= sse.provider_max_retries) return error.HttpError;
             const retryable = outcome == .transport_error or
                 (outcome == .retryable_status and !had_output);
             if (!retryable) return error.HttpError;
@@ -152,9 +150,9 @@ pub const ResponsesProvider = struct {
             // wins; a hint above 60 s fails now instead of freezing the UI
             // for minutes (validateServerRetryDelayMs).
             const delay_ms: i64 = if (sse.takeRetryAfterMs()) |hint| blk: {
-                if (hint > sse.MAX_SERVER_RETRY_MS) {
+                if (sse.max_server_retry_ms > 0 and hint > sse.max_server_retry_ms) {
                     var db: [160]u8 = undefined;
-                    self.storeErrorText(std.fmt.bufPrint(&db, "server asked for a {d}s retry delay (max {d}s)", .{ @divTrunc(hint, 1000), @divTrunc(sse.MAX_SERVER_RETRY_MS, 1000) }) catch "server retry delay too long");
+                    self.storeErrorText(std.fmt.bufPrint(&db, "server asked for a {d}s retry delay (max {d}s)", .{ @divTrunc(hint, 1000), @divTrunc(sse.max_server_retry_ms, 1000) }) catch "server retry delay too long");
                     return error.HttpError;
                 }
                 break :blk hint;
