@@ -119,6 +119,24 @@ static size_t zpi_ext_json_str_field(char *buf, size_t used, size_t cap,
  * The C trampoline parses that JSON back into a JSValue. */
 typedef char *(*zpi_ext_ui_request_cb)(void *udata, const char *req_json);
 static zpi_ext_ui_request_cb zpi_ext_ui_request = 0;
+/* pi.setActiveTools(["a","b"]) / pi.getAllTools(): JSON names-array in and
+ * out. setActiveTools forwards the requested list (null/undefined resets to
+ * "all tools"); getAllTools expects the Zig callback to RETURN a malloc'd
+ * JSON array (freed here with free()). */
+static zpi_ext_string_cb zpi_ext_set_active_tools_cb = 0;
+static void *zpi_ext_set_active_tools_udata = 0;
+static zpi_ext_ui_request_cb zpi_ext_get_all_tools_cb = 0;
+static void *zpi_ext_get_all_tools_udata = 0;
+
+void zpi_ext_set_active_tools(zpi_ext_string_cb cb, void *udata) {
+    zpi_ext_set_active_tools_cb = cb;
+    zpi_ext_set_active_tools_udata = udata;
+}
+
+void zpi_ext_set_get_all_tools(zpi_ext_ui_request_cb cb, void *udata) {
+    zpi_ext_get_all_tools_cb = cb;
+    zpi_ext_get_all_tools_udata = udata;
+}
 static void *zpi_ext_ui_request_udata = 0;
 
 void zpi_ext_set_ui_request(zpi_ext_ui_request_cb cb, void *udata) {
@@ -199,6 +217,47 @@ JSValue zpi_ext_append_usage_fn(JSContext *ctx, JSValueConst this_val, int argc,
         JS_FreeCString(ctx, s);
     }
     return JS_UNDEFINED;
+}
+
+/* ---- pi.setActiveTools(names | null) -------------------------------------- */
+/* names = JSON array of tool names to keep active; null/undefined resets to
+ * "all tools". Forwarded to the Zig side (Session.active_tool_override), which
+ * filters the wire request AND rejects execution of tools outside the list. */
+JSValue zpi_ext_set_active_tools_fn(JSContext *ctx, JSValueConst this_val, int argc,
+                                    JSValueConst *argv) {
+    (void)this_val;
+    if (!zpi_ext_set_active_tools_cb) return JS_UNDEFINED; /* no session: no-op */
+    if (argc >= 1 && (JS_IsNull(argv[0]) || JS_IsUndefined(argv[0]))) {
+        zpi_ext_set_active_tools_cb(zpi_ext_set_active_tools_udata, "null");
+        return JS_UNDEFINED;
+    }
+    if (argc < 1 || !JS_IsArray(ctx, argv[0]))
+        return zpi_ext_throw(ctx, "pi.setActiveTools(names) needs an array of tool names (or null)");
+    JSValue j = JS_JSONStringify(ctx, argv[0], 0, 0);
+    if (JS_IsException(j)) return JS_EXCEPTION;
+    const char *s = JS_ToCString(ctx, j);
+    JS_FreeValue(ctx, j);
+    if (s) {
+        zpi_ext_set_active_tools_cb(zpi_ext_set_active_tools_udata, s);
+        JS_FreeCString(ctx, s);
+    }
+    return JS_UNDEFINED;
+}
+
+/* ---- pi.getAllTools() ------------------------------------------------------ */
+/* Returns [{name, description}] for every REGISTERED tool (active or not),
+ * sourced from the Zig registry via a query callback (malloc'd JSON, freed
+ * here). */
+JSValue zpi_ext_get_all_tools_fn(JSContext *ctx, JSValueConst this_val, int argc,
+                                 JSValueConst *argv) {
+    (void)this_val; (void)argc; (void)argv;
+    if (!zpi_ext_get_all_tools_cb) return JS_UNDEFINED;
+    char *json = zpi_ext_get_all_tools_cb(zpi_ext_get_all_tools_udata, "{}");
+    if (!json) return JS_UNDEFINED;
+    JSValue v = JS_ParseJSON(ctx, json, strlen(json), "<allTools>");
+    free(json);
+    if (JS_IsException(v)) return JS_EXCEPTION;
+    return v;
 }
 
 /* ---- ctx.ui.notify(text) -------------------------------------------------- */
@@ -669,10 +728,14 @@ JSValue zpi_ext_build_pi(JSContext *ctx) {
     JSValue rt = zpi_ext_new_cfunction(ctx, zpi_ext_register_tool_fn, "registerTool", 1);
     JSValue rc = zpi_ext_new_cfunction(ctx, zpi_ext_register_command_fn, "registerCommand", 2);
     JSValue au = zpi_ext_new_cfunction(ctx, zpi_ext_append_usage_fn, "appendUsage", 1);
+    JSValue sat = zpi_ext_new_cfunction(ctx, zpi_ext_set_active_tools_fn, "setActiveTools", 1);
+    JSValue gat = zpi_ext_new_cfunction(ctx, zpi_ext_get_all_tools_fn, "getAllTools", 0);
     JS_SetPropertyStr(ctx, pi, "on", on);              /* steals */
     JS_SetPropertyStr(ctx, pi, "registerTool", rt);    /* steals */
     JS_SetPropertyStr(ctx, pi, "registerCommand", rc); /* steals */
     JS_SetPropertyStr(ctx, pi, "appendUsage", au);     /* steals */
+    JS_SetPropertyStr(ctx, pi, "setActiveTools", sat); /* steals */
+    JS_SetPropertyStr(ctx, pi, "getAllTools", gat);    /* steals */
     zpi_ext_pi = pi;
     return pi;
 }

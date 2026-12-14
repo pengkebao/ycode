@@ -804,6 +804,11 @@ pub const Session = struct {
     /// Max auto-retries per round (pi settings.retry.maxRetries default 3).
     /// Agent-layer retry policy (pi settings.retry). Defaults = pi's.
     retry_cfg: config.RetrySettings = .{},
+    /// pi setActiveTools: when set, ONLY these tools go out in the wire
+    /// request AND execution of anything outside the list is rejected
+    /// (pi ToolFilter semantics; plan-mode uses it to hide write/edit).
+    /// Owned names; null = every registered tool is active.
+    active_tool_override: ?std.ArrayListUnmanaged([]u8) = null,
     /// pi isRecoverableLength: one compact-and-retry when a round is cut by
     /// `finish_reason=length` below the model's output limit (context
     /// pressure / provider-side truncation).
@@ -2084,6 +2089,76 @@ pub const Session = struct {
     /// and surfaces HttpError only after ITS budget is exhausted — retrying
     /// again here matches pi, where a failed response IS an error message
     /// re-judged by the same pattern list).
+    /// pi setActiveTools(names | null): replace the override (owns copies).
+    /// Called from the extension callback; thread-safe enough for its use
+    /// (extension commands run between rounds on the main/watcher threads).
+    pub fn setActiveToolOverride(self: *Session, names: ?[]const []const u8) void {
+        if (names) |list| {
+            var out = std.ArrayListUnmanaged([]u8).empty;
+            for (list) |n| {
+                const copy = self.alloc.dupe(u8, n) catch continue;
+                out.append(self.alloc, copy) catch self.alloc.free(copy);
+            }
+            self.clearActiveToolOverride();
+            self.active_tool_override = out;
+        } else {
+            self.clearActiveToolOverride();
+        }
+    }
+
+    fn clearActiveToolOverride(self: *Session) void {
+        if (self.active_tool_override) |*list| {
+            for (list.items) |n| self.alloc.free(n);
+            list.deinit(self.alloc);
+        }
+        self.active_tool_override = null;
+    }
+
+    /// Is `name` allowed by the override (true when no override is set)?
+    pub fn toolAllowedByOverride(self: *Session, name: []const u8) bool {
+        const o = self.active_tool_override orelse return true;
+        for (o.items) |n| {
+            if (std.mem.eql(u8, n, name)) return true;
+        }
+        return false;
+    }
+
+    /// pi getAllTools: every REGISTERED tool as [{name, description}] JSON
+    /// (active or not). C-allocated: the caller frees it.
+    pub fn allToolsJsonC(self: *Session) ?[*:0]u8 {
+        var out = std.ArrayListUnmanaged(u8).empty;
+        out.appendSlice(self.alloc, "[") catch return null;
+        var first = true;
+        for (self.registry.tools.items) |t| {
+            if (!first) out.appendSlice(self.alloc, ",") catch break;
+            first = false;
+            const esc_n = self.jsonEscaped(t.name) catch break;
+            defer self.alloc.free(esc_n);
+            const esc_d = self.jsonEscaped(t.description) catch break;
+            defer self.alloc.free(esc_d);
+            out.appendSlice(self.alloc, "{\"name\":\"") catch break;
+            out.appendSlice(self.alloc, esc_n) catch break;
+            out.appendSlice(self.alloc, "\",\"description\":\"") catch break;
+            out.appendSlice(self.alloc, esc_d) catch break;
+            out.appendSlice(self.alloc, "\"}") catch break;
+        }
+        out.appendSlice(self.alloc, "]") catch {
+            out.deinit(self.alloc);
+            return null;
+        };
+        out.append(self.alloc, 0) catch {
+            out.deinit(self.alloc);
+            return null;
+        };
+        const c_alloc = std.heap.c_allocator;
+        const copy = c_alloc.dupe(u8, out.items) catch {
+            out.deinit(self.alloc);
+            return null;
+        };
+        out.deinit(self.alloc);
+        return @ptrCast(copy.ptr);
+    }
+
     /// pi BeforeAgentStartEventResult: a `before_agent_start` handler may
     /// return {"systemPrompt":"..."} to replace the turn's system prompt.
     /// Parses the override out of the bus return value (JSON object with a
@@ -2273,6 +2348,8 @@ pub const Session = struct {
             // the codemode tool itself is declared.
             const tools_json = if (self.codemode_mode == .only)
                 try self.registry.toolSchemasJsonFiltered(self.alloc, &hideDirectInOnlyMode)
+            else if (self.active_tool_override) |ov|
+                try self.registry.toolSchemasJsonAllow(self.alloc, ov.items)
             else
                 try self.registry.toolSchemasJson(self.alloc);
             defer self.alloc.free(tools_json);
@@ -2894,6 +2971,11 @@ pub const Session = struct {
     fn execTool(self: *Session, slot: usize, name: []const u8, args_json: []const u8) tools.ToolResult {
         const tool = self.registry.find(name) orelse
             return .{ .content = std.fmt.allocPrint(self.alloc, "unknown tool: {s}", .{name}) catch "", .is_error = true };
+        // pi setActiveTools: tools outside the override list are not just
+        // hidden from the request — a hallucinated call is rejected too.
+        if (!self.toolAllowedByOverride(name)) {
+            return .{ .content = std.fmt.allocPrint(self.alloc, "tool \"{s}\" is not active (setActiveTools override)", .{name}) catch "tool not active", .is_error = true };
+        }
         // Per-call context: the shared exec_ctx is borrowed by the tools,
         // but the live-output callback must be armed per slot. A stack copy
         // keeps the shared one untouched for non-streaming callers.

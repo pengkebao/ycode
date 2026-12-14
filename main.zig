@@ -550,6 +550,38 @@ fn extReloadCb(ctx_ptr: *anyopaque, t: *tui.TUI) i64 {
 /// Session-store handle for extension callbacks (set once in the TUI path
 /// before the extension callbacks are wired; read at call time).
 var ext_store_ptr: ?*ss.Store = null;
+/// Q3G: the live session for pi.setActiveTools / pi.getAllTools (set right
+/// after the session exists, like ext_store_ptr).
+var ext_session_ptr: ?*agent.Session = null;
+
+/// pi.setActiveTools(names|null): payload is a JSON array of names, or the
+/// literal "null" to reset to "all tools".
+fn extSetActiveToolsCb(udata: ?*anyopaque, json: [*:0]const u8) callconv(.c) void {
+    _ = udata;
+    const session = ext_session_ptr orelse return;
+    const slice = std.mem.span(json);
+    const alloc = std.heap.c_allocator;
+    if (std.mem.eql(u8, slice, "null")) {
+        session.setActiveToolOverride(null);
+        return;
+    }
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, slice, .{}) catch return;
+    defer parsed.deinit();
+    if (parsed.value != .array) return;
+    var names = std.array_list.Managed([]const u8).init(alloc);
+    defer names.deinit();
+    for (parsed.value.array.items) |it| {
+        if (it == .string) names.append(it.string) catch return;
+    }
+    session.setActiveToolOverride(names.items);
+}
+
+/// pi.getAllTools(): the session registry as [{name, description}] (C-allocated).
+fn extGetAllToolsCb(udata: ?*anyopaque, req: [*:0]const u8) callconv(.c) ?[*:0]u8 {
+    _ = udata; _ = req;
+    const session = ext_session_ptr orelse return null;
+    return session.allToolsJsonC();
+}
 
 /// pi.appendUsage(record) C callback (Q3C). `json` is the serialized
 /// UsageRecord: { kind, provider, model, usage, note? }. Writes a
@@ -3049,6 +3081,9 @@ pub fn main(init: std.process.Init) !void {
         ext.setUiNotifyCallback(&extUiNotifyCb, @ptrCast(&t));
         ext.setUiRequestCallback(&extUiRequestCb, @ptrCast(&t));
         ext.setUiStateCallback(&extUiStateCb, @ptrCast(&t));
+        ext_session_ptr = &session;
+        ext.setActiveToolsCallback(&extSetActiveToolsCb, null);
+        ext.setGetAllToolsCallback(&extGetAllToolsCb, null);
         // Persisted history → visible transcript (pi: renderInitialMessages
         // runs whenever the session has messages — continue/resume/--session).
         t.replaySession();

@@ -61,7 +61,12 @@ extern "c" fn zpi_ext_free_c(p: ?*anyopaque) void;
 
 // Q3C Zig callbacks (C string is valid only for the duration of the call).
 pub const ExtStringCallback = ?*const fn (udata: ?*anyopaque, json: [*:0]const u8) callconv(.c) void;
+/// Query callback: returns a NUL-terminated JSON string allocated with the
+/// C allocator (the C side free()s it), or null when unavailable.
+pub const ExtQueryCallback = ?*const fn (udata: ?*anyopaque, req: [*:0]const u8) callconv(.c) ?[*:0]u8;
 extern "c" fn zpi_ext_set_append_usage(cb: ExtStringCallback, udata: ?*anyopaque) void;
+extern "c" fn zpi_ext_set_active_tools(cb: ExtStringCallback, udata: ?*anyopaque) void;
+extern "c" fn zpi_ext_set_get_all_tools(cb: ExtQueryCallback, udata: ?*anyopaque) void;
 extern "c" fn zpi_ext_set_ui_notify(cb: ExtStringCallback, udata: ?*anyopaque) void;
 extern "c" fn zpi_ext_set_ui_state(cb: ExtStringCallback, udata: ?*anyopaque) void;
 
@@ -500,6 +505,15 @@ pub fn setAppendUsageCallback(cb: ExtStringCallback, udata: ?*anyopaque) void {
     zpi_ext_set_append_usage(cb, udata);
 }
 
+/// Wire pi.setActiveTools / pi.getAllTools to the session's tool override.
+pub fn setActiveToolsCallback(cb: ExtStringCallback, udata: ?*anyopaque) void {
+    zpi_ext_set_active_tools(cb, udata);
+}
+
+pub fn setGetAllToolsCallback(cb: ExtQueryCallback, udata: ?*anyopaque) void {
+    zpi_ext_set_get_all_tools(cb, udata);
+}
+
 /// Wire the `ctx.ui.notify(text)` callback (C passes the raw string). Pass
 /// null to detach (notify becomes a no-op and hasUI reads false).
 pub fn setUiNotifyCallback(cb: ExtStringCallback, udata: ?*anyopaque) void {
@@ -892,4 +906,20 @@ test "extension: session_before_compact can cancel (Q3F)" {
     const c = rt.emit("session_before_compact", "{\"type\":\"session_before_compact\",\"reason\":\"manual\"}") orelse return error.NoCancel;
     defer testing.allocator.free(c);
     try testing.expect(std.mem.indexOf(u8, c, "keep history") != null);
+}
+
+test "extension: pi.setActiveTools / pi.getAllTools round-trip (Q3G)" {
+    var rt = try Runtime.init(testing.allocator);
+    defer rt.deinit();
+    const src =
+        \\export default function (pi) {
+        \\  globalThis.all = pi.getAllTools();
+        \\  pi.setActiveTools(["read", "bash"]);
+        \\  pi.setActiveTools(null);
+        \\}
+    ;
+    rt.loadModule(src, "sat.js");
+    // Without a session wired, getAllTools is undefined and setActiveTools
+    // is a no-op — the calls must not throw.
+    try testing.expect(rt.load_errors.items.len == 0);
 }

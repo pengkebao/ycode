@@ -234,6 +234,38 @@ pub const Registry = struct {
         return self.toolSchemasJsonFiltered(alloc, null);
     }
 
+    /// pi setActiveTools: only the named tools go out in the wire request
+    /// (null names = no filtering, same as toolSchemasJson). Unknown names in
+    /// the list are ignored (nothing to match).
+    pub fn toolSchemasJsonAllow(self: *const Registry, alloc: std.mem.Allocator, names: []const []const u8) ![]u8 {
+        var out = std.array_list.Managed(u8).init(alloc);
+        defer out.deinit();
+        try out.append('[');
+        var first = true;
+        for (self.tools.items) |tool| {
+            if (!tool.active) continue;
+            var allowed = false;
+            for (names) |n| {
+                if (std.mem.eql(u8, n, tool.name)) {
+                    allowed = true;
+                    break;
+                }
+            }
+            if (!allowed) continue;
+            if (!first) try out.append(',');
+            first = false;
+            try out.appendSlice("{\"type\":\"function\",\"function\":{\"name\":");
+            try appendJsonString(&out, tool.name);
+            try out.appendSlice(",\"description\":");
+            try appendJsonString(&out, tool.description);
+            try out.appendSlice(",\"parameters\":");
+            try out.appendSlice(tool.parameters_json);
+            try out.appendSlice("}}");
+        }
+        try out.append(']');
+        return try out.toOwnedSlice();
+    }
+
     /// Like toolSchemasJson but skips tools for which `hidden` returns true
     /// (null = no filtering). Used for codemode mode "only", which leaves the
     /// active direct tools out of the request.
