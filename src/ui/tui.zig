@@ -633,6 +633,17 @@ pub const TUI = struct {
     /// Guarded by render_mutex; applied by applyExtUiState.
     ext_working_message: ?[]u8 = null,
     ext_working_visible: bool = true,
+    /// Auto-retry countdown for the border (pi RetryStatusIndicator): while
+    /// the agent sleeps out a backoff, the spinner thread renders
+    /// `Retrying (n/m) in Ns... (esc to cancel)` here once a second. Owned
+    /// by the TUI; replaced every tick, freed when the retry ends. Takes
+    /// precedence over ext_working_message / "Working" like pi's indicator
+    /// stack (retry sits above working).
+    retry_label: ?[]u8 = null,
+    /// Was a retry in progress on the previous tick: drives the one-time
+    /// clear (and the "Working stopped" guard needs the transition).
+    retry_label_active: bool = false,
+    last_retry_tick_ms: i64 = 0,
     ext_hidden_thinking_label: ?[]u8 = null,
     ext_status: ?[]u8 = null,
     ext_status_key: ?[]u8 = null,
@@ -7919,7 +7930,7 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
         // setWorkingIndicator overrides the spinner frames; setWorkingVisible
         // (false) / setWorkingIndicator({frames: []}) hide the row.
         if (!self.ext_working_visible) return self.borderLineMore(hidden);
-        const label: []const u8 = self.ext_working_message orelse (if (self.compacting)
+        const label: []const u8 = self.retry_label orelse self.ext_working_message orelse (if (self.compacting)
             " Compacting context... (esc to cancel)"
         else
             " Working");
@@ -13500,10 +13511,42 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
             // block). Rebuild the pending blocks once a second; the
             // redrawLocked below then paints the fresh text.
             _ = t.tickToolTimerLocked(now);
+            _ = t.tickRetryLocked(now);
             t.redrawLocked();
             t.render_mutex.unlock(io);
             std.Io.sleep(io, std.Io.Duration.fromMilliseconds(22), .real) catch break;
         }
+    }
+
+    /// Border countdown while the agent auto-retries (pi RetryStatusIndicator
+    /// + CountdownTimer: `Retrying (2/3) in 4s... (esc to cancel)`, one
+    /// update per second). Reads the session's lock-free retry state; the
+    /// label is rebuilt only when the rendered text changes. Caller holds
+    /// render_mutex. Returns true when the label changed.
+    fn tickRetryLocked(self: *TUI, now_ms: i64) bool {
+        const rv = self.session.retryView() orelse {
+            // Retry ended: drop the label once, fall back to "Working".
+            if (self.retry_label) |old| {
+                self.alloc.free(old);
+                self.retry_label = null;
+                self.retry_label_active = false;
+                return true;
+            }
+            return false;
+        };
+        // Throttle to 1 Hz — the text only changes when the second flips.
+        if (self.retry_label_active and now_ms < self.last_retry_tick_ms + 1000) return false;
+        self.last_retry_tick_ms = now_ms;
+        self.retry_label_active = true;
+        var buf: [256]u8 = undefined;
+        const secs = @max(0, @divTrunc(rv.deadline_ms - now_ms + 999, 1000));
+        const text = std.fmt.bufPrint(&buf, " Retrying ({d}/{d}) in {d}s... (esc to cancel)", .{ rv.attempt, rv.max, secs }) catch return false;
+        if (self.retry_label) |old| {
+            if (std.mem.eql(u8, old, text)) return false;
+            self.alloc.free(old);
+        }
+        self.retry_label = self.alloc.dupe(u8, text) catch return false;
+        return true;
     }
 
     /// Repaint pending shell-call blocks when a second has passed since the

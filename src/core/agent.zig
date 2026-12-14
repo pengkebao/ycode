@@ -852,6 +852,23 @@ pub const Session = struct {
     /// The web GUI derives the `工作中 Xs` timer from it after a session
     /// switch / page reload, instead of restarting the timer at zero.
     turn_started_ms: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
+    /// Auto-retry in progress (pi `auto_retry_start` / RetryStatusIndicator).
+    /// The agent thread publishes (attempt, max, deadline) before sleeping
+    /// out the backoff and clears it afterwards; the TUI spinner thread reads
+    /// it once a second to render `Retrying (n/m) in Ns... (esc to cancel)`
+    /// in the border, so a retry is a visible countdown, never a frozen
+    /// "Working". Packed into one u64 so the publish is a single atomic
+    /// store: [63..48]=attempt [47..32]=max. 0 = not retrying.
+    retry_packed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// Epoch ms (ss.nowMs clock) when the current backoff ends. Valid only
+    /// while retry_packed != 0 (written BEFORE it, read AFTER it — the
+    /// release/acquire pair on retry_packed orders the two).
+    retry_deadline_ms: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
+    /// Why the retry happened (short, static text — no allocation, no
+    /// teardown): indexed by the tag packed above. Written by the agent
+    /// thread BEFORE retry_packed, read by the spinner thread after.
+    retry_reason_buf: [160]u8 = @splat(0),
+    retry_reason_len: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     /// Model/provider swap mutex. The agent thread reads (model, provider)
     /// under this lock at the start of every round; another thread (RPC /
     /// TUI) swaps the pair under it. The lock is NOT held across the LLM
@@ -1993,6 +2010,64 @@ pub const Session = struct {
         return 2000 * @as(i64, @intCast(std.math.pow(u64, 2, @max(attempt, 1) - 1)));
     }
 
+    /// Snapshot of an in-progress auto-retry, for the UI (pi RetryStatusIndicator
+    /// reads the same three values off `auto_retry_start`).
+    pub const RetryView = struct {
+        attempt: u32,
+        max: u32,
+        /// Epoch ms (ss.nowMs clock) when the backoff ends; the UI renders the
+        /// remaining seconds from this.
+        deadline_ms: i64,
+        /// Short reason text ("HttpError: stream stalled: no data for 5s").
+        reason: []const u8,
+    };
+
+    /// Publish a retry countdown (agent thread, before the backoff sleep).
+    /// `reason` is copied into a fixed buffer: no allocation, so the reader
+    /// on another thread never sees a freed slice. attempt is 1-based.
+    pub fn retryBegin(self: *Session, attempt: usize, max: usize, deadline_ms: i64, reason: []const u8) void {
+        const n = @min(reason.len, self.retry_reason_buf.len);
+        @memcpy(self.retry_reason_buf[0..n], reason[0..n]);
+        self.retry_reason_len.store(@intCast(n), .release);
+        self.retry_deadline_ms.store(deadline_ms, .release);
+        const word = (@as(u64, @intCast(attempt)) << 48) | (@as(u64, @intCast(max)) << 32);
+        self.retry_packed.store(word, .release);
+    }
+
+    /// Clear the countdown (agent thread, after the sleep / on abort).
+    pub fn retryEnd(self: *Session) void {
+        self.retry_packed.store(0, .release);
+    }
+
+    /// Backoff sleep with a published countdown. Publishes (attempt, max,
+    /// deadline, reason) so the TUI border can show `Retrying (n/m) in Ns...`,
+    /// sleeps in abort-aware 200 ms steps, then clears the countdown.
+    /// Returns false when the user aborted during the wait.
+    fn retrySleep(self: *Session, attempt: usize, max: usize, delay_ms: i64, reason: []const u8) bool {
+        self.retryBegin(attempt, max, ss.nowMs(self.io) + delay_ms, reason);
+        defer self.retryEnd();
+        var slept: i64 = 0;
+        while (slept < delay_ms) {
+            if (self.isAborted()) return false;
+            const step: i64 = @min(200, delay_ms - slept);
+            std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(step), .real) catch return !self.isAborted();
+            slept += step;
+        }
+        return !self.isAborted();
+    }
+
+    /// Read the countdown (any thread). null when no retry is in progress.
+    pub fn retryView(self: *Session) ?RetryView {
+        const p = self.retry_packed.load(.acquire);
+        if (p == 0) return null;
+        return .{
+            .attempt = @intCast((p >> 48) & 0xffff),
+            .max = @intCast((p >> 32) & 0xffff),
+            .deadline_ms = self.retry_deadline_ms.load(.acquire),
+            .reason = self.retry_reason_buf[0..@min(self.retry_reason_len.load(.acquire), self.retry_reason_buf.len)],
+        };
+    }
+
     /// pi isRetryableAssistantError (RETRYABLE_PROVIDER_ERROR_PATTERN):
     /// transport-level round failures worth a second budget at the agent
     /// layer. Zig collapses the whole fetch/connect/stream failure surface
@@ -2235,17 +2310,11 @@ pub const Session = struct {
                     const rmsg = std.fmt.bufPrint(&rb, "\n[connection lost ({s}) — retrying {d}/{d}]\n", .{ what_full, self.retry_attempt, self.retry_max }) catch "\n[connection lost — retrying]\n";
                     self.emit(.tool_info, rmsg);
                     const delay_ms = Session.transportRetryDelayMs(self.retry_attempt);
-                    var slept: i64 = 0;
-                    while (slept < delay_ms) {
-                        if (self.isAborted()) {
-                            text_buf.deinit();
-                            thinking_buf.deinit();
-                            tool_calls.deinit();
-                            return error.Aborted;
-                        }
-                        const step: i64 = @min(200, delay_ms - slept);
-                        std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(step), .real) catch break;
-                        slept += step;
+                    if (!self.retrySleep(self.retry_attempt, self.retry_max, delay_ms, what_full)) {
+                        text_buf.deinit();
+                        thinking_buf.deinit();
+                        tool_calls.deinit();
+                        return error.Aborted;
                     }
                     if (self.isAborted()) {
                         text_buf.deinit();
@@ -2319,14 +2388,7 @@ pub const Session = struct {
                     var rb: [64]u8 = undefined;
                     const rmsg = std.fmt.bufPrint(&rb, "\n[empty response — retrying ({d}/{d})]\n", .{ self.retry_attempt, self.retry_max }) catch "\n[empty response — retrying]\n";
                     self.emit(.tool_info, rmsg);
-                    var slept: i64 = 0;
-                    while (slept < delay_ms) {
-                        if (self.isAborted()) break;
-                        const step: i64 = @min(200, delay_ms - slept);
-                        std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(step), .real) catch break;
-                        slept += step;
-                    }
-                    if (self.isAborted()) return;
+                    if (!self.retrySleep(self.retry_attempt, self.retry_max, delay_ms, "empty response")) return;
                     continue;
                 }
                 return error.EmptyResponse;

@@ -126,3 +126,65 @@ test "scheduler control methods are safe on an inactive warmer" {
     try std.testing.expect(!w.isRunning());
     try std.testing.expect(w.lastPromptTokens() == 0);
 }
+
+// ---- retry countdown (Session.retryBegin/retryView, read by the TUI border) ----
+
+test "retry countdown: publish, read back, clear" {
+    const gpa = std.testing.allocator;
+    const m = try makeModel(gpa, 300, 3, 0.3, 3.75);
+    defer freeModel(gpa, m);
+    var c = try makeCtx(gpa, &m);
+    defer c.deinit();
+    const s = c.session;
+    // Idle: no retry in progress.
+    try std.testing.expect(s.retryView() == null);
+    // Publish attempt 2 of 3, ending in 4 s, with a reason.
+    s.retryBegin(2, 3, 10_000, "HttpError: stream stalled: no data for 5s");
+    const rv = s.retryView() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 2), rv.attempt);
+    try std.testing.expectEqual(@as(u32, 3), rv.max);
+    try std.testing.expectEqual(@as(i64, 10_000), rv.deadline_ms);
+    try std.testing.expectEqualStrings("HttpError: stream stalled: no data for 5s", rv.reason);
+    // Overwrite with the next attempt: the reader sees the new values.
+    s.retryBegin(3, 3, 20_000, "empty response");
+    const rv2 = s.retryView() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 3), rv2.attempt);
+    try std.testing.expectEqual(@as(i64, 20_000), rv2.deadline_ms);
+    try std.testing.expectEqualStrings("empty response", rv2.reason);
+    s.retryEnd();
+    try std.testing.expect(s.retryView() == null);
+}
+
+test "retry countdown: reason is truncated into the fixed buffer, never overruns" {
+    const gpa = std.testing.allocator;
+    const m = try makeModel(gpa, 300, 3, 0.3, 3.75);
+    defer freeModel(gpa, m);
+    var c = try makeCtx(gpa, &m);
+    defer c.deinit();
+    const s = c.session;
+    var long_buf: [500]u8 = undefined;
+    @memset(&long_buf, 'x');
+    const long: []const u8 = &long_buf;
+    s.retryBegin(1, 3, 0, long);
+    const rv = s.retryView() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, s.retry_reason_buf.len), rv.reason.len);
+    // A shorter reason after a longer one is not polluted by the tail.
+    s.retryBegin(1, 3, 0, "short");
+    try std.testing.expectEqualStrings("short", s.retryView().?.reason);
+    s.retryEnd();
+}
+
+test "retry countdown: attempt/max survive the 16-bit packing at the edges" {
+    const gpa = std.testing.allocator;
+    const m = try makeModel(gpa, 300, 3, 0.3, 3.75);
+    defer freeModel(gpa, m);
+    var c = try makeCtx(gpa, &m);
+    defer c.deinit();
+    const s = c.session;
+    s.retryBegin(65535, 65535, -5, "neg deadline");
+    const rv = s.retryView() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 65535), rv.attempt);
+    try std.testing.expectEqual(@as(u32, 65535), rv.max);
+    try std.testing.expectEqual(@as(i64, -5), rv.deadline_ms);
+    s.retryEnd();
+}
