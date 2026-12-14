@@ -5,6 +5,11 @@
 #   tools/release.sh --github        build → dist/, then upload to a GitHub
 #                                   Release (needs GITHUB_TOKEN; tag = the
 #                                   version, created if missing)
+#   tools/release.sh --install-local build the NATIVE target and install it to
+#                                   ~/.local/bin/zpi (override dir with
+#                                   ZPI_INSTALL_DIR). Re-signs on macOS — a
+#                                   plain cp invalidates the ad-hoc signature
+#                                   and Gatekeeper SIGKILLs the binary (137).
 #
 # Output tree (what install.sh expects, mirrored 1:1 under zpi.yumakeji.cn/dl/):
 #
@@ -28,6 +33,27 @@ VERSION=${VERSION#v}                       # tags carry the v, artifacts don't
 COMMIT=$(git rev-parse --short HEAD)
 DATE=$(date +%F)
 JOBS=${JOBS:-4}
+
+if [ "$MODE" = "--install-local" ]; then
+  echo "==> zpi local install  ($COMMIT, $DATE)"
+  zig build
+  bin=$ROOT/zig-out/bin/zpi
+  [ -x "$bin" ] || { echo "!! build failed — no $bin" >&2; exit 1; }
+  dest_dir=${ZPI_INSTALL_DIR:-$HOME/.local/bin}
+  mkdir -p "$dest_dir"
+  dest=$dest_dir/zpi
+  cp "$bin" "$dest"
+  chmod +x "$dest"
+  # macOS: a plain cp breaks the ad-hoc code signature → Gatekeeper kills the
+  # binary with SIGKILL (exit 137) on first run. Re-sign ad-hoc.
+  if [ "$(uname -s)" = "Darwin" ] && command -v codesign >/dev/null; then
+    codesign --remove-signature "$dest" 2>/dev/null || true
+    codesign --force --sign - "$dest"
+  fi
+  echo "==> installed $dest"
+  "$dest" --version
+  exit 0
+fi
 
 # target zig-triple → artifact platform name
 # Linux: static glibc by default (runs on any distro incl. Alpine via its
