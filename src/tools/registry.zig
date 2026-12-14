@@ -12,6 +12,7 @@ pub const ImagePolicy = struct {
 pub var image_policy: ImagePolicy = .{};
 const builtin = @import("builtin");
 const shell = @import("shell.zig");
+const web = @import("web.zig");
 const truncate = @import("truncate.zig");
 const match = @import("match.zig");
 const edit_diff = @import("edit_diff.zig");
@@ -75,6 +76,9 @@ pub const ExecutionContext = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
     cwd: []const u8,
+    /// Process environment (web_search reads provider API keys from it).
+    /// `.empty` in tests; main.zig installs the real one after Session.init.
+    environ: std.process.Environ = .empty,
     /// Returns true when the caller wants the current operation aborted (Ctrl-C).
     /// Called with `abort_ctx` — a per-session closure lets concurrent
     /// sessions abort independently (a bare fn pointer could only target
@@ -298,7 +302,7 @@ pub const Registry = struct {
 /// All ToolResult.content is heap-owned (or static "") and ownership
 /// transfers to the caller (the agent message). free("") is a safe no-op,
 /// so OOM fallbacks return "" instead of a static string.
-fn err(alloc: std.mem.Allocator, msg: []const u8) ToolResult {
+pub fn err(alloc: std.mem.Allocator, msg: []const u8) ToolResult {
     return .{ .content = alloc.dupe(u8, msg) catch "", .is_error = true };
 }
 
@@ -1450,6 +1454,10 @@ pub fn registerFind(registry: *Registry) !void {
 
 pub fn registerAll(registry: *Registry) !void {
     try registerBash(registry);
+    // P1 web access: web_search (Tavily/Brave/Bocha, key'd) + fetch_content
+    // (GET + HTML→text). Always registered; web_search explains the key
+    // setup in its error when no provider is configured.
+    try web.registerAll(registry);
     // E6: a dedicated `powershell` tool, Windows only (pi's powershell.js).
     // On other hosts the `bash` tool already falls back to PowerShell on
     // Windows, and pi itself refuses to expose `powershell` off-Windows.

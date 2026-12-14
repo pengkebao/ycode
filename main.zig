@@ -2743,6 +2743,8 @@ pub fn main(init: std.process.Init) !void {
     // Wire the codemode store closures (read session.store at call time, so
     // they track adoptStore() swaps and the no-store case alike).
     session.wireCodemodeStore();
+    // Web tools read provider keys from the environment (Q: web_search).
+    session.exec_ctx.environ = init.minimal.environ;
     session.wireModelsProvider(cfg.models.items, cfg.special_models.items);
     session.setCodemodeMode(cfg.codemode_mode);
     // Cache warming (M4, pi cache-warmer): mode from settings.json

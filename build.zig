@@ -391,6 +391,16 @@ pub fn build(b: *std.Build) void {
     const test_sse_step = b.step("test:sse", "Run the SSE transport + retry-after tests");
     test_sse_step.dependOn(&b.addRunArtifact(sse_tests).step);
 
+    // Web tools (P1): pure parts (SSRF guard, HTML-to-text, search providers'
+    // result parsing) as a src/-rooted test module (codemode.zig's ../ imports
+    // rule out a tools/-rooted zig test).
+    const web_tests = b.addTest(.{
+        .name = "web",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/test_web.zig"), .target = target }),
+    });
+    const test_web_step = b.step("test:web", "Run the web tools tests");
+    test_web_step.dependOn(&b.addRunArtifact(web_tests).step);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     const run_step = b.step("run", "Run the app");
