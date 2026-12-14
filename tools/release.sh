@@ -36,7 +36,15 @@ JOBS=${JOBS:-4}
 
 if [ "$MODE" = "--install-local" ]; then
   echo "==> zpi local install  ($COMMIT, $DATE)"
-  zig build
+  # Pass identity explicitly: Zig 0.17 caches the build graph's configure
+  # step, and the git-derived defaults (build.zig gitDescribe/gitShortSha)
+  # run inside it — a plain `zig build` right after a commit reuses the
+  # PREVIOUS configure result and bakes a stale sha into the binary.
+  # Same derivation build.zig uses: <next>-dev.<n>+<sha>.
+  next_ver=$(sed -n 's/.*zpi  v\([0-9.]*\).*/\1/p' site/index.html | head -1)
+  desc_n=$(git describe --tags --long | cut -d- -f2)
+  local_ver="${next_ver:-0.0.0}-dev.${desc_n:-0}+$COMMIT"
+  zig build -Dversion="$local_ver" -Dcommit="$COMMIT" -Dbuild-date="$DATE"
   bin=$ROOT/zig-out/bin/zpi
   [ -x "$bin" ] || { echo "!! build failed — no $bin" >&2; exit 1; }
   dest_dir=${ZPI_INSTALL_DIR:-$HOME/.local/bin}
