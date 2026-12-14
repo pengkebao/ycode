@@ -4419,12 +4419,16 @@ pub const TUI = struct {
                     }
                 }
             },
-            .cache_warming => cfg.cache_warming = if (std.mem.eql(u8, next, "off"))
-                .off
-            else if (std.mem.eql(u8, next, "streaming"))
-                .streaming
-            else
-                .idle,
+            .cache_warming => {
+                cfg.cache_warming = if (std.mem.eql(u8, next, "off"))
+                    .off
+                else if (std.mem.eql(u8, next, "streaming"))
+                    .streaming
+                else
+                    .idle;
+                // Live: reconcile the running warmer (pi onModeChanged).
+                self.session.setCacheWarmMode(agent.cacheWarmFromConfig(cfg.*));
+            },
             .hide_thinking => {
                 cfg.hide_thinking = std.mem.eql(u8, next, "true");
                 self.thinking_hidden = cfg.hide_thinking;

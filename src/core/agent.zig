@@ -12,7 +12,22 @@ const codemode = @import("../tools/codemode.zig");
 const config = @import("config.zig");
 const ss = @import("session_store.zig");
 const compact = @import("compaction.zig");
+const platform = @import("../platform.zig");
 const wmod = @import("../ui/width.zig");
+const cw = @import("../ai/cache_warming.zig");
+
+/// Cache-warming mode (settings.json "cacheWarming", pi default "idle").
+/// Mirrors config.Config.cache_warming but is a named top-level type so the
+/// warmer (and the Session field) can reference it without the inline enum.
+pub const CacheWarm = enum { off, streaming, idle };
+
+pub fn cacheWarmFromConfig(c: config.Config) CacheWarm {
+    return switch (c.cache_warming) {
+        .off => .off,
+        .streaming => .streaming,
+        .idle => .idle,
+    };
+}
 
 /// Global abort flag, set by the SIGINT handler (signal handlers cannot
 /// reach session state). Checked between stream chunks and around tool calls.
@@ -52,6 +67,507 @@ pub var verbose = false;
 pub fn isAbortedGlobal() bool {
     return g_abort.load(.acquire);
 }
+
+/// Background cache warmer (M4, pi `cache-warmer.js`). Keeps the prompt cache
+/// entry written by the most recent real request alive by re-sending that
+/// request with a one-token output cap before the entry's TTL lapses, so the
+/// next real request reads the prompt from cache instead of re-paying the
+/// (more expensive) cache-write/input rate. The economics of WHETHER it's
+/// worth it live in ai/cache_warming.zig; this struct owns the scheduling.
+///
+/// Threading: `start()` is called on the main thread at the start of each LLM
+/// request. It snapshots the conversation (deep clone under the context guard)
+/// and spawns a worker thread that builds its own provider + io, re-sends the
+/// snapshot with max_tokens=1, and records the (tiny) usage. The worker is
+/// fully self-contained — it only reaches out to the thread-safe
+/// `store.recordUsage` — so it never touches live session state.
+pub const CacheWarmer = struct {
+
+    /// The snapshot the worker re-sends. Owned by the WORKER (c_allocator) so
+    /// the worker always frees it on exit — the main thread never frees it,
+    /// which removes the free/clone race when a new request replaces a live run.
+    const Snapshot = struct {
+        sys_prompt: []u8,
+        messages: std.array_list.Managed(msg.Message),
+        msg_hashes: std.array_list.Managed(u64),
+        model: config.Config.Model,
+        /// Thinking level of the request being warmed (the cache key includes
+        /// the thinking parameters, so the warm request must repeat them).
+        thinking: config.ThinkingLevel,
+        /// Settings "Block images" captured at snapshot time (the real request
+        /// strips images when true; the warm request must match to reuse the
+        /// same cache entry).
+        block_images: bool,
+        /// Tool declarations of the real request (part of the cache key; the
+        /// warm request must repeat them exactly, pi getCacheWarmingRequestOptions).
+        tools_json: []u8,
+        store: ?*ss.Store,
+
+        fn free(self: *Snapshot, alloc: std.mem.Allocator) void {
+            // sys_prompt/tools_json are always set before free() is reached
+            // (start() only frees after the dupes succeeded; empty has len 0).
+            alloc.free(self.sys_prompt);
+            alloc.free(self.tools_json);
+            for (self.messages.items) |*m| m.deinit();
+            self.messages.deinit();
+            self.msg_hashes.deinit();
+            freeModelStrings(alloc, self.model);
+        }
+    };
+
+    /// The session that owns the live context the worker validates against
+    /// (pi cacheContextIsCurrent). Set by start(); cleared by stop().
+    self_session: ?*Session = null,
+    /// Prompt size of the most recent real request (pi lastPromptTokens):
+    /// input + cacheRead + cacheWrite of the last assistant usage.
+    prompt_tokens: std.atomic.Value(u64) = .init(0),
+    thread: ?std.Thread = null,
+    /// Set when the worker should stop (stop() / replaced / mode off). The
+    /// worker checks it between sleep ticks; it never blocks the main thread.
+    finished: std.atomic.Value(bool) = .init(true),
+    /// Current phase: streaming while the agent run is live, idle after it
+    /// settles (pi run.phase). The worker reads it for the economics.
+    phase: std.atomic.Value(u8) = .init(0),
+
+    pub fn inactive() CacheWarmer {
+        return .{};
+    }
+
+    /// True when a worker thread is currently running.
+    pub fn isRunning(self: *const CacheWarmer) bool {
+        return self.thread != null;
+    }
+
+    /// Signal the worker to stop (pi stop) and join it. The worker only reads
+    /// `finished`, so stopping is safe mid-request; the join blocks until the
+    /// worker frees its snapshot. Idempotent; called from the main thread only.
+    pub fn stop(self: *CacheWarmer) void {
+        if (self.thread) |t| {
+            self.finished.store(true, .release);
+            t.join();
+            self.thread = null;
+            self.self_session = null;
+        }
+    }
+
+    pub fn lastPromptTokens(self: *const CacheWarmer) u64 {
+        return self.prompt_tokens.load(.acquire);
+    }
+
+    /// Join the worker if one is running (blocks until it exits) without
+    /// signalling stop. Called on session deinit after stop().
+    pub fn join(self: *CacheWarmer) void {
+        if (self.thread) |t| {
+            t.join();
+            self.thread = null;
+            self.self_session = null;
+        }
+    }
+
+    /// Snapshot the conversation and spawn the worker (pi CacheWarmer.start).
+    /// Called on the main thread just before each session LLM request. No-op
+    /// when warming is off, the model has no cache lifetime, the request isn't
+    /// replayable, or the economics say it isn't worth it.
+    pub fn start(self: *CacheWarmer, self_session: *Session, prompt_tokens: u64, tools_json: []const u8) void {
+        const mode = self_session.cache_warm_mode;
+        if (mode == .off) {
+            self.stop();
+            return;
+        }
+        const model = self_session.model;
+        if (model.id.len == 0) return;
+        const retention: cw.Retention = .short; // pi default short unless env long
+        const ttl_ms = cw.promptCacheTtlMs(model, retention) orelse return;
+        const delay_ms = cw.warmingDelayMs(ttl_ms) orelse return;
+        if (!cw.isReplayable(model, model.reasoning)) return;
+        const eval = cw.evaluate(model, prompt_tokens, .streaming);
+        if (eval.action != .warm or !eval.economics_available) return;
+
+        // Replace any live run (pi clearRun): signal the old worker and join
+        // it BEFORE overwriting self_session (the old worker still reads it).
+        self.stop();
+        self.join();
+
+        // Deep-clone the conversation under the context guard so the worker
+        // reads a consistent prefix snapshot. The Snapshot is heap-allocated
+        // (c_allocator) and owned by the worker, which frees it on exit — the
+        // main thread never frees it, removing the free/clone race when a new
+        // request replaces a live run.
+        const alloc = std.heap.c_allocator;
+        const snap = alloc.create(Snapshot) catch return;
+        snap.* = .{
+            .sys_prompt = undefined,
+            .tools_json = undefined,
+            .messages = std.array_list.Managed(msg.Message).init(alloc),
+            .msg_hashes = std.array_list.Managed(u64).init(alloc),
+            .model = undefined,
+            .thinking = self_session.thinking_level,
+            .block_images = tools.image_policy.block_images,
+            .store = self_session.store,
+        };
+        if (self_session.context_guard) |g| g.lock(self_session.io) catch {
+            alloc.destroy(snap);
+            return;
+        };
+        defer if (self_session.context_guard) |g| g.unlock(self_session.io);
+        snap.sys_prompt = alloc.dupe(u8, self_session.context.system_prompt) catch {
+            alloc.destroy(snap);
+            return;
+        };
+        snap.tools_json = alloc.dupe(u8, tools_json) catch {
+            snap.free(alloc);
+            alloc.destroy(snap);
+            return;
+        };
+        // Snapshot the full raw context. The warm request rebuilds the wire
+        // from it (system + all messages), reproducing the real request's
+        // prompt; isCurrent checks the live context still extends this exact
+        // prefix (pi cacheContextIsCurrent — a branch/fork invalidates it).
+        const n = self_session.context.messages.items.len;
+        var ok = true;
+        for (0..n) |i| {
+            const m = self_session.context.messages.items[i];
+            snap.msg_hashes.append(messageHash(&m)) catch {
+                ok = false;
+                break;
+            };
+            const cloned = m.clone(alloc) catch {
+                ok = false;
+                break;
+            };
+            snap.messages.append(cloned) catch {
+                ok = false;
+                break;
+            };
+        }
+        if (ok) {
+            ok = blk: {
+                const dm = dupModel(alloc, model) catch break :blk false;
+                snap.model = dm;
+                break :blk true;
+            };
+        }
+        if (!ok) {
+            snap.free(alloc);
+            alloc.destroy(snap);
+            return;
+        }
+
+        self.self_session = self_session;
+        self.prompt_tokens.store(prompt_tokens, .release);
+        self.phase.store(0, .release); // streaming
+        self.finished.store(false, .release);
+        const t = std.Thread.spawn(.{}, CacheWarmer.worker, .{ self, snap, ttl_ms, delay_ms }) catch {
+            snap.free(alloc);
+            alloc.destroy(snap);
+            self.finished.store(true, .release);
+            return;
+        };
+        self.thread = t;
+    }
+
+    /// Called when the agent run settles (pi onAgentSettled): in "streaming"
+    /// mode the warmer stops; in "idle" mode it keeps warming under the 30-min
+    /// idle safety limit.
+    pub fn onAgentSettled(self: *CacheWarmer, mode: CacheWarm) void {
+        if (!self.isRunning()) return;
+        if (mode == .streaming) {
+            self.stop();
+            return;
+        }
+        self.phase.store(1, .release); // idle
+    }
+
+    /// Reconcile a live run after the warming mode changes (pi onModeChanged).
+    pub fn onModeChanged(self: *CacheWarmer, mode: CacheWarm) void {
+        if (!self.isRunning()) return;
+        if (mode == .off) {
+            self.stop();
+            return;
+        }
+        if (mode == .streaming and self.phase.load(.acquire) == 1) {
+            self.stop();
+        }
+    }
+
+    /// The worker: warm every `delay_ms` (first warm after one full delay),
+    /// re-evaluating the economics and the conversation prefix each tick,
+    /// until a stop signal, a phase/mode stop, a missed refresh deadline, or
+    /// the safety limit (1h streaming / 30min idle).
+    fn worker(self: *CacheWarmer, snap: *Snapshot, ttl_ms: u64, delay_ms: u64) void {
+        const alloc = std.heap.c_allocator;
+        defer {
+            snap.free(alloc);
+            alloc.destroy(snap);
+        }
+        // `finished` is owned by the main thread (stop/start); the worker only
+        // reads it, so a replaced worker's exit never clobbers a new run.
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const started = platform.nowMillis(io);
+        var next_warm = started + delay_ms;
+        while (true) {
+            if (self.finished.load(.acquire)) return;
+            const now = platform.nowMillis(io);
+            const phase: cw.Phase = if (self.phase.load(.acquire) == 1) .idle else .streaming;
+            // Safety limit (pi schedule): 1h streaming / 30min idle.
+            const limit: u64 = if (phase == .idle) cw.MAX_IDLE_AGE_MS else cw.MAX_AGE_MS;
+            if (now - started >= limit or next_warm >= started + limit) return;
+            if (now < next_warm) {
+                // Sleep until the next warm tick (or a stop signal) in small
+                // increments so stop() is responsive.
+                const remain = next_warm - now;
+                var slept: u64 = 0;
+                while (slept < remain) {
+                    if (self.finished.load(.acquire)) return;
+                    const step = if (slept + 250 < remain) 250 else (remain - slept);
+                    std.Io.sleep(io, std.Io.Duration.fromMilliseconds(@as(i64, @intCast(step))), .real) catch return;
+                    slept += step;
+                }
+                continue;
+            }
+            const now2 = platform.nowMillis(io);
+            // Refresh deadline (pi): keep half the pre-expiry margin for timer
+            // lateness; a late refresh is a full-price write, not a warm.
+            const refresh_deadline = next_warm + ((ttl_ms - delay_ms) / 2);
+            if (now2 > refresh_deadline) return;
+            // pi validateRun: stop when the live context no longer extends
+            // this snapshot's prefix, or the mode says to.
+            if (!self.isCurrent(snap)) return;
+            next_warm = now2 + delay_ms;
+            const eval = cw.evaluate(&snap.model, self.lastPromptTokens(), phase);
+            if (eval.action == .stop) return;
+            sendWarm(self, alloc, snap);
+            if (self.finished.load(.acquire) or !self.isCurrent(snap)) return;
+        }
+    }
+
+    /// pi cacheContextIsCurrent: the live model still matches and the live
+    /// context still extends the snapshot's message prefix.
+    fn isCurrent(self: *CacheWarmer, snap: *Snapshot) bool {
+        const s = self.self_session;
+        if (s == null) return false;
+        const ses = s.?;
+        // Lock the context guard if present (RPC mode); TUI mode is single-
+        // threaded and safe to read without a lock.
+        const has_guard = ses.context_guard != null;
+        if (has_guard) ses.context_guard.?.lock(ses.io) catch return false;
+        const live = ses.model;
+        const model_ok = std.mem.eql(u8, live.provider, snap.model.provider) and
+            std.mem.eql(u8, live.id, snap.model.id);
+        if (!model_ok) {
+            if (has_guard) ses.context_guard.?.unlock(ses.io);
+            return false;
+        }
+        if (snap.msg_hashes.items.len > ses.context.messages.items.len) {
+            if (has_guard) ses.context_guard.?.unlock(ses.io);
+            return false;
+        }
+        for (snap.msg_hashes.items, 0..) |h, idx| {
+            if (messageHash(&ses.context.messages.items[idx]) != h) {
+                if (has_guard) ses.context_guard.?.unlock(ses.io);
+                return false;
+            }
+        }
+        if (has_guard) ses.context_guard.?.unlock(ses.io);
+        return true;
+    }
+
+    /// Build a self-contained request (own io + provider) and re-send the
+    /// snapshot with a one-token output cap, recording the (tiny) usage so the
+    /// cost of warming is visible (pi onWarmed → entry_appended).
+    fn sendWarm(self: *CacheWarmer, alloc: std.mem.Allocator, snap: *Snapshot) void {
+        var threaded = std.Io.Threaded.init(alloc, .{});
+        defer threaded.deinit();
+        const io = threaded.io();
+
+        var provider = aiprovider.buildFromModel(alloc, io, &snap.model) catch return;
+        defer provider.deinit();
+
+        var wire = std.array_list.Managed(ai.OpenAiProvider.ChatMessage).init(alloc);
+        defer wire.deinit();
+        wire.append(.{ .role = .system, .blocks = &.{ .{ .text = snap.sys_prompt } } }) catch return;
+        // Mirror Session.buildWireMessages EXACTLY so the warm request reuses
+        // the real request's cache entry (the prompt is the cache key).
+        const keep_images = snap.model.supports_images and !snap.block_images;
+        const note = if (snap.block_images)
+            "[Images are blocked by settings. The image will be omitted from this request.]"
+        else
+            "[Current model does not support images. The image will be omitted from this request.]";
+        for (snap.messages.items) |*m| {
+            if (m.role == .bash_execution) {
+                if (m.bash_exclude) continue;
+                const text = msg.bashExecutionToText(alloc, m.bash_command orelse "", if (m.blocks.items.len > 0) blk: {
+                    for (m.blocks.items) |b| switch (b) {
+                        .text => |t| break :blk t,
+                        else => {},
+                    };
+                    break :blk "";
+                } else "", m.bash_exit_code, false, null) catch continue;
+                var blocks = std.array_list.Managed(msg.ContentBlock).init(alloc);
+                blocks.append(.{ .text = text }) catch continue;
+                wire.append(.{ .role = .user, .blocks = blocks.toOwnedSlice() catch continue }) catch continue;
+                continue;
+            }
+            if (keep_images) {
+                wire.append(.{ .role = m.role, .blocks = m.blocks.items }) catch continue;
+                continue;
+            }
+            var blocks = std.array_list.Managed(msg.ContentBlock).init(alloc);
+            defer blocks.deinit();
+            for (m.blocks.items) |b| {
+                if (!keep_images and b == .image) {
+                    blocks.append(.{ .text = note }) catch break;
+                } else {
+                    blocks.append(b) catch break;
+                }
+            }
+            const owned = blocks.toOwnedSlice() catch continue;
+            wire.append(.{ .role = m.role, .blocks = owned }) catch continue;
+        }
+
+        var text = std.array_list.Managed(u8).init(alloc);
+        defer text.deinit();
+        var thinking = std.array_list.Managed(u8).init(alloc);
+        defer thinking.deinit();
+        var tool_calls = std.array_list.Managed(msg.ToolCall).init(alloc);
+        defer tool_calls.deinit();
+        var usage: ?msg.Usage = null;
+        var shim = WarmShim{
+            .stream_text = &text,
+            .stream_thinking = &thinking,
+            .stream_tools = &tool_calls,
+            .usage = &usage,
+            .warmer = self,
+        };
+
+        _ = aiprovider.streamDispatch(
+            provider,
+            snap.model.id,
+            wire.items,
+            snap.tools_json,
+            snap.model.supports_images,
+            snap.thinking,
+            .{ .format = snap.model.thinking_format, .map = &snap.model.thinking_level_map, .reasoning = snap.model.reasoning, .supports_effort = snap.model.supports_reasoning_effort },
+            1,
+            &shim,
+        ) catch return;
+
+        if (usage) |u| {
+            if (snap.store) |st| {
+                const usage_json = std.fmt.allocPrint(alloc,
+                    "{{\"input\":{d},\"output\":{d},\"cacheRead\":{d},\"cacheWrite\":{d},\"total\":{d},\"cost\":{{\"total\":{d:.6}}}}}",
+                    .{ u.input, u.output, u.cache_read, u.cache_write, u.total, u.cost },
+                ) catch return;
+                defer alloc.free(usage_json);
+                st.recordUsage("cache_warm", snap.model.provider, snap.model.id, usage_json, null);
+            }
+        }
+    }
+};
+
+/// FNV-1a over a message's role, block tags and content strings (image data
+/// excluded). Used by the cache warmer's isCurrent prefix check.
+fn messageHash(m: *const msg.Message) u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    h ^= @as(u8, @intFromEnum(m.role));
+    h *= 0x100000001b3;
+    for (m.blocks.items) |b| {
+        var tag: u8 = 0;
+        var s: []const u8 = "";
+        switch (b) {
+            .text => |t| { tag = 1; s = t; },
+            .thinking => |t| { tag = 2; s = t; },
+            .tool_call => |tc| {
+                tag = 3;
+                h ^= tag; h *= 0x100000001b3;
+                for (tc.id) |c| { h ^= c; h *= 0x100000001b3; }
+                for (tc.name) |c| { h ^= c; h *= 0x100000001b3; }
+                for (tc.arguments) |c| { h ^= c; h *= 0x100000001b3; }
+                continue;
+            },
+            .tool_result => |tr| {
+                tag = 4;
+                h ^= tag; h *= 0x100000001b3;
+                for (tr.tool_call_id) |c| { h ^= c; h *= 0x100000001b3; }
+                for (tr.content) |c| { h ^= c; h *= 0x100000001b3; }
+                continue;
+            },
+            .image => |img| { tag = 5; s = img.mime; },
+        }
+        h ^= tag;
+        h *= 0x100000001b3;
+        for (s) |c| {
+            h ^= c;
+            h *= 0x100000001b3;
+        }
+    }
+    return h;
+}
+
+/// Free the owned string fields of a Model (mirrors config.deinit). Used by the
+/// warm worker to release its snapshot model.
+fn freeModelStrings(alloc: std.mem.Allocator, m: config.Config.Model) void {
+    alloc.free(m.provider);
+    alloc.free(m.id);
+    alloc.free(m.name);
+    alloc.free(m.base_url);
+    alloc.free(m.api_key);
+    alloc.free(m.api);
+    for (m.thinking_level_map) |slot| if (slot) |s| alloc.free(s);
+    if (m.image_input_compat) |s| alloc.free(s);
+}
+
+/// Deep-copy a Model (all owned string fields). Used by the cache warmer to
+/// hand the worker its own copy of the live model.
+fn dupModel(alloc: std.mem.Allocator, m: *const config.Config.Model) !config.Config.Model {
+    var out = m.*;
+    out.provider = try alloc.dupe(u8, m.provider);
+    out.id = try alloc.dupe(u8, m.id);
+    out.name = try alloc.dupe(u8, m.name);
+    out.base_url = try alloc.dupe(u8, m.base_url);
+    out.api_key = try alloc.dupe(u8, m.api_key);
+    out.api = try alloc.dupe(u8, m.api);
+    for (m.thinking_level_map, 0..) |slot, i| {
+        if (slot) |s| out.thinking_level_map[i] = try alloc.dupe(u8, s);
+    }
+    if (m.image_input_compat) |s| out.image_input_compat = try alloc.dupe(u8, s);
+    return out;
+}
+
+/// Minimal session interface for the warm request. Satisfies the anytype
+/// members every provider reads (isAborted, resetStream, emit, onStreamEvent,
+/// stream_text/thinking/tools). The (1-token) output is discarded; only the
+/// usage is captured.
+const WarmShim = struct {
+    stream_text: *std.array_list.Managed(u8),
+    stream_thinking: *std.array_list.Managed(u8),
+    stream_tools: *std.array_list.Managed(msg.ToolCall),
+    usage: *?msg.Usage,
+    /// The warmer that owns this request; isAborted() reads its stop flag so
+    /// an in-flight warm HTTP request is interrupted when stop() is called.
+    warmer: *CacheWarmer,
+
+    pub fn isAborted(self: *WarmShim) bool {
+        return self.warmer.finished.load(.acquire);
+    }
+    pub fn resetStream(self: *WarmShim) void {
+        _ = self;
+    }
+    pub fn emit(self: *WarmShim, kind: OutputKind, text: []const u8) void {
+        _ = self;
+        _ = kind;
+        _ = text;
+    }
+    pub fn onStreamEvent(self: *WarmShim, event: ai.StreamEvent) void {
+        switch (event) {
+            .usage => |u| self.usage.* = u,
+            .done => {},
+            .text_delta => |t| self.stream_text.appendSlice(t) catch {},
+            .thinking_delta => |t| self.stream_thinking.appendSlice(t) catch {},
+            .tool_call_delta => {},
+        }
+    }
+};
 
 /// Codemode mode "only": hide every active direct tool from the LLM request
 /// except the codemode tool itself. The `<codemode>` section is then the only
@@ -200,6 +716,14 @@ pub const Session = struct {
     /// "on"). "only" hides active direct tools from the LLM request so the
     /// `<codemode>` section is the only place they are named.
     codemode_mode: config.CodemodeMode = .on,
+    /// Cache-warming mode (settings.json "cacheWarming"); set after init from
+    /// the loaded settings. Drives the background warmer thread.
+    cache_warm_mode: CacheWarm = .idle,
+    /// Prompt size of the last completed request (pi lastPromptTokens):
+    /// input + cacheRead + cacheWrite of the last assistant usage. Feeds the
+    /// warmer's economics (stream_usage is cleared at the start of each
+    /// round, so the warmer can't read it directly).
+    last_prompt_tokens: u64 = 0,
     /// True when `exec_ctx.cwd` points at heap memory owned by `self.alloc`
     /// (set via setCwd). The initial value is the static ".", which must NOT
     /// be freed.
@@ -245,6 +769,10 @@ pub const Session = struct {
     context_unknown: bool = false,
     /// Session persistence (B); null = --no-session.
     store: ?*ss.Store = null,
+    /// Background cache warmer (M4); keeps the last prompt's cache entry alive
+    /// by re-sending it with a 1-token cap before it expires. Inactive until
+    /// a warmable request completes.
+    cache_warmer: CacheWarmer = .inactive(),
     /// Current thinking/reasoning effort (drives the border color + the
     /// reasoning parameter sent to the provider). Changeable via /think.
     thinking_level: config.ThinkingLevel = .off,
@@ -483,6 +1011,21 @@ pub const Session = struct {
         self.codemode_mode = mode;
     }
 
+    /// Set the cache-warming mode (settings.json "cacheWarming"). Called from
+    /// each entry point after Session.init; a later change stops any running
+    /// warmer (pi onModeChanged).
+    pub fn setCacheWarmMode(self: *Session, mode: CacheWarm) void {
+        const changed = self.cache_warm_mode != mode;
+        self.cache_warm_mode = mode;
+        if (changed) self.cache_warmer.onModeChanged(mode);
+    }
+
+    /// True when the session holds a model (id non-empty). The warmer only
+    /// runs for a real model.
+    pub fn hasModel(self: *const Session) bool {
+        return self.model.id.len > 0;
+    }
+
     /// Replace the system prompt (pi: `/reload` section patch). Updates both the
     /// context and the stable system_blocks pointer (which borrows the context
     /// buffer). Takes ownership of `new_prompt`.
@@ -492,6 +1035,8 @@ pub const Session = struct {
     }
 
     pub fn deinit(self: *Session) void {
+        self.cache_warmer.stop();
+        self.cache_warmer.join();
         self.resetLiveToolOutputs();
         self.clearTurnEvents();
         self.turn_events.deinit(self.alloc);
@@ -764,10 +1309,10 @@ pub const Session = struct {
                     while (end < s.len) {
                         if (s[end] == '\n') break; // explicit newline always breaks
                         const ce = wmod.nextCharEnd(s, end);
-                        const cw = wmod.visualWidth(s[end..ce]);
-                        if (cw_sum + cw > w) break;
+                        const chw = wmod.visualWidth(s[end..ce]);
+                        if (cw_sum + chw > w) break;
                         if (s[end] == ' ') last_space = end;
-                        cw_sum += cw;
+                        cw_sum += chw;
                         end = ce;
                     }
                     var brk: usize = 0;
@@ -1519,6 +2064,7 @@ pub const Session = struct {
             self.jsonEvent("{{\"type\":\"turn_end\"}}", .{});
             self.jsonEvent("{{\"type\":\"agent_end\"}}", .{});
             self.jsonEvent("{{\"type\":\"agent_settled\",\"aborted\":{}}}", .{self.isAborted()});
+            self.cache_warmer.onAgentSettled(self.cache_warm_mode);
         }
 
         // pi: after a turn ends, queued follow-up messages run as new turns
@@ -1625,6 +2171,12 @@ pub const Session = struct {
             // Settings "Block images" (pi images.blockImages) strips image
             // blocks from every request even when the model has vision.
             const wire: []ai.OpenAiProvider.ChatMessage = if (round_model.supports_images and !tools.image_policy.block_images) wire_msgs.items else self.withoutImages(wire_msgs.items, tools.image_policy.block_images);
+
+            // Cache warming (pi streamFn wraps the send): start/replace the
+            // warmer with a snapshot of THIS request before sending it, so the
+            // entry it writes stays alive if the run stalls or settles.
+            self.cache_warmer.start(self, self.last_prompt_tokens, tools_json);
+
             aiprovider.streamDispatch(
                 round_provider,
                 round_model.id,
@@ -1737,6 +2289,7 @@ pub const Session = struct {
                 self.totals.add(u);
                 // A real response arrived: the context size is known again.
                 self.context_unknown = false;
+                self.last_prompt_tokens = u.input + u.cache_read + u.cache_write;
             }
             self.recordText(.thinking, thinking_buf.items);
             self.recordText(.text, text_buf.items);

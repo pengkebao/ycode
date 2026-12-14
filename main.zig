@@ -2611,6 +2611,9 @@ pub fn main(init: std.process.Init) !void {
     session.wireCodemodeStore();
     session.wireModelsProvider(cfg.models.items, cfg.special_models.items);
     session.setCodemodeMode(cfg.codemode_mode);
+    // Cache warming (M4, pi cache-warmer): mode from settings.json
+    // "cacheWarming" (off/streaming/idle, default idle).
+    session.setCacheWarmMode(agent.cacheWarmFromConfig(cfg));
     // K1/K2 stdout event sink (JsonSink); released after every mode block.
     var stdout_sink: ?agent.JsonSink = null;
     alloc.free(system_prompt);

@@ -341,6 +341,40 @@ pub fn build(b: *std.Build) void {
     const test_cw_step = b.step("test:cache-warming", "Run the cache-warming economics tests");
     test_cw_step.dependOn(&run_cw_tests.step);
 
+    // Cache-warmer scheduler (M4): the agent's background warmer no-op paths.
+    // agent.zig transitively imports codemode + extension, so link the full
+    // vendored QuickJS set (same as the exe).
+    const cwr_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/test_cache_warmer.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+        .link_libc = !is_windows,
+    });
+    cwr_test_mod.addCSourceFiles(.{
+        .files = &.{
+            "src/js/vendor/quickjs/quickjs.c",
+            "src/js/vendor/quickjs/cutils.c",
+            "src/js/vendor/quickjs/libregexp.c",
+            "src/js/vendor/quickjs/libunicode.c",
+            "src/js/vendor/quickjs/dtoa.c",
+            "src/js/vendor/quickjs/zpi_shim.c",
+            "src/js/vendor/quickjs/zpi_codemode.c",
+            "src/js/vendor/quickjs/zpi_extension.c",
+        },
+        .flags = &.{ "-D_GNU_SOURCE", "-DCONFIG_VERSION=\"2026-06-04\"" },
+    });
+    cwr_test_mod.addIncludePath(b.path("src/js/vendor/quickjs"));
+    if (!is_windows and target.result.os.tag != .macos) {
+        cwr_test_mod.linkSystemLibrary("m", .{});
+    }
+    const cwr_tests = b.addTest(.{
+        .name = "cache_warmer",
+        .root_module = cwr_test_mod,
+    });
+    const run_cwr_tests = b.addRunArtifact(cwr_tests);
+    const test_cwr_step = b.step("test:cache-warmer", "Run the cache-warmer scheduler tests");
+    test_cwr_step.dependOn(&run_cwr_tests.step);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     const run_step = b.step("run", "Run the app");

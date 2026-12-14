@@ -18,8 +18,8 @@
 | Linux 二进制 | glibc 目标 ~25MB（静态链入 glibc + debug_info，可 strip）/ musl 目标 ~25MB 纯静态零依赖；容器实测 glibc 静态版在 Alpine（musl 系统）上直接可跑——不依赖系统 libc |
 | 规模 | ~67k 行 Zig / 75 文件（含 vendor QuickJS）/ 测试 1042+ / 332 提交 |
 | 构建 | `zig build`（ReleaseFast 默认）· `zig build -Dtarget=x86_64-windows-gnu`；双平台构建是提交门禁 |
-| 最近里程碑（1.8/1.9 波次） | QuickJS vendor（Q1）· codemode 沙箱+store+api()（Q2）· 扩展系统 Q3A/B/C/D/E（`bb0b428`/`b297d16`/`81efa44`）· C5 export 统计+keybindings 警告（`167f8bd`）· llama.cpp：catalog/HTTP/SSE+HF/选择/auth/登录/启动注入（`1bc8afe`…`cfc5dd8`）· **`/llama` TUI 对话框 + HF search→select→quant 下载流（P3，`15b277d`/`6300d91`，真实 router E2E 过）** |
-| 未完成 | **C3 尾巴**：`--models-dir`/`--hf-repo` CLI 参数（llama-server 侧，非 pi 参数，已判越界）；旧账：`/share` 后端 · Mermaid 渲染 · cache warming · E6 powershell 工具 · Windows CI 矩阵 · MCP 握手超时 |
+| 最近里程碑（1.8/1.9 波次） | QuickJS vendor（Q1）· codemode 沙箱+store+api()（Q2）· 扩展系统 Q3A/B/C/D/E（`bb0b428`/`b297d16`/`81efa44`）· C5 export 统计+keybindings 警告（`167f8bd`）· llama.cpp：catalog/HTTP/SSE+HF/选择/auth/登录/启动注入（`1bc8afe`…`cfc5dd8`）| 最近里程碑（1.8/1.9 波次） | QuickJS vendor（Q1）· codemode 沙箱+store+api()（Q2）· 扩展系统 Q3A/B/C/D/E（`bb0b428`/`b297d16`/`81efa44`）· C5 export 统计+keybindings 警告（`167f8bd`）· llama.cpp：catalog/HTTP/SSE+HF/选择/auth/登录/启动注入（`1bc8afe`…`cfc5dd8`）· **`/llama` TUI 对话框 + HF search→select→quant 下载流（P3，`15b277d`/`6300d91`，真实 router E2E 过）** · **旧账清完：MCP 每服务器超时（`bc7c9da`）· Windows CI 矩阵（`1b13a5c`）· powershell 工具（`8471edf`）· cache warming 经济学+后台调度器（`6533f0a`+）——M1–M4 全部交付** |
+| 未完成 | **C3 尾巴**：`--models-dir`/`--hf-repo` CLI 参数（llama-server 侧，非 pi 参数，已判越界）；旧账：`/share` 后端 · Mermaid 渲染（M1 MCP 超时 `bc7c9da` · M2 Windows CI `1b13a5c` · M3 powershell `8471edf` · M4 cache warming `6533f0a`+调度器 均已完成） |
 
 ### 1.8/1.9 对齐波次（2026-12-11 拍板）
 
@@ -168,7 +168,7 @@ zpi 扩展系统             →  src/core/events.zig        (事件总线 + hoo
 | 模型模糊匹配（id/name、--provider） | ✅ | ✅ | `resolveModelPattern`（pi resolveModelReference）：provider/id 精确 > 跨家 id 精确（**多家同 id → ambiguous 报错**）> provider 限定 fuzzy 子串 > 全局 fuzzy（**alias 优先于 -YYYYMMDD 日期版，字典序最新**）+ `--provider` 限定 + 未知 id 的 **custom-id fallback**（同 provider 第一个模型的配置换 id，pi buildFallbackModel）|
 | `--thinking`/`:level`/`--api-key`/`--models` | ✅ | ✅ | --thinking level（显式优先）、`--model id:level` 后缀、--api-key 覆盖（不参与 auth 过滤）、--models 逗号 patterns（`provider/*` 前缀 glob + `:level` 后缀，匹配集合即 Ctrl+P 循环范围）、--list-models |
 | samplingParams / compat / virtual models | ✅ | ⚠️ | thinkingFormat(thinkingFormat:zai/qwen/deepseek) + thinkingLevelMap + cost/images 已消费；strict/mid-convo/cache-control 类 compat 待真模型联调；virtual models（自动 fallback 链）⏳ |
-| prompt cache 生命周期 + cache warming | ✅ | ❌ | 可选，靠后 |
+| prompt cache 生命周期 + cache warming | ✅ | ✅ | **M4 完成**：`gen_catalog.py` 抽取 `promptCache`→`pc`（25 模型，主要 Anthropic）；`config.Model` 加 `prompt_cache_short_s/long_s`；纯经济学 `ai/cache_warming.zig`（`warmingDelayMs`/`promptCacheTtlMs`/`isReplayable`/`evaluate`，常量 MAX_AGE 1h/MAX_IDLE 30min/阈值 $0.05/idle 续接概率 0.15）；调度器 `agent.CacheWarmer`（后台线程：快照 wire 前缀→`max_tokens=1` 重放→`recordUsage("cache_warm")`；refresh deadline/phase streaming→idle/`isCurrent` 前缀校验/1h·30min 安全限）；`runPrompt` 每轮 `start()`、`turn_end` `onAgentSettled`、`setCacheWarmMode`/TUI 设置 live 对齐；`test:cache-warming`+`test:cache-warmer` |
 | 模型目录自动刷新（`pi update --models`) | ✅ | ❌ | 重跑 tools/gen_catalog.py 等价（随 K4/K6） |
 
 **Phase 6 过程修复**：(1) 三适配器 buildBody 首元素逗号 bug（`if (bfirst)` 应为 `if (!bfirst)`，mock 不
