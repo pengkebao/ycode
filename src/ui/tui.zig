@@ -7097,7 +7097,16 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
         } else {
             return;
         }
+        // The state is applied. NOTE: do NOT call self.redraw() /
+        // redrawCached() here — this function runs holding render_mutex and
+        // both of those lock it again (same-thread re-entry = deadlock;
+        // observed live: ctx.ui.setStatus from an extension command froze
+        // the whole UI). Drop the lock first, then request one frame — the
+        // spinner's 22 ms tick also repaints, but a deliberate repaint keeps
+        // non-working terminals (no spinner running) immediate.
+        self.render_mutex.unlock(self.io);
         self.redraw();
+        self.render_mutex.lock(self.io) catch {};
     }
 
     /// Q3E: the collapsed-thinking line (ctx.ui.setHiddenThinkingLabel override).
@@ -8031,12 +8040,16 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
     /// The status line: usage stats on the left, the model on the right.
     fn statusLine(self: *TUI) ![]u8 {
         const model = self.session.model;
+        // Q3E: ctx.ui.setStatus(key, text) is appended AFTER the stats line.
+        // statsLine pads to `width`, so appending after it pushed the status
+        // past the terminal edge and the renderer dropped it silently — the
+        // extension status never showed. Reserve its columns up front.
+        const status_cols: usize = if (self.ext_status) |st| 3 + wmod.visualWidth(st) else 0;
         var line = footer.statsLine(self.alloc, self.footer_stats, .{
             .id = model.id,
             .provider = if (self.multi_provider) model.provider else null,
             .thinking = if (model.reasoning) levelStr(self.session.thinking_level) else null,
-        }, self.width) catch return error.OutOfMemory;
-        // Q3E: ctx.ui.setStatus(key, text) shows the status in the footer.
+        }, self.width - @min(status_cols, self.width)) catch return error.OutOfMemory;
         if (self.ext_status) |st| {
             const prefixed = try std.fmt.allocPrint(self.alloc, "{s}\x1b[2m · {s}\x1b[0m", .{ line, st });
             self.alloc.free(line);
@@ -13330,7 +13343,15 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
                     return false;
                 };
                 defer self.alloc.free(out);
-                self.noteOwned(extCommandText(self.alloc, out) orelse "(no output)");
+                // pi: a handler may return undefined (plan-mode's toggle does).
+                // noteOwned FREES its argument, so a static fallback literal
+                // here was "free of a not-allocated pointer" — abort on the
+                // first undefined-returning extension command.
+                if (extCommandText(self.alloc, out)) |msg| {
+                    self.noteOwned(msg);
+                } else {
+                    self.note("extension command /{s} completed", .{bare});
+                }
                 self.redraw();
                 return false;
             }

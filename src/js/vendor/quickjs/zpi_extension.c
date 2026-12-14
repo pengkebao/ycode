@@ -23,6 +23,8 @@
 static char zpi_ext_handler_names[ZPI_EXT_MAX_HANDLERS][128];
 static JSValue zpi_ext_handlers[ZPI_EXT_MAX_HANDLERS];
 static int zpi_ext_handler_count = 0;
+/* ZPI_EXT_DEBUG=1: extension emit exceptions go to stderr (shipping debug aid). */
+int zpi_ext_emit_debug = 0;
 
 /* ---- tool table ----------------------------------------------------------- */
 #define ZPI_EXT_MAX_TOOLS 128

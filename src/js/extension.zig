@@ -46,6 +46,7 @@ pub extern "c" fn JS_JSONStringify(ctx: ?*JSContext, obj: JSValue, replacer: JSV
 
 // zpi_extension.c trampolines + accessors.
 extern "c" fn zpi_ext_build_pi(ctx: ?*JSContext) JSValue;
+extern "c" var zpi_ext_emit_debug: c_int;
 extern "c" fn zpi_ext_invoke_handler(ctx: ?*JSContext, handler_index: c_int, event_json: [*:0]const u8) JSValue;
 extern "c" fn zpi_ext_run_command(ctx: ?*JSContext, cmd_index: c_int, args_json: [*:0]const u8) JSValue;
 extern "c" fn zpi_ext_run_tool(ctx: ?*JSContext, tool_index: c_int, args_json: [*:0]const u8) JSValue;
@@ -322,6 +323,18 @@ pub const Runtime = struct {
             ej.append(self.alloc, 0) catch return null;
             var ret = zpi_ext_invoke_handler(ctx, h.index, @ptrCast(ej.items.ptr));
             if (zpi_js_is_exception(ret) != 0) {
+                if (zpi_ext_emit_debug != 0) {
+                    // ZPI_EXT_DEBUG=1: a throwing handler is almost always
+                    // why an extension "silently doesn't work" (pi prints
+                    // handler errors; without this QuickJS swallows them).
+                    const exc = JS_GetException(ctx);
+                    const msg = zpi_js_to_cstring(ctx, exc);
+                    if (msg != null) {
+                        std.debug.print("[ext-emit] handler '{s}' threw: {s}\n", .{ event_name, std.mem.sliceTo(msg.?, 0) });
+                        JS_FreeCString(ctx, msg.?);
+                    }
+                    zpi_js_free_value(ctx, exc);
+                }
                 zpi_js_free_value(ctx, ret);
                 continue;
             }
