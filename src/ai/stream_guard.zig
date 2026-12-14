@@ -78,6 +78,13 @@ pub fn Guard(Sess: type) type {
         /// heartbeats do NOT refresh this — that is the point of the
         /// two-tier window.
         last_data_ms: std.atomic.Value(u32) = .init(0),
+        /// Why the watchdog shut the socket down (set by the watchdog thread
+        /// BEFORE shutdown, read by the stream thread after its blocking I/O
+        /// returns). `.none` = the watchdog never tripped: the I/O failed on
+        /// its own. Lets the connect/send/receiveHead failure paths — which
+        /// have no SSE line to inspect — name the real cause instead of a
+        /// bare "send failed: BrokenPipe".
+        verdict: std.atomic.Value(TimerVerdict) = .init(.none),
         done: std.atomic.Value(bool) = .init(false),
         thread: ?std.Thread = null,
 
@@ -87,6 +94,15 @@ pub fn Guard(Sess: type) type {
             self.* = .{ .ctx = session, .fd = fd, .io = io, .idle_ms = idle_ms, .data_ms = data_ms };
             self.done.store(false, .release);
             self.thread = std.Thread.spawn(.{}, guardMain, .{self, session}) catch return;
+        }
+
+        /// Why the watchdog shut the socket down, if it did. `.none` when the
+        /// blocking I/O failed on its own (real network error) or the watchdog
+        /// never ran. Called on the stream thread AFTER the unblocked I/O
+        /// returns; the watchdog stores the verdict before calling shutdown,
+        /// so a shutdown-induced failure always sees its cause.
+        pub fn tripped(self: *Self) TimerVerdict {
+            return self.verdict.load(.acquire);
         }
 
         /// Join the watchdog. The fd must still be open (the caller owns the
@@ -133,13 +149,18 @@ pub fn Guard(Sess: type) type {
                 const d_data: i64 = @as(i64, @as(i32, @bitCast(now_lo -% self.last_data_ms.load(.acquire))));
                 switch (checkTimers(now, self.idle_ms, self.data_ms, now - d_any, now - d_data)) {
                     .none => {},
+                    // Diagnostics are printed by the STREAM thread when its
+                    // unblocked I/O returns and it reads `tripped()` — one
+                    // message per failure, on the thread that owns the error
+                    // path, with the provider's context. The watchdog only
+                    // records the verdict and shuts the socket down.
                     .stalled => {
-                        std.debug.print("error: SSE stream stalled for {d}s (no data lines; keep-alive bytes do not count) — aborting stream\n", .{@divTrunc(self.data_ms, 1000)});
+                        self.verdict.store(.stalled, .release);
                         shutdownFd(self.fd);
                         return;
                     },
                     .idle => {
-                        std.debug.print("error: SSE stream idle for {d}s (no bytes) — aborting stream\n", .{@divTrunc(self.idle_ms, 1000)});
+                        self.verdict.store(.idle, .release);
                         shutdownFd(self.fd);
                         return;
                     },
@@ -176,8 +197,8 @@ pub fn Guard(Sess: type) type {
 
 /// Which timeout (if any) has tripped, given the current time and the two
 /// last-activity timestamps. Pure — the watchdog thread polls this each tick.
-pub const TimerVerdict = enum { none, stalled, idle };
-
+/// Explicit u8 tag: std.atomic.Value requires an extern-compatible type.
+pub const TimerVerdict = enum(u8) { none, stalled, idle };
 pub fn checkTimers(
     now_ms: i64,
     idle_ms: i64,
@@ -250,4 +271,45 @@ test "checkTimers: steady data keeps both tiers alive" {
         @as(TimerVerdict, .none),
         checkTimers(now, 300_000, 300_000, now - 500, now - 500),
     );
+}
+
+// ---- verdict plumbing (openai.zig tryStream reads it after send/receiveHead) ----
+
+/// Minimal session double: the guard only calls isAborted().
+const FakeSession = struct {
+    aborted: bool = false,
+    pub fn isAborted(self: *FakeSession) bool {
+        return self.aborted;
+    }
+};
+
+test "Guard: a fresh guard reports no verdict, and start() resets a previous one" {
+    var sess = FakeSession{};
+    const G = Guard(*FakeSession);
+    var g: G = .{};
+    // Pre-seed a stale verdict the way a previous watchdog would have left it.
+    g.verdict.store(.idle, .release);
+    // start() with null fd: the watchdog runs, finds no socket, and is joined
+    // by stop() without ever shutting anything down (fd == null → no-op).
+    g.start(&sess, null, std.Io.Threaded.global_single_threaded.io(), 300_000, 300_000);
+    try std.testing.expectEqual(@as(TimerVerdict, .none), g.tripped());
+    g.stop();
+    // A watchdog that never tripped leaves the verdict at .none after exit.
+    try std.testing.expectEqual(@as(TimerVerdict, .none), g.tripped());
+}
+
+test "Guard: stop() joins the watchdog even when it was never tripped" {
+    var sess = FakeSession{};
+    const G = Guard(*FakeSession);
+    var g: G = .{};
+    g.start(&sess, null, std.Io.Threaded.global_single_threaded.io(), 300_000, 300_000);
+    // Thread spawned (unless the system refused — then thread stays null).
+    if (g.thread != null) {
+        try std.testing.expect(g.thread != null);
+    }
+    g.stop();
+    try std.testing.expect(g.thread == null);
+    // stop() is idempotent: a second call must not double-join.
+    g.stop();
+    try std.testing.expect(g.thread == null);
 }

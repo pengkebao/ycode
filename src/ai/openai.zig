@@ -219,15 +219,36 @@ pub const OpenAiProvider = struct {
     }
 
     fn tryStream(self: *OpenAiProvider, uri: std.Uri, body_items: []const u8, session: anytype) StreamOutcome {
-        // Build request
-        var auth_header: [256]u8 = undefined;
+        // Build request. The Authorization value is heap-allocated: a 256-byte
+        // stack buffer silently truncated long API keys (OAuth/Bedrock-style
+        // tokens run well past that) into an EMPTY header, which the server
+        // answered with a baffling 401.
         var extra_headers = std.array_list.Managed(std.http.Header).init(self.alloc);
         defer extra_headers.deinit();
+        var auth_value: ?[]u8 = null;
+        // Freed at function exit, after the request (which borrows the header
+        // list) is done — every early return below is covered.
+        defer if (auth_value) |v| self.alloc.free(v);
         if (self.api_key.len > 0) {
-            const auth_result = std.fmt.bufPrint(&auth_header, "Bearer {s}", .{self.api_key}) catch &[_]u8{};
-            extra_headers.append(.{ .name = "Authorization", .value = auth_result }) catch return .transport_error;
+            auth_value = std.fmt.allocPrint(self.alloc, "Bearer {s}", .{self.api_key}) catch return .transport_error;
+            extra_headers.append(.{ .name = "Authorization", .value = auth_value.? }) catch return .transport_error;
         }
         extra_headers.append(.{ .name = "Accept", .value = "text/event-stream" }) catch return .transport_error;
+
+        // Watchdog BEFORE the connection opens — same placement as sse.postSse.
+        // connect + sendBodyComplete + receiveHead are plain blocking socket
+        // ops; std.http.Client's connect timeout defaults to `.none` ("will
+        // wait forever"). A gateway that accepts the body and never answers
+        // (or a half-open TCP connection) left THIS provider hung for hours
+        // with no timeout and no ESC — the guard only started after
+        // receiveHead, so nobody shut the socket down. sse.zig fixed the
+        // same bug earlier (see its comment); this path was missed.
+        // The fd is null until `client.request()` returns a connection.
+        const Guard = stream_guard.Guard(@TypeOf(session));
+        var guard: Guard = .{};
+        guard.start(session, null, self.io, stream_guard.idle_timeout_ms, stream_guard.data_timeout_ms);
+        const guard_active = guard.thread != null;
+        defer if (guard_active) guard.stop();
 
         var request = self.client.request(.POST, uri, .{
             .headers = .{
@@ -235,13 +256,19 @@ pub const OpenAiProvider = struct {
             },
             .extra_headers = extra_headers.items,
             .keep_alive = false,
-        }) catch return .transport_error;
+        }) catch |err| {
+            self.noteTransport("connect failed: {s}", .{@errorName(err)});
+            return .transport_error;
+        };
         // keep_alive=false, enforced: std only marks the connection closing
         // after a successful receiveHead — a pre-head failure (watchdog
         // shutdown / gateway reset) would otherwise release the shutdown
         // socket back into the pool and poison every later request.
         if (request.connection) |conn| conn.closing = true;
         defer request.deinit();
+        // Now the socket exists: hand it to the watchdog so abort/idle can
+        // shut it down during send / receiveHead / body.
+        if (request.connection) |conn| guard.fd = conn.stream_reader.stream.socket.handle;
         // Ask for an uncompressed body. std's default advertises gzip +
         // deflate, and servers apply Content-Encoding to 4xx/5xx pages too
         // (DeepSeek's 401 is gzipped) — the error body then has to be read
@@ -260,10 +287,36 @@ pub const OpenAiProvider = struct {
             }
         }
         request.sendBodyComplete(@constCast(body_items)) catch |err| {
+            // A watchdog shutdown mid-upload surfaces as a broken pipe: name
+            // the real cause (idle timeout / ESC) instead of "send failed".
+            if (session.isAborted()) return .ok;
+            switch (guard.tripped()) {
+                .none => {},
+                .idle => {
+                    self.noteTransport("no response before the idle timeout ({d}s) while sending the request", .{@divTrunc(stream_guard.idle_timeout_ms, 1000)});
+                    return .transport_error;
+                },
+                .stalled => {
+                    self.noteTransport("no response before the data timeout ({d}s) while sending the request", .{@divTrunc(stream_guard.data_timeout_ms, 1000)});
+                    return .transport_error;
+                },
+            }
             self.noteTransport("send failed: {s}", .{@errorName(err)});
             return .transport_error;
         };
         var response = request.receiveHead(&[_]u8{}) catch |err| {
+            if (session.isAborted()) return .ok;
+            switch (guard.tripped()) {
+                .none => {},
+                .idle => {
+                    self.noteTransport("no response headers before the idle timeout ({d}s)", .{@divTrunc(stream_guard.idle_timeout_ms, 1000)});
+                    return .transport_error;
+                },
+                .stalled => {
+                    self.noteTransport("no response headers before the data timeout ({d}s)", .{@divTrunc(stream_guard.data_timeout_ms, 1000)});
+                    return .transport_error;
+                },
+            }
             self.noteTransport("no response: {s}", .{@errorName(err)});
             // The server ignored `accept-encoding: identity` and compressed
             // the body anyway; std refuses to hand out the head. Not
@@ -312,18 +365,8 @@ pub const OpenAiProvider = struct {
         // empty slice forever (busy loop).
         var rbuf: [16384]u8 = undefined;
         var reader = response.reader(&rbuf);
-        // Watchdog: the read below blocks the whole process, so neither the
-        // abort flag nor any idle timeout could fire inside it (pi solves the
-        // same stall with an undici bodyTimeout). The guard thread shuts the
-        // socket down on abort or idle expiry to unblock the read.
-        const Guard = stream_guard.Guard(@TypeOf(session));
-        var guard: Guard = .{};
-        var guard_active = false;
-        if (request.connection) |conn| {
-            guard.start(session, conn.stream_reader.stream.socket.handle, self.io, stream_guard.idle_timeout_ms, stream_guard.data_timeout_ms);
-            guard_active = guard.thread != null;
-        }
-        errdefer if (guard_active) guard.stop();
+        // Watchdog already running from before the request was sent (covers
+        // connect + send + receiveHead + body); fd was patched in above.
         var done = false;
         // Oversized SSE lines are REASSEMBLED, not dropped: gateways merge
         // large content chunks into single events (a whole PRD section in
@@ -343,6 +386,22 @@ pub const OpenAiProvider = struct {
                 // silently died mid-task.
                 error.EndOfStream, error.ReadFailed => {
                     if (session.isAborted()) return .ok;
+                    // The watchdog shut the socket: name the timeout so the
+                    // retry notice says WHY (pi: the undici error carries
+                    // "body timeout"), not the generic "without [DONE]".
+                    switch (guard.tripped()) {
+                        .stalled => {
+                            std.debug.print("error: SSE stream stalled for {d}s (no data lines; keep-alive bytes do not count) — aborting stream\n", .{@divTrunc(stream_guard.data_timeout_ms, 1000)});
+                            self.noteTransport("stream stalled: no data for {d}s (keep-alive heartbeats only)", .{@divTrunc(stream_guard.data_timeout_ms, 1000)});
+                            return .transport_error;
+                        },
+                        .idle => {
+                            std.debug.print("error: SSE stream idle for {d}s (no bytes) — aborting stream\n", .{@divTrunc(stream_guard.idle_timeout_ms, 1000)});
+                            self.noteTransport("stream idle: no bytes for {d}s", .{@divTrunc(stream_guard.idle_timeout_ms, 1000)});
+                            return .transport_error;
+                        },
+                        .none => {},
+                    }
                     std.debug.print("error: SSE stream ended without [DONE]\n", .{});
                     self.noteTransport("stream ended without a completion marker: {s}", .{@errorName(err)});
                     return .transport_error;
@@ -371,7 +430,7 @@ pub const OpenAiProvider = struct {
             }
             if (done) break;
         }
-        if (guard_active) guard.stop();
+        // guard.stop() runs via the defer at the top of tryStream.
         // ESC (the guard unblocked the read) is checked by the caller before
         // treating .ok as success, so a truncated stream is never mistaken
         // for a clean end.
