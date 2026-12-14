@@ -149,7 +149,17 @@ pub const AnthropicProvider = struct {
             // Exponential backoff: 1s, 2s, 4s (abort-aware) — 250/500ms
             // re-hit the same gateway the moment it blips; a real stall
             // needs a beat before the next attempt (pi: backoff, abortable).
-            const delay_ms: i64 = 1000 * @as(i64, @intCast(std.math.pow(u64, 2, attempt - 1)));
+            // pi provider-retry getRetryDelayMs: the server's retry-after
+            // wins; a hint above 60 s fails now instead of freezing the UI
+            // for minutes (validateServerRetryDelayMs).
+            const delay_ms: i64 = if (sse.takeRetryAfterMs()) |hint| blk: {
+                if (hint > sse.MAX_SERVER_RETRY_MS) {
+                    var db: [160]u8 = undefined;
+                    self.storeErrorText(std.fmt.bufPrint(&db, "server asked for a {d}s retry delay (max {d}s)", .{ @divTrunc(hint, 1000), @divTrunc(sse.MAX_SERVER_RETRY_MS, 1000) }) catch "server retry delay too long");
+                    return error.HttpError;
+                }
+                break :blk hint;
+            } else 1000 * @as(i64, @intCast(std.math.pow(u64, 2, attempt - 1)));
             var slept: i64 = 0;
             while (slept < delay_ms) {
                 if (session.isAborted()) return error.Aborted;

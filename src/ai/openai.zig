@@ -207,7 +207,16 @@ pub const OpenAiProvider = struct {
             // Exponential backoff: 1s, 2s, 4s (abort-aware) — 250/500ms
             // re-hit the same gateway the moment it blips; a real stall
             // needs a beat before the next attempt.
-            const delay_ms: i64 = 1000 * @as(i64, @intCast(std.math.pow(u64, 2, attempt - 1)));
+            // pi provider-retry getRetryDelayMs: the server's retry-after
+            // wins; a hint above 60 s fails now instead of freezing the UI
+            // for minutes (validateServerRetryDelayMs).
+            const delay_ms: i64 = if (sse.takeRetryAfterMs()) |hint| blk: {
+                if (hint > sse.MAX_SERVER_RETRY_MS) {
+                    self.noteTransport("server asked for a {d}s retry delay (max {d}s)", .{ @divTrunc(hint, 1000), @divTrunc(sse.MAX_SERVER_RETRY_MS, 1000) });
+                    return error.HttpError;
+                }
+                break :blk hint;
+            } else 1000 * @as(i64, @intCast(std.math.pow(u64, 2, attempt - 1)));
             var slept: i64 = 0;
             while (slept < delay_ms) {
                 if (session.isAborted()) return error.Aborted;
@@ -349,6 +358,12 @@ pub const OpenAiProvider = struct {
             std.debug.print("error: HTTP {d}\n", .{status});
             if (err_body.len > 0) {
                 std.debug.print("{s}\n", .{err_body});
+            }
+            // pi provider-retry: honour the server's backoff hint and its
+            // explicit retry verdict over our status table.
+            sse.noteRetryAfter(sse.retryAfterMs(response.head.bytes) orelse 0);
+            if (sse.shouldRetryHeader(response.head.bytes)) |sr| {
+                return if (sr) .retryable_status else .fatal_status;
             }
             const retryable = status == 408 or status == 429 or (status >= 500 and status <= 599);
             return if (retryable) .retryable_status else .fatal_status;

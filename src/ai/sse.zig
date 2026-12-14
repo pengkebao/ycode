@@ -12,6 +12,75 @@ pub fn isRetryableStatus(status: u16) bool {
     return status == 408 or status == 429 or (status >= 500 and status <= 599);
 }
 
+/// pi provider-retry.js: the server's own backoff hint wins over our
+/// exponential schedule. `retry-after-ms` (undici/Anthropic style) is read
+/// first, then `retry-after` as plain seconds. (An HTTP-date
+/// `retry-after` is rare on LLM APIs and needs a date parser; treated as no
+/// hint — the exponential fallback still applies.) Returns null when the
+/// header is absent or unparsable. `headers` is the raw head bytes
+/// (`response.head.bytes`).
+pub fn retryAfterMs(headers: []const u8) ?i64 {
+    var best: ?i64 = null;
+    var it = std.http.HeaderIterator.init(headers);
+    while (it.next()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "retry-after-ms")) {
+            if (parseLeadingInt(h.value)) |v| return v; // most specific: wins outright
+        } else if (std.ascii.eqlIgnoreCase(h.name, "retry-after")) {
+            if (parseLeadingInt(h.value)) |secs| best = secs * 1000;
+        }
+    }
+    return best;
+}
+
+/// pi: `x-should-retry: false` from the server means "do not retry this,
+/// ever" even on a 5xx; `true` forces a retry even on a status we would not
+/// retry. null = header absent.
+pub fn shouldRetryHeader(headers: []const u8) ?bool {
+    var it = std.http.HeaderIterator.init(headers);
+    while (it.next()) |h| {
+        if (std.ascii.eqlIgnoreCase(h.name, "x-should-retry")) {
+            const v = std.mem.trim(u8, h.value, " \t");
+            if (std.ascii.eqlIgnoreCase(v, "true")) return true;
+            if (std.ascii.eqlIgnoreCase(v, "false")) return false;
+        }
+    }
+    return null;
+}
+
+/// Leading decimal integer (allows surrounding whitespace, optional '+').
+fn parseLeadingInt(s: []const u8) ?i64 {
+    const t = std.mem.trim(u8, s, " \t");
+    if (t.len == 0) return null;
+    var end: usize = 0;
+    if (t[0] == '+') end = 1;
+    while (end < t.len and std.ascii.isDigit(t[end])) end += 1;
+    if (end == 0 or (end == 1 and t[0] == '+')) return null;
+    return std.fmt.parseInt(i64, t[0..end], 10) catch null;
+}
+
+/// Server-requested delays above this fail immediately instead of sleeping
+/// (pi DEFAULT_MAX_RETRY_DELAY_MS): a gateway asking for 10 minutes is not a
+/// blip, and the user would rather see the error than a frozen "Retrying".
+pub const MAX_SERVER_RETRY_MS: i64 = 60_000;
+
+/// Per-process handoff from the transport (which sees the response head) to
+/// the provider retry loop (which only gets a StreamOutcome): the
+/// `retry-after` of the most recent retryable response, 0 = none. Single
+/// agent thread per process writes/reads it around a request, so a plain
+/// atomic is enough.
+var last_retry_after_ms = std.atomic.Value(i64).init(0);
+
+pub fn noteRetryAfter(ms: i64) void {
+    last_retry_after_ms.store(ms, .release);
+}
+
+/// Consume the hint recorded for the response that just failed (and clear
+/// it so the next attempt starts clean).
+pub fn takeRetryAfterMs() ?i64 {
+    const v = last_retry_after_ms.swap(0, .acq_rel);
+    return if (v > 0) v else null;
+}
+
 /// POST `body` to `url` and pump SSE `data:` lines to ctx.parseSseData(data,
 /// session) — the same line-oriented streaming openai.zig uses (each line is
 /// yielded the moment it lands; deltas flow at packet cadence). Non-2xx
@@ -239,6 +308,10 @@ pub fn postSse(
         }
         std.debug.print("error: HTTP {d}\n", .{status});
         if (shown.len > 0) std.debug.print("{s}\n", .{shown});
+        noteRetryAfter(retryAfterMs(response.head.bytes) orelse 0);
+        if (shouldRetryHeader(response.head.bytes)) |sr| {
+            return if (sr) .retryable_status else .fatal_status;
+        }
         return if (isRetryableStatus(status)) .retryable_status else .fatal_status;
     }
 
@@ -375,4 +448,37 @@ test "sanitizeErrorBody: text passes through, binary becomes a placeholder" {
 test "formatDetail drops control characters from binary error bodies" {
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("a b", formatDetail("a\x00\x1f b", &buf, 300));
+}
+
+// ---- retry-after / x-should-retry (pi provider-retry.js parity) ----
+
+test "retryAfterMs: retry-after-ms wins, retry-after is seconds, junk ignored" {
+    const h1 = "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\nRetry-After: 7\r\n\r\n";
+    try std.testing.expectEqual(@as(?i64, 7000), retryAfterMs(h1));
+    const h2 = "HTTP/1.1 429\r\nretry-after: 3\r\nRetry-After-Ms: 1500\r\n\r\n";
+    try std.testing.expectEqual(@as(?i64, 1500), retryAfterMs(h2));
+    const h3 = "HTTP/1.1 503\r\nRetry-After: Wed, 21 Oct 2015 07:28:00 GMT\r\n\r\n";
+    try std.testing.expectEqual(@as(?i64, null), retryAfterMs(h3)); // HTTP-date: no hint
+    const h4 = "HTTP/1.1 503\r\nX-Request-Id: abc\r\n\r\n";
+    try std.testing.expectEqual(@as(?i64, null), retryAfterMs(h4));
+    const h5 = "HTTP/1.1 429\r\nRetry-After:  2.5\r\n\r\n"; // fractional: leading int
+    try std.testing.expectEqual(@as(?i64, 2000), retryAfterMs(h5));
+}
+
+test "shouldRetryHeader: explicit verdict overrides the status table" {
+    const t = "HTTP/1.1 400\r\nX-Should-Retry: TRUE\r\n\r\n";
+    try std.testing.expectEqual(@as(?bool, true), shouldRetryHeader(t));
+    const f = "HTTP/1.1 503\r\nx-should-retry: false\r\n\r\n";
+    try std.testing.expectEqual(@as(?bool, false), shouldRetryHeader(f));
+    const none = "HTTP/1.1 503\r\n\r\n";
+    try std.testing.expectEqual(@as(?bool, null), shouldRetryHeader(none));
+}
+
+test "takeRetryAfterMs: handoff is consume-once and 0 means none" {
+    noteRetryAfter(0);
+    try std.testing.expectEqual(@as(?i64, null), takeRetryAfterMs());
+    noteRetryAfter(2500);
+    try std.testing.expectEqual(@as(?i64, 2500), takeRetryAfterMs());
+    // Consumed: the next attempt starts clean.
+    try std.testing.expectEqual(@as(?i64, null), takeRetryAfterMs());
 }
