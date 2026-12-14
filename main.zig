@@ -853,6 +853,105 @@ const ExtListener = struct {
                 if (rt.emit("session_compact", "{}")) |ret| bus_alloc.free(ret);
                 return null;
             },
+            // ---- Q3F: pi lifecycle events ----
+            .turn_start => |p| {
+                const ej = std.fmt.allocPrint(bus_alloc, "{{\"type\":\"turn_start\",\"turnIndex\":{d}}}", .{p.index}) catch return null;
+                defer bus_alloc.free(ej);
+                if (rt.emit("turn_start", ej)) |ret| bus_alloc.free(ret);
+                return null;
+            },
+            .turn_end => |p| {
+                const ej = std.fmt.allocPrint(bus_alloc, "{{\"type\":\"turn_end\",\"turnIndex\":{d},\"outcome\":\"{s}\"}}", .{ p.index, p.outcome }) catch return null;
+                defer bus_alloc.free(ej);
+                if (rt.emit("turn_end", ej)) |ret| bus_alloc.free(ret);
+                return null;
+            },
+            .agent_start => {
+                if (rt.emit("agent_start", "{}")) |ret| bus_alloc.free(ret);
+                return null;
+            },
+            .agent_end => |p| {
+                const ej = std.fmt.allocPrint(bus_alloc, "{{\"type\":\"agent_end\",\"outcome\":\"{s}\"}}", .{p.outcome}) catch return null;
+                defer bus_alloc.free(ej);
+                if (rt.emit("agent_end", ej)) |ret| bus_alloc.free(ret);
+                return null;
+            },
+            .message_start => |p| {
+                const ej = std.fmt.allocPrint(bus_alloc, "{{\"type\":\"message_start\",\"message\":{{\"role\":\"{s}\"}}}}", .{p.role}) catch return null;
+                defer bus_alloc.free(ej);
+                if (rt.emit("message_start", ej)) |ret| bus_alloc.free(ret);
+                return null;
+            },
+            .message_end => |p| {
+                const ej = std.fmt.allocPrint(bus_alloc, "{{\"type\":\"message_end\",\"message\":{{\"role\":\"{s}\"}}}}", .{p.role}) catch return null;
+                defer bus_alloc.free(ej);
+                if (rt.emit("message_end", ej)) |ret| bus_alloc.free(ret);
+                return null;
+            },
+            .before_agent_start => |p| {
+                // pi before_agent_start: handlers may return
+                // {"systemPrompt":"..."} which replaces the turn's system
+                // prompt (first handler wins — emitBlocking short-circuits).
+                const pr = jsonStr(bus_alloc, p.prompt) catch return null;
+                defer bus_alloc.free(pr);
+                const ej = std.fmt.allocPrint(bus_alloc,
+                    "{{\"type\":\"before_agent_start\",\"messageType\":\"user\",\"prompt\":{s}}}",
+                    .{pr}) catch return null;
+                defer bus_alloc.free(ej);
+                if (rt.emit("before_agent_start", ej)) |ret| {
+                    // A non-null non-empty return is the override JSON.
+                    if (ret.len > 0) return ret; // caller frees (bus_alloc)
+                    bus_alloc.free(ret);
+                }
+                return null;
+            },
+            .user_bash => |p| {
+                // pi user_bash: a {"block":true,"reason"} (or plain-text)
+                // return prevents the local execution.
+                const cmd = jsonStr(bus_alloc, p.command) catch return null;
+                defer bus_alloc.free(cmd);
+                const cwdj = jsonStr(bus_alloc, p.cwd) catch return null;
+                defer bus_alloc.free(cwdj);
+                const exc = if (p.exclude_from_context) "true" else "false";
+                const ej = std.fmt.allocPrint(bus_alloc,
+                    "{{\"type\":\"user_bash\",\"command\":{s},\"excludeFromContext\":{s},\"cwd\":{s}}}",
+                    .{ cmd, exc, cwdj }) catch return null;
+                defer bus_alloc.free(ej);
+                if (rt.emit("user_bash", ej)) |ret| {
+                    defer bus_alloc.free(ret);
+                    // JSON {block:true,reason} → reason; plain text → itself.
+                    if (tools.parseArgs(ret, bus_alloc)) |parsed| {
+                        var pd = parsed;
+                        defer pd.deinit();
+                        if (tools.getBool(pd.value, "block") orelse false) {
+                            const reason = tools.getStr(pd.value, "reason") orelse "blocked by extension";
+                            return bus_alloc.dupe(u8, reason) catch null;
+                        }
+                        return null;
+                    }
+                    // Not JSON: treat the whole text as the block reason when
+                    // non-empty (mirrors hooks exit-2 stderr semantics).
+                    if (ret.len > 0) return bus_alloc.dupe(u8, ret) catch null;
+                }
+                return null;
+            },
+            .before_compact => |p| {
+                // pi session_before_compact: {"cancel":true} cancels.
+                const ej = std.fmt.allocPrint(bus_alloc, "{{\"type\":\"session_before_compact\",\"reason\":\"{s}\"}}", .{p.reason}) catch return null;
+                defer bus_alloc.free(ej);
+                if (rt.emit("session_before_compact", ej)) |ret| {
+                    defer bus_alloc.free(ret);
+                    if (tools.parseArgs(ret, bus_alloc)) |parsed| {
+                        var pd = parsed;
+                        defer pd.deinit();
+                        if (tools.getBool(pd.value, "cancel") orelse false) {
+                            const reason = tools.getStr(pd.value, "reason") orelse "cancelled by extension";
+                            return bus_alloc.dupe(u8, reason) catch null;
+                        }
+                    }
+                }
+                return null;
+            },
         }
     }
 };

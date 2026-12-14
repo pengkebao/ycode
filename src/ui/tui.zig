@@ -12057,6 +12057,24 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
             self.note("{s}", .{"A bash command is already running. Press Esc to cancel it first."});
             return;
         }
+        // pi user_bash: extension handlers may block the local execution.
+        if (events.getGlobal()) |bus| {
+            if (bus.emitBlocking(.{ .user_bash = .{
+                .command = command,
+                .exclude_from_context = exclude,
+                .cwd = self.cwd_abs,
+            } })) |reason| {
+                defer self.alloc.free(reason);
+                const msg_txt = std.fmt.allocPrint(self.alloc, "blocked by extension: {s}", .{reason}) catch {
+                    self.note("blocked by extension", .{});
+                    self.redraw();
+                    return;
+                };
+                self.noteOwned(msg_txt);
+                self.redraw();
+                return;
+            }
+        }
         var out = std.array_list.Managed(u8).init(self.alloc);
         defer out.deinit();
         const res = shell.exec(self.alloc, self.io, shell.defaultConfig(), command, .{
@@ -12560,6 +12578,9 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
                 // pi: "Compaction cancelled" (ESC / exit during compaction).
                 agent.clearAbort();
                 self.note("compaction cancelled", .{});
+            } else if (e == error.CompactCancelled) {
+                // pi session_before_compact cancel: an extension blocked it.
+                self.note("compaction cancelled by extension", .{});
             } else {
                 // pi formatProviderError parity: show the provider's
                 // concrete failure (HTTP status + server body, e.g. a 429

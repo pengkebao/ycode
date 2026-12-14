@@ -27,6 +27,44 @@ pub const PostToolPayload = struct {
     duration_ms: u64,
 };
 
+pub const TurnStartPayload = struct {
+    /// 0-based turn index within the agent run (pi turnIndex).
+    index: u32,
+};
+
+pub const TurnEndPayload = struct {
+    index: u32,
+    /// "completed" | "aborted" | "error" (pi AgentActivityOutcome).
+    outcome: []const u8,
+};
+
+pub const AgentEndPayload = struct {
+    /// "completed" | "aborted" | "error" (pi AgentActivityOutcome).
+    outcome: []const u8,
+};
+
+pub const MessagePayload = struct {
+    /// "assistant" (message events currently only fire for assistant turns).
+    role: []const u8,
+};
+
+pub const BeforeAgentStartPayload = struct {
+    /// The raw user prompt text (pi prompt; after template expansion).
+    prompt: []const u8,
+};
+
+pub const UserBashPayload = struct {
+    command: []const u8,
+    /// `!!cmd` (excluded from the LLM context).
+    exclude_from_context: bool,
+    cwd: []const u8,
+};
+
+pub const BeforeCompactPayload = struct {
+    /// "manual" | "threshold" | "overflow" (pi reason values).
+    reason: []const u8,
+};
+
 pub const Event = union(enum) {
     session_start,
     pre_tool_call: PreToolPayload,
@@ -34,6 +72,26 @@ pub const Event = union(enum) {
     /// User submitted a prompt (text; hook scripts receive it on stdin).
     input: []const u8,
     compaction,
+    // ---- Q3F: pi extension lifecycle events (observe-only unless noted) ----
+    turn_start: TurnStartPayload,
+    turn_end: TurnEndPayload,
+    agent_start,
+    agent_end: AgentEndPayload,
+    message_start: MessagePayload,
+    message_end: MessagePayload,
+    /// A run is about to start from a user prompt. BLOCKING: a handler may
+    /// return a system-prompt override (JSON: {"systemPrompt":"..."}) which
+    /// replaces the turn's system prompt (pi BeforeAgentStartEventResult
+    /// systemPrompt; zpi implements the systemPrompt part only — custom
+    /// message drafts are a pi SessionManager concept).
+    before_agent_start: BeforeAgentStartPayload,
+    /// The user ran `!cmd` / `!!cmd` locally. BLOCKING: returning a reason
+    /// (plain text or JSON {"block":true,"reason":...}) prevents execution.
+    user_bash: UserBashPayload,
+    /// Compaction is about to run. BLOCKING: a handler returning
+    /// {"cancel":true} (optionally "reason") cancels it (pi
+    /// SessionBeforeCompactResult.cancel).
+    before_compact: BeforeCompactPayload,
 };
 
 pub const Listener = struct {
@@ -82,6 +140,11 @@ pub const Bus = struct {
     /// Returns the reason (allocated with `self.alloc`) or null when every
     /// listener allowed the event. Caller frees the reason.
     pub fn emitBlocking(self: *Bus, event: Event) ?[]const u8 {
+        // Extension payloads for the new lifecycle events must reach ALL
+        // listeners (observe + act); `emitBlocking` short-circuits after the
+        // first non-null return, which for `before_agent_start` means the
+        // system-prompt override. That is exactly pi's first-wins semantics,
+        // so no special handling is needed here.
         for (self.listeners.items) |l| {
             if (l.onEvent(l.ctx, event, self.alloc)) |reason| {
                 return reason;

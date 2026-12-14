@@ -1874,6 +1874,13 @@ pub const Session = struct {
     pub fn runCompactionReasoned(self: *Session, custom: ?[]const u8, reason: []const u8) !?ss.CompactionInfo {
         self.compacting.store(true, .release);
         defer self.compacting.store(false, .release);
+        // pi session_before_compact: {"cancel":true} aborts the compaction.
+        if (events.getGlobal()) |bus| {
+            if (bus.emitBlocking(.{ .before_compact = .{ .reason = reason } })) |why| {
+                bus.alloc.free(why);
+                return error.CompactCancelled;
+            }
+        }
         self.jsonEvent("{{\"type\":\"compaction_start\",\"reason\":\"{s}\"}}", .{reason});
         defer self.jsonEvent("{{\"type\":\"compaction_end\",\"reason\":\"{s}\"}}", .{reason});
         if (events.getGlobal()) |bus| bus.emit(.compaction);
@@ -2077,6 +2084,22 @@ pub const Session = struct {
     /// and surfaces HttpError only after ITS budget is exhausted — retrying
     /// again here matches pi, where a failed response IS an error message
     /// re-judged by the same pattern list).
+    /// pi BeforeAgentStartEventResult: a `before_agent_start` handler may
+    /// return {"systemPrompt":"..."} to replace the turn's system prompt.
+    /// Parses the override out of the bus return value (JSON object with a
+    /// "systemPrompt" string). Caller owns the returned slice (allocated
+    /// with `alloc`). Returns null when the payload carries no override
+    /// (plain observe-handlers return undefined in JS, which emits "").
+    fn extractSystemPromptOverride(alloc: std.mem.Allocator, payload: []const u8) !?[]u8 {
+        if (payload.len == 0) return null;
+        const parsed = std.json.parseFromSlice(std.json.Value, alloc, payload, .{}) catch return null;
+        defer parsed.deinit();
+        if (parsed.value != .object) return null;
+        const sp = parsed.value.object.get("systemPrompt") orelse return null;
+        if (sp != .string or sp.string.len == 0) return null;
+        return try alloc.dupe(u8, sp.string);
+    }
+
     pub fn isRetryableTransportError(e: anyerror, error_text: []const u8) bool {
         return switch (e) {
             // Provider budget exhausted. pi _isRetryableError → isRetryableAssistantError:
@@ -2137,11 +2160,37 @@ pub const Session = struct {
         }
         // Events nobody took belong to an earlier turn.
         self.clearTurnEvents();
+        // pi before_agent_start: extension handlers may return
+        // {"systemPrompt":"..."} to replace this turn's system prompt (first
+        // handler wins). The bus's blocking channel carries the override.
+        var outcome_buf: []const u8 = "completed";
+        const outcome_ptr: *[]const u8 = &outcome_buf;
+        var prompt_override: ?[]u8 = null;
+        if (events.getGlobal()) |bus| {
+            if (bus.emitBlocking(.{ .before_agent_start = .{ .prompt = prompt } })) |ret| {
+                defer bus.alloc.free(ret);
+                prompt_override = extractSystemPromptOverride(bus.alloc, ret) catch null;
+            }
+        }
+        defer if (prompt_override) |po| self.alloc.free(po);
+        if (prompt_override) |po| {
+            // pi: later handlers observe the override; the wire request uses
+            // it verbatim. setSystemPrompt dupes internally, so `po` stays
+            // ours and is freed by the defer above.
+            self.context.setSystemPrompt(po) catch {};
+            // Keep system_blocks in sync (it borrows context.system_prompt).
+            self.system_blocks[0].text = self.context.system_prompt;
+        }
+        if (events.getGlobal()) |bus| bus.emit(.agent_start);
         self.jsonEvent("{{\"type\":\"agent_start\",\"startedAt\":{d}}}", .{self.turn_started_ms.load(.acquire)});
+        if (events.getGlobal()) |bus| bus.emit(.{ .turn_start = .{ .index = @intCast(self.turn_counter) } });
         self.jsonEvent("{{\"type\":\"turn_start\",\"index\":{d}}}", .{self.turn_counter});
         self.turn_counter += 1;
+        const turn_outcome: *[]const u8 = outcome_ptr;
         defer {
+            if (events.getGlobal()) |bus| bus.emit(.{ .turn_end = .{ .index = @intCast(self.turn_counter - 1), .outcome = turn_outcome.* } });
             self.jsonEvent("{{\"type\":\"turn_end\"}}", .{});
+            if (events.getGlobal()) |bus| bus.emit(.{ .agent_end = .{ .outcome = turn_outcome.* } });
             self.jsonEvent("{{\"type\":\"agent_end\"}}", .{});
             self.jsonEvent("{{\"type\":\"agent_settled\",\"aborted\":{}}}", .{self.isAborted()});
             self.cache_warmer.onAgentSettled(self.cache_warm_mode);
@@ -2240,6 +2289,7 @@ pub const Session = struct {
             self.tool_args_last_ms = 0;
             self.tool_args_last_len = 0;
 
+            if (events.getGlobal()) |bus| bus.emit(.{ .message_start = .{ .role = "assistant" } });
             self.jsonEvent("{{\"type\":\"message_start\",\"message\":{{\"role\":\"assistant\"}}}}", .{});
 
             // Fresh error text per round: a transport failure never fills the
@@ -2318,12 +2368,14 @@ pub const Session = struct {
                         text_buf.deinit();
                         thinking_buf.deinit();
                         tool_calls.deinit();
+                        outcome_ptr.* = "aborted";
                         return error.Aborted;
                     }
                     if (self.isAborted()) {
                         text_buf.deinit();
                         thinking_buf.deinit();
                         tool_calls.deinit();
+                        outcome_ptr.* = "aborted";
                         return error.Aborted;
                     }
                     continue; // rebuild wire messages, re-request the round
@@ -2392,9 +2444,13 @@ pub const Session = struct {
                     var rb: [64]u8 = undefined;
                     const rmsg = std.fmt.bufPrint(&rb, "\n[empty response — retrying ({d}/{d})]\n", .{ self.retry_attempt, self.retry_cfg.max_retries }) catch "\n[empty response — retrying]\n";
                     self.emit(.tool_info, rmsg);
-                    if (!self.retrySleep(self.retry_attempt, self.retry_cfg.max_retries, delay_ms, "empty response")) return;
+                    if (!self.retrySleep(self.retry_attempt, self.retry_cfg.max_retries, delay_ms, "empty response")) {
+                        outcome_ptr.* = "aborted";
+                        return;
+                    }
                     continue;
                 }
+                outcome_ptr.* = "error";
                 return error.EmptyResponse;
             }
             // A real response arrived: the transient-failure budget resets.
@@ -2509,6 +2565,7 @@ pub const Session = struct {
                 // Keep the conversation wire-valid: every tool call needs a
                 // result, unexecuted calls get an "aborted" marker.
                 self.appendAbortedToolResults(&assistant_msg);
+                outcome_ptr.* = "aborted";
                 break;
             }
 
@@ -2854,6 +2911,8 @@ pub const Session = struct {
 
     /// --mode json: full assistant message object (pi message_end shape).
     fn jsonAssistantEnd(self: *Session, m: *const msg.Message) void {
+        // pi message_end (observe-only). Fires regardless of the JSON sink.
+        if (events.getGlobal()) |bus| bus.emit(.{ .message_end = .{ .role = "assistant" } });
         if (self.json_sink == null) return;
         var content = std.array_list.Managed(u8).init(self.alloc);
         defer content.deinit();

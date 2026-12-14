@@ -791,3 +791,92 @@ test "extension: broken module is non-fatal" {
     rt.loadModule(src, "good.js");
     try testing.expectEqual(@as(usize, 1), rt.tools.items.len);
 }
+
+// ---- Q3F: pi lifecycle events (turn/agent/message + before_agent_start + user_bash + before_compact) ----
+
+test "extension: lifecycle observe events deliver pi payloads (Q3F)" {
+    var rt = try Runtime.init(testing.allocator);
+    defer rt.deinit();
+    const src =
+        \\export default function (pi) {
+        \\  globalThis.ev = {};
+        \\  pi.on("turn_start", (e) => { globalThis.ev.turn_start = e.turnIndex; });
+        \\  pi.on("turn_end", (e) => { globalThis.ev.turn_end = e.turnIndex + ":" + e.outcome; });
+        \\  pi.on("agent_start", () => { globalThis.ev.agent_start = true; });
+        \\  pi.on("agent_end", (e) => { globalThis.ev.agent_end = e.outcome; });
+        \\  pi.on("message_start", (e) => { globalThis.ev.message_start = e.message.role; });
+        \\  pi.on("message_end", (e) => { globalThis.ev.message_end = e.message.role; });
+        \\}
+    ;
+    rt.loadModule(src, "life.js");
+    try testing.expect(rt.emit("turn_start", "{\"type\":\"turn_start\",\"turnIndex\":0}") == null);
+    try testing.expect(rt.emit("message_start", "{\"type\":\"message_start\",\"message\":{\"role\":\"assistant\"}}") == null);
+    try testing.expect(rt.emit("message_end", "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\"}}") == null);
+    try testing.expect(rt.emit("agent_start", "{}") == null);
+    try testing.expect(rt.emit("turn_end", "{\"type\":\"turn_end\",\"turnIndex\":0,\"outcome\":\"completed\"}") == null);
+    try testing.expect(rt.emit("agent_end", "{\"type\":\"agent_end\",\"outcome\":\"completed\"}") == null);
+    // Global check lives in the JS VM; if any payload failed to parse the
+    // handlers would have thrown and emit() returned an error payload.
+}
+
+test "extension: before_agent_start returns the systemPrompt override (Q3F)" {
+    var rt = try Runtime.init(testing.allocator);
+    defer rt.deinit();
+    const src =
+        \\export default function (pi) {
+        \\  pi.on("before_agent_start", (event) => {
+        \\    if (event.prompt === "secret-mode") {
+        \\      return { systemPrompt: "You are terse. Answer in one word." };
+        \\    }
+        \\  });
+        \\}
+    ;
+    rt.loadModule(src, "override.js");
+    // No override for ordinary prompts.
+    try testing.expect(rt.emit("before_agent_start", "{\"type\":\"before_agent_start\",\"messageType\":\"user\",\"prompt\":\"hello\"}") == null);
+    // Override for the magic prompt: the bus return value is the result JSON.
+    const ret = rt.emit("before_agent_start", "{\"type\":\"before_agent_start\",\"messageType\":\"user\",\"prompt\":\"secret-mode\"}") orelse
+        return error.NoOverride;
+    defer testing.allocator.free(ret);
+    try testing.expect(std.mem.indexOf(u8, ret, "You are terse") != null);
+}
+
+test "extension: user_bash blocks with reason (Q3F)" {
+    var rt = try Runtime.init(testing.allocator);
+    defer rt.deinit();
+    const src =
+        \\export default function (pi) {
+        \\  pi.on("user_bash", (event) => {
+        \\    if (event.command.startsWith("sudo")) {
+        \\      return { block: true, reason: "no sudo today" };
+        \\    }
+        \\    if (event.command.startsWith("deny")) return "plain text block";
+        \\  });
+        \\}
+    ;
+    rt.loadModule(src, "bash.js");
+    try testing.expect(rt.emit("user_bash", "{\"type\":\"user_bash\",\"command\":\"ls -la\",\"excludeFromContext\":false,\"cwd\":\"/tmp\"}") == null);
+    const b1 = rt.emit("user_bash", "{\"type\":\"user_bash\",\"command\":\"sudo rm x\",\"excludeFromContext\":false,\"cwd\":\"/tmp\"}") orelse return error.NoBlock;
+    defer testing.allocator.free(b1);
+    try testing.expect(std.mem.indexOf(u8, b1, "no sudo today") != null);
+    const b2 = rt.emit("user_bash", "{\"type\":\"user_bash\",\"command\":\"deny this\",\"excludeFromContext\":false,\"cwd\":\"/tmp\"}") orelse return error.NoBlock;
+    defer testing.allocator.free(b2);
+    try testing.expect(std.mem.indexOf(u8, b2, "plain text block") != null);
+}
+
+test "extension: session_before_compact can cancel (Q3F)" {
+    var rt = try Runtime.init(testing.allocator);
+    defer rt.deinit();
+    const src =
+        \\export default function (pi) {
+        \\  pi.on("session_before_compact", (event) => {
+        \\    if (event.reason === "manual") return { cancel: true, reason: "keep history" };
+        \\  });
+        \\}
+    ;
+    rt.loadModule(src, "compact.js");
+    try testing.expect(rt.emit("session_before_compact", "{\"type\":\"session_before_compact\",\"reason\":\"threshold\"}") == null);
+    const c = rt.emit("session_before_compact", "{\"type\":\"session_before_compact\",\"reason\":\"manual\"}") orelse return error.NoCancel;
+    defer testing.allocator.free(c);
+    try testing.expect(std.mem.indexOf(u8, c, "keep history") != null);
+}
