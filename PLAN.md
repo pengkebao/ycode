@@ -12,7 +12,7 @@
 
 | | |
 |---|---|
-| 对标 | pi 1.7.0 基线 + 1.8/1.9 核心波次（MCP 2026-07-28✅、tool_search/deferred exposure✅、catalog 1.9.1✅、`<model>` 段✅、Kitty/modifyOtherKeys 键盘协议✅、C5 export/keybindings✅、QuickJS vendor + codemode + 扩展系统 Q1–Q3✅+Q3F 生命周期事件✅、codemode `models.*`（classifier/image）✅、llama.cpp 集成 C3 全部✅） |
+| 对标 | pi 1.7.0 基线 + 1.8/1.9 核心波次（MCP 2026-07-28✅、tool_search/deferred exposure✅、catalog 1.9.1✅、`<model>` 段✅、Kitty/modifyOtherKeys 键盘协议✅、C5 export/keybindings✅、**QuickJS/codemode/扩展系统已移除**（`074caaf`，走自己的路：原生工具 + bash 编排，见"架构决策"）✅、llama.cpp 集成 C3 全部✅） |
 | 平台 | macOS ✅（日常主开发机）· Linux ✅（aarch64 Alpine 容器实测：`-p` / bash 工具 / 会话持久化 / `-c` / pty TUI 流式回复）· Windows ✅（真实环境 8 轮修复，conhost + Windows Terminal，32/64 位交叉编译） |
 | 交叉编译矩阵 | 9 目标全绿：macOS arm64/x64 · Linux arm64/x64（glibc 静态 / musl 静态）· Windows x64/arm64/x86 |
 | Linux 二进制 | glibc 目标 ~25MB（静态链入 glibc + debug_info，可 strip）/ musl 目标 ~25MB 纯静态零依赖；容器实测 glibc 静态版在 Alpine（musl 系统）上直接可跑——不依赖系统 libc |
@@ -574,7 +574,7 @@ Show hardware cursor（zpi 本就用终端光标，该项无意义）。
 
 1. **每步可编译** — 每个 commit `zig build` 通过，`--list-models`/`-p` 可验证
 2. **所有权契约** — 堆分配字符串所有权随返回值/容器转移；`free("")` 安全兜底 OOM；禁止返回栈指针（已两次踩坑：system prompt 栈临时、read 栈缓冲）
-3. **零运行时依赖、全平台** — 不链接第三方库、不依赖 Node/Python 等运行时；平台差异用 `builtin.os.tag` + OS 原生 API（Win32 Console、POSIX termios）解决；**任何平台路径/shell/终端代码不允许假设 POSIX**。唯一例外（2026-12-11 拍板，方案 A）：vendor QuickJS C 源码（bellard/quickjs，MIT）支撑 codemode 沙箱与扩展系统（Q1–Q3），仍保持单二进制
+3. **零运行时依赖、全平台** — 不链接第三方库、不依赖 Node/Python 等运行时；平台差异用 `builtin.os.tag` + OS 原生 API（Win32 Console、POSIX termios）解决；**任何平台路径/shell/终端代码不允许假设 POSIX**。~~唯一例外（2026-12-11 拍板，方案 A）：vendor QuickJS~~ **2026-12-15 撤销例外**（`074caaf`）：QuickJS/codemode/扩展系统整体移除——pi 生态重型扩展（pi-code 25k 行、pi-web-access）需要的 fs/child_process/TUI 组件 host API 沙箱给不了（本来就跑不了），轻量扩展（plan-mode.js）只是原生机制的薄遥控。**原则升级：zpi 走自己的路**——原生 Zig 工具（全语言能力、深度集成 TUI/会话/权限）+ bash 编排（system prompt 引导）+ pi-code 高价值功能（todo/goal/memory/checkpoint）逐个原生化；机制不追 pi，会话格式/settings 键名/CLI 语义继续兼容
 4. **行为对齐 pi** — 格式（session v3、settings/models.json/mcp.json schema）优先兼容，能用原版 pi 直接读写的格式绝不自创
 5. **参考原版源码** — pi 源码在 `~/.pi/agent/install/releases/*/node_modules/@earendil-works/pi-coding-agent/dist/`（js + sourcemap 内嵌 ts 源码），行为细节以它为准
 6. **先核心后外围** — A→B→C 是骨架；G/TUI 最大，安排在数据层稳定之后
