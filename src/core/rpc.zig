@@ -1534,6 +1534,24 @@ pub const Rpc = struct {
                 self.okData(job.id, "prompt", data) catch {};
                 return;
             }
+            // /rewind [n]: list or restore code checkpoints (native).
+            if (std.mem.eql(u8, trimmed, "/rewind") or std.mem.startsWith(u8, trimmed, "/rewind ")) {
+                const r_arg = std.mem.trim(u8, if (trimmed.len > 7) trimmed[7..] else "", " \t");
+                const res = self.session.rewind(r_arg) catch {
+                    self.fail(job.id, "prompt", "rewind: out of memory") catch {};
+                    return;
+                };
+                var o = std.array_list.Managed(u8).init(self.alloc);
+                defer o.deinit();
+                o.appendSlice("{\"note\":") catch {};
+                escape(&o, res.note) catch {};
+                o.appendSlice("}") catch {};
+                self.alloc.free(res.note);
+                const data = self.alloc.dupe(u8, o.items) catch "{}";
+                defer self.alloc.free(data);
+                self.okData(job.id, "prompt", data) catch {};
+                return;
+            }
             // /goal [condition|clear]: set/show/clear. A set returns the
             // kickoff text as `kickoff` — the client sends it as the next
             // prompt (the goal loop then rides every subsequent prompt's
@@ -3041,6 +3059,7 @@ pub const Rpc = struct {
         }
         try o.appendSlice(",{\"name\":\"/plan\",\"desc\":\"Toggle plan mode (read-only exploration)\",\"takesArg\":true}");
         try o.appendSlice(",{\"name\":\"/goal\",\"desc\":\"Set a goal the session keeps working toward (/goal clear to stop)\",\"takesArg\":true}");
+        try o.appendSlice(",{\"name\":\"/rewind\",\"desc\":\"List code checkpoints, or /rewind <n> to restore (newest = 1)\",\"takesArg\":true}");
         // Discovered skills as `/skill:<name>` (pi lists skills among the
         // slash commands). The GUI has no slash layer, so this is how the web
         // client learns which skills exist — `prompt` expands `/skill:name`.

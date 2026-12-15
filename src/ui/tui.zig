@@ -576,6 +576,7 @@ pub const TUI = struct {
         .{ .name = "/new", .desc = "Start a new session" },
         .{ .name = "/plan", .desc = "Toggle plan mode (read-only exploration)" },
         .{ .name = "/goal", .desc = "Set a goal the session keeps working toward (/goal clear to stop)", .takes_arg = true },
+        .{ .name = "/rewind", .desc = "List code checkpoints, or /rewind <n> to restore (newest = 1)", .takes_arg = true },
         .{ .name = "/compact", .desc = "Manually compact the session context" },
         .{ .name = "/resume", .desc = "Resume another session" },
         .{ .name = "/reload", .desc = "Reload keybindings, extensions, skills, prompts, themes, and context files" },
@@ -13161,6 +13162,20 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
                 // in submitText after the turn settles.
                 self.submitText(kick);
             }
+            return false;
+        }
+
+        // /rewind [n] — native code checkpoints (pi-code git-checkpoint):
+        // no arg lists them; <n> restores the Nth-most-recent edit set.
+        if (std.mem.eql(u8, word, "/rewind")) {
+            const res = self.session.rewind(arg) catch {
+                self.note("rewind: out of memory", .{});
+                self.redraw();
+                return false;
+            };
+            defer self.alloc.free(res.note);
+            self.noteOwned(res.note);
+            self.redraw();
             return false;
         }
 

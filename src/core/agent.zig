@@ -11,6 +11,7 @@ const tools = @import("../tools/registry.zig");
 const todo_tool = @import("../tools/todo.zig");
 const config = @import("config.zig");
 const goal_mod = @import("goal.zig");
+const checkpoints = @import("checkpoints.zig");
 const ss = @import("session_store.zig");
 const compact = @import("compaction.zig");
 const platform = @import("../platform.zig");
@@ -839,6 +840,14 @@ pub const Session = struct {
     /// Turn engine read by the goal loop: last turn used any tool (stall
     /// detection feeds goal.stalled). Set by runPrompt's round loop.
     goal_turn_used_tools: bool = false,
+    /// Checkpoints (native /rewind): files the session's write/edit tools
+    /// touched this turn (normalized cwd-relative). Mutex-guarded — tool
+    /// workers append from parallel threads. Committed to the shadow repo
+    /// after the turn and cleared.
+    checkpoint_files: std.ArrayListUnmanaged([]u8) = .empty,
+    checkpoint_mutex: std.Io.Mutex = .init,
+    /// Shadow repo (null: no session id / agent dir yet). Set from main.
+    checkpoint_repo: ?*checkpoints.Repo = null,
     /// Plan mode (Claude Code /plan): read-only exploration. Restricts the
     /// wire tools to the read-only set, appends the planning directive to the
     /// system prompt, and gates mutating tool calls. Persisted as a session
@@ -2324,6 +2333,109 @@ pub const Session = struct {
         }
     }
 
+    /// Commit this turn's edit set as one checkpoint (pi git-checkpoint:
+    /// one per turn; the entry persists so /rewind survives resume).
+    /// Skips silently when no repo is wired, no files were touched, or git
+    /// is unavailable — checkpoints are best-effort by design.
+    fn commitCheckpoint(self: *Session) void {
+        const repo = self.checkpoint_repo orelse return;
+        self.checkpoint_mutex.lock(self.io) catch {};
+        const files = self.checkpoint_files.toOwnedSlice(self.alloc) catch return;
+        self.checkpoint_files = .empty;
+        self.checkpoint_mutex.unlock(self.io);
+        defer {
+            for (files) |f| self.alloc.free(f);
+            self.alloc.free(files);
+        }
+        if (files.len == 0) return;
+        const sha = repo.commit(files) orelse return;
+        defer self.alloc.free(sha);
+        // Persist: {type:custom, customType:"git-checkpoint", data:{sha, files}}
+        var data = std.array_list.Managed(u8).init(self.alloc);
+        defer data.deinit();
+        data.appendSlice("{\"sha\":") catch return;
+        const sha_j = std.json.Stringify.valueAlloc(self.alloc, sha, .{}) catch return;
+        defer self.alloc.free(sha_j);
+        data.appendSlice(sha_j) catch return;
+        data.appendSlice(",\"files\":[") catch return;
+        for (files, 0..) |f, i| {
+            if (i > 0) data.append(',') catch return;
+            const f_j = std.json.Stringify.valueAlloc(self.alloc, f, .{}) catch return;
+            defer self.alloc.free(f_j);
+            data.appendSlice(f_j) catch return;
+        }
+        data.appendSlice("]}") catch return;
+        if (self.store) |st| st.appendCustomEntry("git-checkpoint", data.items) catch {};
+    }
+
+    /// /rewind [n]: list checkpoints (no arg) or restore the Nth-most-recent
+    /// (1 = last turn that edited files). Code-only restore (pi also offers
+    /// conversation modes; zpi keeps the session untouched).
+    pub const RewindResult = struct {
+        note: []u8,
+        restored: bool = false,
+    };
+
+    pub fn rewind(self: *Session, arg: []const u8) !RewindResult {
+        const repo = self.checkpoint_repo orelse {
+            return .{ .note = try self.alloc.dupe(u8, "No checkpoint repo (no session id, or git is missing).") };
+        };
+        const store = self.store orelse {
+            return .{ .note = try self.alloc.dupe(u8, "No session store (--no-session disables checkpoints).") };
+        };
+        var list = std.array_list.Managed(checkpoints.Checkpoint).init(self.alloc);
+        defer {
+            for (list.items) |*c| c.deinit(self.alloc);
+            list.deinit();
+        }
+        for (store.entries.items) |e| {
+            if (e.kind != .custom) continue;
+            if (std.mem.indexOf(u8, e.line, "git-checkpoint") == null) continue;
+            if (checkpoints.Checkpoint.fromLine(self.alloc, e.line)) |cp_val| {
+                var cp_mut = cp_val;
+                list.append(cp_mut) catch cp_mut.deinit(self.alloc);
+            }
+        }
+        const arg_t = std.mem.trim(u8, arg, " \t");
+        if (arg_t.len == 0) {
+            if (list.items.len == 0) {
+                return .{ .note = try self.alloc.dupe(u8, "No checkpoints yet. They are taken after turns that edit files.") };
+            }
+            var out = std.array_list.Managed(u8).init(self.alloc);
+            var i = list.items.len;
+            var n: usize = 1;
+            while (i > 0) {
+                i -= 1;
+                const c = &list.items[i];
+                const line = std.fmt.allocPrint(self.alloc, "{d}. {s} — {d} file(s): ", .{ n, c.sha, c.files.len }) catch break;
+                defer self.alloc.free(line);
+                out.appendSlice(line) catch break;
+                for (c.files, 0..) |f, fi| {
+                    if (fi > 0) out.appendSlice(", ") catch break;
+                    out.appendSlice(f) catch break;
+                }
+                out.append('\n') catch break;
+                n += 1;
+            }
+            out.appendSlice("\n/rewind <n> restores code to that checkpoint (newest = 1).") catch {};
+            return .{ .note = out.toOwnedSlice() catch try self.alloc.dupe(u8, "(listing failed)") };
+        }
+        const idx = std.fmt.parseInt(usize, arg_t, 10) catch {
+            return .{ .note = try self.alloc.dupe(u8, "Usage: /rewind (list) or /rewind <n> (restore; newest = 1).") };
+        };
+        if (idx == 0 or idx > list.items.len) {
+            return .{ .note = try std.fmt.allocPrint(self.alloc, "No checkpoint #{d} (have {d}).", .{ idx, list.items.len }) };
+        }
+        const cp = &list.items[list.items.len - idx];
+        if (!repo.restore(cp.sha, cp.files)) {
+            return .{ .note = try self.alloc.dupe(u8, "Restore failed (git error — see stderr).") };
+        }
+        const note = std.fmt.allocPrint(self.alloc, "\u{27F2} restored code to checkpoint {s} ({d} file(s)). Session history unchanged — code-only rewind; /new for a fresh context.", .{ cp.sha, cp.files.len }) catch {
+            return .{ .note = try self.alloc.dupe(u8, "Restored."), .restored = true };
+        };
+        return .{ .note = note, .restored = true };
+    }
+
     /// Restore the goal from a replayed custom entry (resume); counters and
     /// the timer reset (pi: the restored goal starts fresh). "null" clears.
     pub fn restoreGoalFromJson(self: *Session, data: []const u8) void {
@@ -2498,6 +2610,9 @@ pub const Session = struct {
             self.jsonEvent("{{\"type\":\"agent_end\"}}", .{});
             self.jsonEvent("{{\"type\":\"agent_settled\",\"aborted\":{}}}", .{self.isAborted()});
             self.cache_warmer.onAgentSettled(self.cache_warm_mode);
+            // Checkpoint (native /rewind): commit the turn's edit set to the
+            // shadow repo and persist the entry (pi git-checkpoint).
+            self.commitCheckpoint();
         }
 
         // pi: after a turn ends, queued follow-up messages run as new turns
@@ -3294,7 +3409,28 @@ pub const Session = struct {
         var ltc = LiveToolCtx{ .session = self, .slot = slot };
         ctx.on_output = onToolOutput;
         ctx.on_output_ctx = &ltc;
-        return tool.execute(tool, args_json, &ctx);
+        const result = tool.execute(tool, args_json, &ctx);
+        // Checkpoint tracking: record the file edit/write actually touched
+        // (pi git-checkpoint: the edit set bounds the snapshot scope).
+        if (!result.is_error and self.checkpoint_repo != null) {
+            if (std.mem.eql(u8, name, "write") or std.mem.eql(u8, name, "edit")) {
+                if (tools.parseArgs(args_json, self.alloc)) |*p| {
+                    defer p.deinit();
+                    if (tools.getStr(p.value, "path")) |path| {
+                        if (checkpoints.normalizePath(self.alloc, self.exec_ctx.cwd, path)) |norm| {
+                            self.checkpoint_mutex.lock(self.io) catch {};
+                            defer self.checkpoint_mutex.unlock(self.io);
+                            var dup = false;
+                            for (self.checkpoint_files.items) |f| {
+                                if (std.mem.eql(u8, f, norm)) dup = true;
+                            }
+                            if (!dup) self.checkpoint_files.append(self.alloc, norm) catch self.alloc.free(norm);
+                        }
+                    }
+                }
+            }
+        }
+        return result;
     }
 
     /// --mode json: block count before the first tool call slot.

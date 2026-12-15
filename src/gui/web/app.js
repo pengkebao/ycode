@@ -403,7 +403,7 @@ async function send(text, queueMode) {
   // into the model's next request instead of running the command.
   {
     const t = text.trim();
-    if (t === '/plan' || t === '/goal' || t.startsWith('/goal ')) {
+    if (t === '/plan' || t === '/goal' || t.startsWith('/goal ') || t === '/rewind' || t.startsWith('/rewind ')) {
       appendUser(state, text, []);
       paint();
       const r = await rpc('prompt', { message: t });

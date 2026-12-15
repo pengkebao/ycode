@@ -250,6 +250,14 @@ pub fn build(b: *std.Build) void {
     const test_memory_step = b.step("test:memory", "Run the memory tests");
     test_memory_step.dependOn(&b.addRunArtifact(memory_tests).step);
 
+    // checkpoints: shadow-repo commit/restore behind /rewind.
+    const cp_tests = b.addTest(.{
+        .name = "checkpoints",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/test_checkpoints.zig"), .target = target }),
+    });
+    const test_cp_step = b.step("test:checkpoints", "Run the checkpoint tests");
+    test_cp_step.dependOn(&b.addRunArtifact(cp_tests).step);
+
     const sse_tests = b.addTest(.{
         .name = "sse",
         .root_module = b.createModule(.{ .root_source_file = b.path("src/ai/sse.zig"), .target = target }),

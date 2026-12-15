@@ -10,6 +10,7 @@ const config = @import("src/core/config.zig");
 const agent = @import("src/core/agent.zig");
 const subagents_mod = @import("src/core/subagents.zig");
 const memory_mod = @import("src/core/memory.zig");
+const checkpoints = @import("src/core/checkpoints.zig");
 const memory_tool = @import("src/tools/memory_tool.zig");
 const subagent_tool = @import("src/tools/subagent.zig");
 const ai = @import("src/ai/openai.zig");
@@ -2289,6 +2290,10 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    // Checkpoints (native /rewind): the repo needs the session id, which
+    // only exists once the store is wired below — the repo is created in
+    // that block (search "checkpoint_repo =").
+
     // Session store (B)
     var sessions_dir_alloc: ?[]u8 = null;
     const sessions_dir = blk: {
@@ -2432,6 +2437,20 @@ pub fn main(init: std.process.Init) !void {
         };
         if (store) |st| {
             session.store = st;
+            // Checkpoints (native /rewind): one shadow git repo per session,
+            // keyed by the session id. Git missing → repo.ensure() fails per
+            // commit and checkpoints silently no-op (best-effort).
+            if (st.id.len > 0) {
+                if (checkpoints.Repo.init(alloc, io, cfg.base_dir, st.id, cwd_abs)) |repo_val| {
+                    const cp_repo = alloc.create(checkpoints.Repo) catch null;
+                    if (cp_repo) |r| {
+                        r.* = repo_val;
+                        session.checkpoint_repo = r;
+                    } else {
+                        repo_val.deinit();
+                    }
+                } else |_| {}
+            }
             // B3: replay the active branch into context
             const branch = st.branchMessages(alloc) catch ss.Store.BranchContext{ .messages = &.{}, .ids = &.{} };
             defer branch.deinit(alloc);
@@ -2558,6 +2577,13 @@ pub fn main(init: std.process.Init) !void {
                     }
                 }
                 std.debug.print("[plan] {s}\n", .{if (on) "enabled - writes blocked" else "disabled - writes enabled"});
+                turn_text = null;
+            } else if (std.mem.eql(u8, p_trim, "/rewind") or std.mem.startsWith(u8, p_trim, "/rewind ")) {
+                const r_arg = if (p_trim.len > 7) std.mem.trim(u8, p_trim[7..], " \t") else "";
+                if (session.rewind(r_arg)) |res| {
+                    std.debug.print("{s}\n", .{res.note});
+                    alloc.free(res.note);
+                } else |_| std.debug.print("[rewind] out of memory\n", .{});
                 turn_text = null;
             } else if (std.mem.eql(u8, p_trim, "/goal") or std.mem.startsWith(u8, p_trim, "/goal ")) {
                 const g_arg = if (p_trim.len > 5) std.mem.trim(u8, p_trim[5..], " \t") else "";
