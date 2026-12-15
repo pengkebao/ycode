@@ -18,6 +18,7 @@ const aiprovider = @import("src/ai/provider.zig");
 const llama = @import("src/ai/llama.zig");
 const stream_guard = @import("src/ai/stream_guard.zig");
 const tools = @import("src/tools/registry.zig");
+const web = @import("src/tools/web.zig");
 const selfinstall = @import("src/tools/selfinstall.zig");
 const trust = @import("src/core/trust.zig");
 const events = @import("src/core/events.zig");
@@ -2258,6 +2259,14 @@ pub fn main(init: std.process.Init) !void {
     // default (non-strict) ask passes through when nothing listens.
     session.permission = &cfg.permission;
     session.permission_strict_ask = strict_permissions;
+    // permissionMode (settings row) feeds the same strict flag: strict =
+    // ask denies without a channel; off/custom keep the default behaviour.
+    if (cfg.permission_mode == .strict) session.permission_strict_ask = true;
+    // Web search settings snapshot (the tool reads it per call; cfg
+    // outlives the session so the borrowed pointer stays valid). The TUI
+    // mutates cfg fields + calls cfg.syncWebSettings(); this pointer sees
+    // the updates live.
+    web.installWebSettings(&cfg.web_settings);
 
     // Native subagents (pi-subagents foreground subset): discover agent
     // definitions and install the host wiring (parent session + config for

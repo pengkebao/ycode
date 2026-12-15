@@ -177,6 +177,63 @@ pub fn httpIdleLabel(ms: u32) []const u8 {
     return "5 min";
 }
 
+/// settings.json "permissionMode".
+pub const PermissionMode = enum {
+    off,
+    strict,
+    custom,
+
+    pub fn fromStr(s: []const u8) ?PermissionMode {
+        if (std.ascii.eqlIgnoreCase(s, "off")) return .off;
+        if (std.ascii.eqlIgnoreCase(s, "strict")) return .strict;
+        if (std.ascii.eqlIgnoreCase(s, "custom")) return .custom;
+        return null;
+    }
+
+    pub fn name(self: PermissionMode) []const u8 {
+        return switch (self) {
+            .off => "off",
+            .strict => "strict",
+            .custom => "custom",
+        };
+    }
+};
+
+/// settings.json "webSearch".provider: a fixed provider ("auto" = try
+/// tavily → brave → bocha in order, current behaviour) or one pinned.
+pub const WebSearchProvider = enum {
+    auto,
+    tavily,
+    brave,
+    bocha,
+
+    pub fn fromStr(s: []const u8) ?WebSearchProvider {
+        if (std.ascii.eqlIgnoreCase(s, "auto")) return .auto;
+        if (std.ascii.eqlIgnoreCase(s, "tavily")) return .tavily;
+        if (std.ascii.eqlIgnoreCase(s, "brave")) return .brave;
+        if (std.ascii.eqlIgnoreCase(s, "bocha")) return .bocha;
+        return null;
+    }
+
+    pub fn name(self: WebSearchProvider) []const u8 {
+        return switch (self) {
+            .auto => "auto",
+            .tavily => "tavily",
+            .brave => "brave",
+            .bocha => "bocha",
+        };
+    }
+};
+
+/// What the web tool reads per call (borrowed view over Config fields).
+pub const WebSettingsSnapshot = struct {
+    enabled: bool = true,
+    pin: WebSearchProvider = .auto,
+    tavily_key: ?[]const u8 = null,
+    brave_key: ?[]const u8 = null,
+    bocha_key: ?[]const u8 = null,
+};
+
 pub const Config = struct {
     base_dir: []u8,
     models: std.array_list.Managed(Model),
@@ -237,6 +294,20 @@ pub const Config = struct {
     /// per-bash-command allow/ask/deny rules. Project rules are APPENDED to
     /// the global ones — last-match-wins means the project file shadows it.
     permission: permissions.Config,
+    /// settings.json "permissionMode": how the permission rules engage.
+    /// off = rules ignored (everything allowed); strict = ask degrades to
+    /// deny for frontends without an approval channel; custom = rules as
+    /// written (ask passes when nothing listens).
+    permission_mode: PermissionMode = .off,
+    /// settings.json "webSearch": { enabled, provider, apiKey }. The tool
+    /// itself is always registered; `enabled=false` makes web_search reject
+    /// with a "disabled in settings" note. apiKey is the fallback when the
+    /// env var is unset (env wins).
+    web_search_enabled: bool = true,
+    web_search_provider: WebSearchProvider = .auto,
+    web_search_api_key: ?[]u8 = null,
+    /// Snapshot the web tool reads (kept in sync by syncWebSettings).
+    web_settings: WebSettingsSnapshot = .{},
 
     // ---- Settings-menu values (pi settings-manager, persisted so pi and
     // zpi agree on settings.json). Defaults are pi's SETTINGS_DEFAULTS. ----
@@ -359,8 +430,24 @@ pub const Config = struct {
     };
 
 
+    /// Keep the web tool's snapshot pointing at the current fields. The
+    /// snapshot's key slots borrow web_search_api_key's storage when only
+    /// one key is configured; per-provider keys come from dedicated
+    /// settings sub-fields when present (webSearch.tavilyKey etc.), else
+    /// fall back to the shared apiKey.
+    pub fn syncWebSettings(self: *Config) void {
+        self.web_settings = .{
+            .enabled = self.web_search_enabled,
+            .pin = self.web_search_provider,
+            .tavily_key = self.web_search_api_key,
+            .brave_key = self.web_search_api_key,
+            .bocha_key = self.web_search_api_key,
+        };
+    }
+
     pub fn deinit(self: *Config, alloc: std.mem.Allocator) void {
         self.permission.deinit(alloc);
+        if (self.web_search_api_key) |k| alloc.free(k);
         if (self.enabled_models) |pats| {
             for (pats) |pat| alloc.free(pat);
             alloc.free(pats);
@@ -832,6 +919,25 @@ pub const Config = struct {
         // permission (native engine): project rules APPEND to the global
         // ones — last-match-wins means the project file shadows the global.
         permissions.parseSettings(alloc, root, &self.permission);
+        if (strIn(root, "permissionMode")) |pm| {
+            if (PermissionMode.fromStr(pm)) |m| self.permission_mode = m;
+        }
+        if (root.get("webSearch")) |wv| {
+            if (wv == .object) {
+                const wo = wv.object;
+                if (wo.get("enabled")) |ev| {
+                    if (ev == .bool) self.web_search_enabled = ev.bool;
+                }
+                if (strIn(wo, "provider")) |pv| {
+                    if (WebSearchProvider.fromStr(pv)) |p| self.web_search_provider = p;
+                }
+                if (strIn(wo, "apiKey")) |kv| {
+                    if (self.web_search_api_key) |old| alloc.free(old);
+                    self.web_search_api_key = alloc.dupe(u8, kv) catch null;
+                }
+                self.syncWebSettings();
+            }
+        }
         // commandTools (Phase I1): merged — project entries append to the
         // global ones (names later in the list shadow earlier duplicates).
         if (root.get("commandTools")) |_| {
@@ -1012,6 +1118,25 @@ pub fn loadProjectSettings(self: *Config, alloc: std.mem.Allocator, io: std.Io, 
             if (self.retry.provider_max_retry_delay_ms != d.provider_max_retry_delay_ms) try po.put(arena, "maxRetryDelayMs", .{ .integer = @intCast(self.retry.provider_max_retry_delay_ms) });
             if (po.count() > 0) try ro.put(arena, "provider", .{ .object = po });
             if (ro.count() > 0) try root.object.put(arena, "retry", .{ .object = ro });
+        }
+        // permissionMode (only when not the default).
+        if (self.permission_mode != .off) try root.object.put(arena, "permissionMode", .{ .string = self.permission_mode.name() });
+        // webSearch: enabled/provider differ from defaults, or a key is set
+        // (merged over the existing object, unknown sub-fields preserved).
+        {
+            var wo = std.json.ObjectMap.empty;
+            if (root.object.get("webSearch")) |old_w| {
+                if (old_w == .object) {
+                    var it = old_w.object.iterator();
+                    while (it.next()) |e| try wo.put(arena, e.key_ptr.*, e.value_ptr.*);
+                }
+            }
+            if (!self.web_search_enabled) try wo.put(arena, "enabled", .{ .bool = false });
+            if (self.web_search_provider != .auto) try wo.put(arena, "provider", .{ .string = self.web_search_provider.name() });
+            if (self.web_search_api_key) |k| {
+                if (k.len > 0) try wo.put(arena, "apiKey", .{ .string = k });
+            }
+            if (wo.count() > 0) try root.object.put(arena, "webSearch", .{ .object = wo });
         }
         if (!self.fullscreen_copy_on_select) try root.object.put(arena, "fullscreenCopyOnSelect", .{ .bool = false });
         if (self.fullscreen_exit_output == .resume_hint) try root.object.put(arena, "fullscreenExitOutput", .{ .string = "resume-hint" });

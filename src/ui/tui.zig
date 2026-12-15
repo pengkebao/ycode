@@ -334,6 +334,8 @@ pub const TUI = struct {
         fs_scrollbar,
         fs_copy_on_select,
         fs_wheel_lines,
+        web_search,
+        permission_mode,
         theme,
     };
     const SettingDef = struct {
@@ -360,6 +362,8 @@ pub const TUI = struct {
         .{ .kind = .share_destination, .label = "Session share destination", .desc = "Where to upload sessions with /share (auto prefers Radius when authenticated, otherwise GitHub Gist)", .values = &.{ "auto", "gist", "radius" } },
         .{ .kind = .http_idle_timeout, .label = "HTTP idle timeout", .desc = "Maximum idle gap while waiting for HTTP headers or body chunks. Disable for local models that pause longer than five minutes.", .values = &.{ "30 sec", "1 min", "2 min", "5 min", "disabled" } },
         .{ .kind = .retry_attempts, .label = "Auto retry", .desc = "Retries of a turn that failed with a transient provider error (overload, 429, 5xx, stream drop), exponential backoff 2s/4s/8s. Quota and billing errors never retry.", .values = &.{ "off", "1", "2", "3", "5" } },
+        .{ .kind = .web_search, .label = "Web search", .desc = "web_search tool switch and provider. 'off' disables the tool; a pinned provider uses only its key (set via webSearch.apiKey in settings.json or the provider's env: TAVILY_API_KEY / BRAVE_API_KEY / BOCHA_API_KEY). fetch_content needs no key and stays available.", .values = &.{ "off", "auto", "tavily", "brave", "bocha" } },
+        .{ .kind = .permission_mode, .label = "Permissions", .desc = "off = everything allowed (default). strict = tool calls need approval and 'ask' rules deny without an interactive channel. custom = follow permission rules in settings.json (permission.tools / permission.bash: allow/ask/deny + * wildcards; rules written by hand or by asking the model).", .values = &.{ "off", "strict", "custom" } },
         .{ .kind = .cache_warming, .label = "Cache warming", .desc = "off; streaming while the agent runs; idle also between runs while continuation stays profitable", .values = &.{ "off", "streaming", "idle" } },
         .{ .kind = .hide_thinking, .label = "Hide thinking", .desc = "Hide thinking blocks in assistant responses", .values = &.{ "true", "false" } },
         .{ .kind = .mermaid, .label = "Mermaid diagrams", .desc = "Render Mermaid code blocks as Unicode diagrams", .values = &.{ "off", "final", "streaming" } },
@@ -4059,6 +4063,12 @@ pub const TUI = struct {
                 if (!c.retry.enabled) break :blk "off";
                 break :blk config.retryAttemptsLabel(c.retry.max_retries);
             },
+            .web_search => blk: {
+                const c = cfg orelse break :blk "auto";
+                if (!c.web_search_enabled) break :blk "off";
+                break :blk c.web_search_provider.name();
+            },
+            .permission_mode => if (cfg) |c| c.permission_mode.name() else "off",
             .cache_warming => if (cfg) |c| switch (c.cache_warming) {
                 .off => "off",
                 .streaming => "streaming",
@@ -4221,6 +4231,23 @@ pub const TUI = struct {
                 cfg.retry.enabled = !std.mem.eql(u8, next, "off");
                 cfg.retry.max_retries = std.fmt.parseInt(u32, next, 10) catch 3;
                 self.session.retry_cfg = cfg.retry;
+            },
+            .web_search => {
+                // off disables the tool (checked per call); a named value
+                // enables + pins the provider. The snapshot pointer the web
+                // tool holds sees this live (same cfg storage).
+                if (std.mem.eql(u8, next, "off")) {
+                    cfg.web_search_enabled = false;
+                } else {
+                    cfg.web_search_enabled = true;
+                    if (config.WebSearchProvider.fromStr(next)) |p| cfg.web_search_provider = p;
+                }
+                cfg.syncWebSettings();
+            },
+            .permission_mode => {
+                cfg.permission_mode = config.PermissionMode.fromStr(next) orelse .off;
+                // Live: strict feeds permission_strict_ask (read per call).
+                self.session.permission_strict_ask = cfg.permission_mode == .strict;
             },
             .cache_warming => {
                 cfg.cache_warming = if (std.mem.eql(u8, next, "off"))

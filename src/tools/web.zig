@@ -23,6 +23,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const stream_guard = @import("../ai/stream_guard.zig");
 const tools = @import("registry.zig");
+const config = @import("../core/config.zig");
 
 // ---------------------------------------------------------------------------
 // HTTP GET (non-streaming)
@@ -620,6 +621,15 @@ pub const SearchResult = struct {
     provider: []const u8,
 };
 
+var g_web_settings: ?*const config.WebSettingsSnapshot = null;
+
+/// main.zig installs a pointer into cfg-owned storage (cfg outlives all
+/// sessions in every entry point). The TUI mutates cfg fields + re-syncs;
+/// this pointer sees updates live.
+pub fn installWebSettings(ws: *const config.WebSettingsSnapshot) void {
+    g_web_settings = ws;
+}
+
 pub const ProviderKeys = struct {
     tavily: ?[]const u8 = null,
     brave: ?[]const u8 = null,
@@ -627,6 +637,12 @@ pub const ProviderKeys = struct {
     /// Process environment, for the proxy install (HTTP_PROXY etc.) on
     /// outbound provider calls.
     environ: std.process.Environ = .empty,
+    /// Settings switch: enabled=false makes web_search reject without
+    /// trying any provider (the tool stays registered; this is the TUI
+    /// "Web search" row's kill switch). null = no settings (default on).
+    enabled: ?bool = null,
+    /// Pinned provider ("auto" = try each key in order, current behaviour).
+    pin: config.WebSearchProvider = .auto,
 };
 
 /// Run web_search across configured providers. Returns null + filled `e`
@@ -637,25 +653,36 @@ pub fn webSearch(alloc: std.mem.Allocator, io: std.Io, keys: ProviderKeys, query
     defer hits.deinit(alloc);
     var used: []const u8 = "";
 
-    if (keys.tavily) |key| {
-        if (key.len > 0) {
-            searchTavily(alloc, io, keys.environ, key, query, count, &hits, e) catch {};
-            used = "tavily";
-        }
-    }
-    if (hits.items.len == 0) {
-        if (keys.brave) |key| {
+    // Pin: a settings-selected provider short-circuits the chain.
+    const try_tavily = keys.pin == .auto or keys.pin == .tavily;
+    const try_brave = keys.pin == .auto or keys.pin == .brave;
+    const try_bocha = keys.pin == .auto or keys.pin == .bocha;
+
+    if (try_tavily) {
+        if (keys.tavily) |key| {
             if (key.len > 0) {
-                searchBrave(alloc, io, keys.environ, key, query, count, &hits, e) catch {};
-                used = "brave";
+                searchTavily(alloc, io, keys.environ, key, query, count, &hits, e) catch {};
+                used = "tavily";
             }
         }
     }
     if (hits.items.len == 0) {
-        if (keys.bocha) |key| {
-            if (key.len > 0) {
-                searchBocha(alloc, io, keys.environ, key, query, count, &hits, e) catch {};
-                used = "bocha";
+        if (try_brave) {
+            if (keys.brave) |key| {
+                if (key.len > 0) {
+                    searchBrave(alloc, io, keys.environ, key, query, count, &hits, e) catch {};
+                    used = "brave";
+                }
+            }
+        }
+    }
+    if (hits.items.len == 0) {
+        if (try_bocha) {
+            if (keys.bocha) |key| {
+                if (key.len > 0) {
+                    searchBocha(alloc, io, keys.environ, key, query, count, &hits, e) catch {};
+                    used = "bocha";
+                }
             }
         }
     }
@@ -713,11 +740,25 @@ fn executeWebSearch(_: *const Tool, args_json: []const u8, ctx: *tools.Execution
     }
 
     var e = SearchError{ .provider = "", .message = undefined, .message_len = 0 };
+    // Settings (TUI "Web search" row): enabled switch, pinned provider,
+    // and the apiKey fallback when the env var is unset. Env keys WIN —
+    // they are the documented primary configuration.
+    const cfg = g_web_settings;
+    if (cfg) |c| {
+        if (!c.enabled) {
+            return tools.err(ctx.alloc, "web_search is disabled in settings (/settings → Web search). Enable it there or remove the webSearch.enabled=false switch.");
+        }
+    }
+    const env_tavily = envGetFrom(ctx.environ, "TAVILY_API_KEY");
+    const env_brave = envGetFrom(ctx.environ, "BRAVE_API_KEY");
+    const env_bocha = envGetFrom(ctx.environ, "BOCHA_API_KEY");
     const keys = ProviderKeys{
-        .tavily = envGetFrom(ctx.environ, "TAVILY_API_KEY"),
-        .brave = envGetFrom(ctx.environ, "BRAVE_API_KEY"),
-        .bocha = envGetFrom(ctx.environ, "BOCHA_API_KEY"),
+        .tavily = if (env_tavily != null) env_tavily else (if (cfg) |c| c.tavily_key else null),
+        .brave = if (env_brave != null) env_brave else (if (cfg) |c| c.brave_key else null),
+        .bocha = if (env_bocha != null) env_bocha else (if (cfg) |c| c.bocha_key else null),
         .environ = ctx.environ,
+        .enabled = if (cfg) |c| c.enabled else null,
+        .pin = if (cfg) |c| c.pin else .auto,
     };
     const res = webSearch(ctx.alloc, ctx.io, keys, query, count, &e) orelse {
         const msg = std.fmt.allocPrint(ctx.alloc, "error: web_search failed ({s}): {s}", .{ e.provider, e.text() }) catch "error: web_search failed";
