@@ -13,6 +13,7 @@ pub var image_policy: ImagePolicy = .{};
 const builtin = @import("builtin");
 const shell = @import("shell.zig");
 const web = @import("web.zig");
+const todo = @import("todo.zig");
 const truncate = @import("truncate.zig");
 const match = @import("match.zig");
 const edit_diff = @import("edit_diff.zig");
@@ -1433,6 +1434,10 @@ pub fn registerAll(registry: *Registry) !void {
     try web.registerAll(registry);
     // (codemode removed with the QuickJS engine — orchestration is bash + a
     // batch-friendly system prompt now.)
+    // Todo list (pi-code todo.ts parity, native): the model's multi-step
+    // task tracker. Toggled like any built-in (-xt todo / -t ... /
+    // defaultTools).
+    try todo.register(registry);
     // E6: a dedicated `powershell` tool, Windows only (pi's powershell.js).
     // On other hosts the `bash` tool already falls back to PowerShell on
     // Windows, and pi itself refuses to expose `powershell` off-Windows.
