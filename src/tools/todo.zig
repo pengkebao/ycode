@@ -316,7 +316,7 @@ fn executeTodo(_: *const Tool, args_json: []const u8, ctx: *tools.ExecutionConte
     }
     if (std.mem.eql(u8, action, "clear")) {
         list.clear();
-        return .{ .content = "todo list cleared", .is_error = false };
+        return .{ .content = ctx.alloc.dupe(u8, "todo list cleared") catch "todo list cleared", .is_error = false };
     }
     if (std.mem.eql(u8, action, "list")) {
         return okResult(ctx.alloc, list);

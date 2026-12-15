@@ -753,6 +753,8 @@ test "ranker: no query terms, no matches" {
 }
 
 fn noopExecute(_: *const tools.Tool, _: []const u8, _: *tools.ExecutionContext) tools.ToolResult {
+    // Never executed against a real session (test/noop stub) — the empty
+    // content never reaches a Message.deinit free path.
     return .{ .content = "", .is_error = false };
 }
 

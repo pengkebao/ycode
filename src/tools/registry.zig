@@ -689,12 +689,12 @@ fn executeRead(_: *const Tool, args_json: []const u8, ctx: *ExecutionContext) To
             defer ctx.alloc.free(r.data);
             const note = if (r.was_resized)
                 std.fmt.allocPrint(ctx.alloc, note_base ++ "\n[Image: original {d}x{d}, displayed at {d}x{d}. Multiply coordinates by {d:.2} to map to original image.]", .{ r.mime, r.original_width, r.original_height, r.width, r.height, @as(f64, @floatFromInt(r.original_width)) / @as(f64, @floatFromInt(r.width)) }) catch
-                    return .{ .content = "error: oom", .is_error = true }
+                    return err(ctx.alloc, "error: oom")
             else
                 std.fmt.allocPrint(ctx.alloc, note_base, .{r.mime}) catch
-                    return .{ .content = "error: oom", .is_error = true };
+                    return err(ctx.alloc, "error: oom");
             const b64 = base64Encode(ctx.alloc, r.data) catch
-                return .{ .content = "error: oom", .is_error = true };
+                return err(ctx.alloc, "error: oom");
             const mime_copy = ctx.alloc.dupe(u8, r.mime) catch
                 return .{ .content = note, .is_error = true, .image_data = b64 };
             return .{ .content = note, .is_error = false, .image_data = b64, .image_mime = mime_copy };
@@ -704,9 +704,9 @@ fn executeRead(_: *const Tool, args_json: []const u8, ctx: *ExecutionContext) To
             // is unavailable).
         }
         const b64 = base64Encode(ctx.alloc, data) catch
-            return .{ .content = "error: oom", .is_error = true };
+            return err(ctx.alloc, "error: oom");
         const note = std.fmt.allocPrint(ctx.alloc, "Read image file [{s}] ({d} bytes)", .{ m, data.len }) catch
-            return .{ .content = "error: oom", .is_error = true };
+            return err(ctx.alloc, "error: oom");
         const mime_copy = ctx.alloc.dupe(u8, m) catch
             return .{ .content = note, .is_error = true, .image_data = b64 };
         return .{ .content = note, .is_error = false, .image_data = b64, .image_mime = mime_copy };
@@ -722,8 +722,8 @@ fn executeRead(_: *const Tool, args_json: []const u8, ctx: *ExecutionContext) To
     }
     var line_it = std.mem.splitScalar(u8, data, '\n');
     while (line_it.next()) |line| {
-        lines.append(ctx.alloc.dupe(u8, line) catch return .{ .content = "error: oom", .is_error = true }) catch
-            return .{ .content = "error: oom", .is_error = true };
+        lines.append(ctx.alloc.dupe(u8, line) catch return err(ctx.alloc, "error: oom")) catch
+            return err(ctx.alloc, "error: oom");
     }
     // Drop the trailing empty line produced by a final newline (pi parity).
     if (lines.items.len > 0 and lines.items[lines.items.len - 1].len == 0) {
@@ -754,12 +754,12 @@ fn executeRead(_: *const Tool, args_json: []const u8, ctx: *ExecutionContext) To
     var sel = std.array_list.Managed(u8).init(ctx.alloc);
     defer sel.deinit();
     for (selected, 0..) |line, i| {
-        if (i > 0) sel.append('\n') catch return .{ .content = "error: oom", .is_error = true };
-        sel.appendSlice(line) catch return .{ .content = "error: oom", .is_error = true };
+        if (i > 0) sel.append('\n') catch return err(ctx.alloc, "error: oom");
+        sel.appendSlice(line) catch return err(ctx.alloc, "error: oom");
     }
 
     const trunc = truncate.truncateHead(ctx.alloc, sel.items) catch
-        return .{ .content = "error: oom", .is_error = true };
+        return err(ctx.alloc, "error: oom");
     defer ctx.alloc.free(trunc.content);
 
     var out = std.array_list.Managed(u8).init(ctx.alloc);
@@ -775,31 +775,31 @@ fn executeRead(_: *const Tool, args_json: []const u8, ctx: *ExecutionContext) To
             ctx.alloc,
             "[Line {d} is {s}, exceeds {s} limit. Use bash: sed -n '{d}p' {s} | head -c {d}]",
             .{ start_display, size_buf[0..size], limit_buf[0..limit_size], start_display, path, truncate.DEFAULT_MAX_BYTES },
-        ) catch return .{ .content = "error: oom", .is_error = true };
-        out.appendSlice(msg) catch return .{ .content = "error: oom", .is_error = true };
+        ) catch return err(ctx.alloc, "error: oom");
+        out.appendSlice(msg) catch return err(ctx.alloc, "error: oom");
         ctx.alloc.free(msg);
     } else if (trunc.truncated) {
         const end_display = start_display + trunc.output_lines - 1;
         const next_offset = end_display + 1;
-        out.appendSlice(trunc.content) catch return .{ .content = "error: oom", .is_error = true };
-        out.appendSlice("\n\n") catch return .{ .content = "error: oom", .is_error = true };
+        out.appendSlice(trunc.content) catch return err(ctx.alloc, "error: oom");
+        out.appendSlice("\n\n") catch return err(ctx.alloc, "error: oom");
         const msg = if (trunc.truncated_by == .lines)
             std.fmt.allocPrint(ctx.alloc, "[Showing lines {d}-{d} of {d}. Use offset={d} to continue.]", .{ start_display, end_display, total, next_offset })
         else
             std.fmt.allocPrint(ctx.alloc, "[Showing lines {d}-{d} of {d} (50KB limit). Use offset={d} to continue.]", .{ start_display, end_display, total, next_offset });
-        const m2 = msg catch return .{ .content = "error: oom", .is_error = true };
-        out.appendSlice(m2) catch return .{ .content = "error: oom", .is_error = true };
+        const m2 = msg catch return err(ctx.alloc, "error: oom");
+        out.appendSlice(m2) catch return err(ctx.alloc, "error: oom");
         ctx.alloc.free(m2);
     } else if (user_limited != null and start + user_limited.? < total) {
         const remaining = total - (start + user_limited.?);
         const next_offset = start + user_limited.? + 1;
-        out.appendSlice(trunc.content) catch return .{ .content = "error: oom", .is_error = true };
+        out.appendSlice(trunc.content) catch return err(ctx.alloc, "error: oom");
         const msg = std.fmt.allocPrint(ctx.alloc, "\n\n[{d} more lines in file. Use offset={d} to continue.]", .{ remaining, next_offset }) catch
-            return .{ .content = "error: oom", .is_error = true };
-        out.appendSlice(msg) catch return .{ .content = "error: oom", .is_error = true };
+            return err(ctx.alloc, "error: oom");
+        out.appendSlice(msg) catch return err(ctx.alloc, "error: oom");
         ctx.alloc.free(msg);
     } else {
-        out.appendSlice(trunc.content) catch return .{ .content = "error: oom", .is_error = true };
+        out.appendSlice(trunc.content) catch return err(ctx.alloc, "error: oom");
     }
 
     return .{ .content = out.toOwnedSlice() catch "", .is_error = false };

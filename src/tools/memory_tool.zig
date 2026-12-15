@@ -74,20 +74,20 @@ pub fn register(registry: *tools.Registry) !void {
 fn execute(t: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionContext) tools.ToolResult {
     _ = t;
     const paths = &(g_paths orelse
-        return .{ .content = "memory: not installed (no agent dir)", .is_error = true });
+        return errMsg(ctx.alloc, "memory: not installed (no agent dir)"));
     var parsed = tools.parseArgs(args_json, ctx.alloc) orelse
-        return .{ .content = "error: invalid JSON", .is_error = true };
+        return errMsg(ctx.alloc, "error: invalid JSON");
     defer parsed.deinit();
     const action = tools.getStr(parsed.value, "action") orelse
-        return .{ .content = "error: missing \"action\"", .is_error = true };
+        return errMsg(ctx.alloc, "error: missing \"action\"");
 
     const io = g_io orelse ctx.io;
     if (std.ascii.eqlIgnoreCase(action, "write")) {
         const text = tools.getStr(parsed.value, "text") orelse
-            return .{ .content = "error: write needs \"text\"", .is_error = true };
+            return errMsg(ctx.alloc, "error: write needs \"text\"");
         const target_s = tools.getStr(parsed.value, "target") orelse "long_term";
         const target = memory.parseTarget(target_s) orelse
-            return .{ .content = "error: target must be long_term|daily|scratchpad", .is_error = true };
+            return errMsg(ctx.alloc, "error: target must be long_term|daily|scratchpad");
         memory.writeEntry(io, paths, target, text, stamp(io, ctx.alloc)) catch |e| {
             return fmtErr(ctx.alloc, "write failed", e);
         };
@@ -97,14 +97,12 @@ fn execute(t: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionCon
             g_dirty.store(true, .release);
             refreshSystemPrompt();
         }
-        return .{
-            .content = switch (target) {
-                .long_term => "Saved to long-term memory. It will be injected into future sessions.",
-                .daily => "Added to today's daily log.",
-                .scratchpad => "Added to the scratchpad.",
-            },
-            .is_error = false,
+        const note: []const u8 = switch (target) {
+            .long_term => "Saved to long-term memory. It will be injected into future sessions.",
+            .daily => "Added to today's daily log.",
+            .scratchpad => "Added to the scratchpad.",
         };
+        return okMsg(ctx.alloc, note);
     }
     if (std.ascii.eqlIgnoreCase(action, "read")) {
         const which = tools.getStr(parsed.value, "which") orelse "memory";
@@ -115,7 +113,7 @@ fn execute(t: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionCon
     }
     if (std.ascii.eqlIgnoreCase(action, "forget")) {
         const needle = tools.getStr(parsed.value, "needle") orelse
-            return .{ .content = "error: forget needs \"needle\"", .is_error = true };
+            return errMsg(ctx.alloc, "error: forget needs \"needle\"");
         const target = if (tools.getStr(parsed.value, "target")) |ts|
             (memory.parseTarget(ts) orelse .long_term)
         else
@@ -134,9 +132,9 @@ fn execute(t: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionCon
         _ = memory.scratchpadDone(io, paths, index) catch |e| {
             return fmtErr(ctx.alloc, "done failed (bad index?)", e);
         };
-        return .{ .content = "Scratchpad item marked done.", .is_error = false };
+        return okMsg(ctx.alloc, "Scratchpad item marked done.");
     }
-    return .{ .content = "error: action must be write|read|forget|done", .is_error = true };
+    return errMsg(ctx.alloc, "error: action must be write|read|forget|done");
 }
 
 fn stamp(io: std.Io, alloc: std.mem.Allocator) []u8 {
@@ -154,4 +152,15 @@ fn stamp(io: std.Io, alloc: std.mem.Allocator) []u8 {
 fn fmtErr(alloc: std.mem.Allocator, prefix: []const u8, e: anyerror) tools.ToolResult {
     const m = std.fmt.allocPrint(alloc, "error: {s} ({s})", .{ prefix, @errorName(e) }) catch "error";
     return .{ .content = m, .is_error = true };
+}
+
+/// Heap-copied statics: tool results move their content into a session
+/// message whose deinit frees it unconditionally — a static literal here
+/// crashed libmalloc ("pointer being freed was not allocated").
+fn okMsg(alloc: std.mem.Allocator, text: []const u8) tools.ToolResult {
+    return .{ .content = alloc.dupe(u8, text) catch &.{}, .is_error = false };
+}
+
+fn errMsg(alloc: std.mem.Allocator, text: []const u8) tools.ToolResult {
+    return .{ .content = alloc.dupe(u8, text) catch &.{}, .is_error = true };
 }

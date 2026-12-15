@@ -138,7 +138,7 @@ pub fn execute(tool: *const registry.Tool, args_json: []const u8, ctx: *registry
         };
         var stdin = child.stdin orelse {
             child.kill(io);
-            return .{ .content = "spawn: no stdin", .is_error = true };
+            return registry.err(ctx.alloc, "spawn: no stdin");
         };
         std.Io.File.writeStreamingAll(stdin, io, args_json) catch {};
         stdin.close(io);
@@ -154,7 +154,7 @@ pub fn execute(tool: *const registry.Tool, args_json: []const u8, ctx: *registry
         child.stdout = null;
         child.stderr = null;
         const term = child.wait(io) catch {
-            return .{ .content = "command tool: wait failed", .is_error = true };
+            return registry.err(ctx.alloc, "command tool: wait failed");
         };
         const code: i32 = switch (term) {
             .exited => |c| @intCast(c),
@@ -174,7 +174,7 @@ pub fn execute(tool: *const registry.Tool, args_json: []const u8, ctx: *registry
             .is_error = true,
         };
     }
-    return .{ .content = "command tool definition vanished", .is_error = true };
+    return registry.err(ctx.alloc, "command tool definition vanished");
 }
 
 // ---- tests ----

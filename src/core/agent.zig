@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const msg = @import("message.zig");
 const ai = @import("../ai/openai.zig");
 const aiprovider = @import("../ai/provider.zig");
+const stream_guard = @import("../ai/stream_guard.zig");
 const sse = @import("../ai/sse.zig");
 const events = @import("events.zig");
 const tools = @import("../tools/registry.zig");
@@ -2277,10 +2278,20 @@ pub const Session = struct {
             .reasoning = snap.model.reasoning,
             .supports_effort = snap.model.supports_reasoning_effort,
         };
+        // Evaluator with a SHORT watchdog: a stuck evaluator must not hold
+        // the whole goal loop for the full 5-minute provider idle timeout.
+        const saved_idle = stream_guard.idle_timeout_ms;
+        const saved_data = stream_guard.data_timeout_ms;
+        stream_guard.idle_timeout_ms = @min(saved_idle, 60_000);
+        stream_guard.data_timeout_ms = @min(saved_data, 60_000);
         aiprovider.streamDispatch(self.provider, snap.model.id, wire.items, "", false, .off, tinfo, 1024, &shim) catch {
+            stream_guard.idle_timeout_ms = saved_idle;
+            stream_guard.data_timeout_ms = saved_data;
             // Transient: goal stays set; the loop pauses until the next prompt.
             return self.goalKeep(g, "goal evaluator failed (transient) — goal stays set; next prompt resumes the loop");
         };
+        stream_guard.idle_timeout_ms = saved_idle;
+        stream_guard.data_timeout_ms = saved_data;
         const verdict = goal_mod.parseVerdict(arena, shim.text.items) orelse
             return self.goalKeep(g, "goal evaluator gave no verdict — goal stays set; next prompt resumes the loop");
 
@@ -3001,7 +3012,19 @@ pub const Session = struct {
 
             // Execute tools (parallel when several, results re-ordered by call id)
             const results = try self.alloc.alloc(tools.ToolResult, n_tool_calls);
-            defer self.alloc.free(results);
+            defer {
+                // Tool contract: content/image payloads are heap strings from
+                // ctx.alloc (= session alloc). The message took a COPY of the
+                // content, so the originals free here (the image payloads
+                // still MOVE into the message — see the block below).
+                for (results) |r| {
+                    // content: COPY went into the message → free the original.
+                    // image_data/image_mime: MOVED into the message (or freed
+                    // in the no-mime branch) → do NOT touch them here.
+                    if (r.content.len > 0) self.alloc.free(@constCast(r.content));
+                }
+                self.alloc.free(results);
+            }
             try self.executeToolsParallel(&assistant_msg, results);
             // Goal loop stall detection: this turn did real work.
             self.goal_turn_used_tools = true;
@@ -3035,12 +3058,19 @@ pub const Session = struct {
                         tr_msg.timestamp_ms = ss.nowMs(self.io);
                         const tc_id_copy = self.alloc.dupe(u8, tc.id) catch return error.OutOfMemory;
                         const tn_copy = self.alloc.dupe(u8, tc.name) catch null;
-                        // ToolResult.content ownership moves into the message;
-                        // freed by Message.deinit. (Static "" from OOM fallback
-                        // is a safe no-op free.)
+                        // ToolResult.content: COPY, never move. Tools return a
+                        // mix of heap strings (ctx.alloc) and static literals
+                        // ("todo list cleared", permission rejections, ...) —
+                        // Message.deinit frees unconditionally, so a moved
+                        // literal crashed libmalloc ("pointer being freed was
+                        // not allocated") on the first static return. The
+                        // heap strings the tools allocated free with their
+                        // own allocator at the end of this round (the ToolResult
+                        // array is freed below); this copy is what survives.
+                        const content_copy = self.alloc.dupe(u8, result.content) catch return error.OutOfMemory;
                         try tr_msg.blocks.append(.{ .tool_result = .{
                             .tool_call_id = tc_id_copy,
-                            .content = result.content,
+                            .content = content_copy,
                             .is_error = result.is_error,
                             .tool_name = tn_copy,
                             // pi createToolResultMessage: `durationMs` travels
@@ -3379,7 +3409,7 @@ pub const Session = struct {
         // down to read-only commands (pi-plan-mode semantics, native).
         if (self.plan_mode) {
             if (std.mem.eql(u8, name, "write") or std.mem.eql(u8, name, "edit") or std.mem.eql(u8, name, "powershell")) {
-                return .{ .content = "Plan mode active. Use /plan to enable write tools.", .is_error = true };
+                return .{ .content = self.alloc.dupe(u8, "Plan mode active. Use /plan to enable write tools.") catch "", .is_error = true };
             }
             if (std.mem.eql(u8, name, "bash")) {
                 // Extract the command from args for the filter.
@@ -3392,11 +3422,11 @@ pub const Session = struct {
                         const mutating = [_][]const u8{ "git commit", "git push", "git pull", "git merge", "git rebase", "git reset", "git cherry-pick", "git branch -D", "git branch -d", "git tag -d" };
                         for (mutating) |mg| {
                             if (std.mem.indexOf(u8, cmd, mg) != null) {
-                                return .{ .content = "Plan mode: mutating git commands are not allowed. Use /plan to exit plan mode.", .is_error = true };
+                                return .{ .content = self.alloc.dupe(u8, "Plan mode: mutating git commands are not allowed. Use /plan to exit plan mode.") catch "", .is_error = true };
                             }
                         }
                         if (!planModeBashAllowed(cmd)) {
-                            return .{ .content = "Plan mode: not a known-safe read-only command. Use /plan to exit plan mode.", .is_error = true };
+                            return .{ .content = self.alloc.dupe(u8, "Plan mode: not a known-safe read-only command. Use /plan to exit plan mode.") catch "", .is_error = true };
                         }
                     }
                 }
