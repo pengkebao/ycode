@@ -368,7 +368,7 @@ fn loadContextFileFromDir(alloc: std.mem.Allocator, io: std.Io, dir: []const u8,
 
 test "buildFromSnippetsNoContext skips context files (pi --no-context-files)" {
     const alloc = std.testing.allocator;
-    const sp = try buildFromSnippetsNoContext(alloc, &.{}, "/tmp/proj", null, null, null, null, null);
+    const sp = try buildFromSnippetsNoContext(alloc, &.{}, "/tmp/proj", null, null, null, null);
     defer alloc.free(sp);
     try std.testing.expect(std.mem.indexOf(u8, sp, "You are a coding assistant") != null);
     try std.testing.expect(std.mem.indexOf(u8, sp, "<cwd>\n/tmp/proj\n</cwd>") != null);

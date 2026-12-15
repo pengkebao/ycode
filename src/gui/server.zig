@@ -414,8 +414,9 @@ pub const GuiServer = struct {
                 const ns = std.Io.Timestamp.now(self.io, .real).nanoseconds;
                 self.boot_ms = @intCast(@divTrunc(ns, std.time.ns_per_ms));
             }
-            const body = try std.fmt.allocPrint(self.alloc, "{{\"ok\":true,\"version\":\"{s}\",\"commit\":\"{s}\",\"boot\":{d},\"remote\":{},\"tls\":{}}}", .{
-                build_version, build_commit, self.boot_ms, self.auth_cfg.remote, auth.requestIsTls(self.auth_cfg, areq),
+            const plan_json: []const u8 = if (self.rpc) |r| (if (r.session.plan_mode) "true" else "false") else "false";
+            const body = try std.fmt.allocPrint(self.alloc, "{{\"ok\":true,\"version\":\"{s}\",\"commit\":\"{s}\",\"boot\":{d},\"planMode\":{s},\"remote\":{},\"tls\":{}}}", .{
+                build_version, build_commit, self.boot_ms, plan_json, self.auth_cfg.remote, auth.requestIsTls(self.auth_cfg, areq),
             });
             defer self.alloc.free(body);
             try req.respond(body, .{ .extra_headers = &common_headers });

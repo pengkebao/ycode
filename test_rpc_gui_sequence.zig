@@ -105,7 +105,7 @@ fn initFixture(alloc: std.mem.Allocator) !*Fixture {
     f.registry = tools.Registry.init(alloc);
     try tools.registerAll(&f.registry);
     f.session = try agent.Session.init(alloc, io, &f.model, &f.registry, provider, "test");
-    f.cfg = config.Config{ .base_dir = @constCast(root), .models = .init(alloc) };
+    f.cfg = config.Config{ .base_dir = @constCast(root), .models = .init(alloc), .special_models = .init(alloc) };
     f.rpc = rpcmod.Rpc.init(alloc, io, &f.session, &f.cfg, f.sess_dir, root, std.Io.File.stdout());
     f.rpc.lock_pid = myPid();
     return f;

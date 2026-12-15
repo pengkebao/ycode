@@ -574,6 +574,7 @@ pub const TUI = struct {
         .{ .name = "/logout", .desc = "Remove provider authentication" },
         .{ .name = "/llama", .desc = "Manage llama.cpp router models" },
         .{ .name = "/new", .desc = "Start a new session" },
+        .{ .name = "/plan", .desc = "Toggle plan mode (read-only exploration)" },
         .{ .name = "/compact", .desc = "Manually compact the session context" },
         .{ .name = "/resume", .desc = "Resume another session" },
         .{ .name = "/reload", .desc = "Reload keybindings, extensions, skills, prompts, themes, and context files" },

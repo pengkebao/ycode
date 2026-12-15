@@ -542,6 +542,10 @@ export class Renderer {
     this.el.conn.textContent = s.connected ? '已连接' : '连接中…';
     this.el.conn.dataset.state = s.connected ? 'ok' : 'connecting';
     this.el.sessionTitle.textContent = s.session?.name || (s.messages.find((m) => m.kind === 'user')?.text || '').slice(0, 30) || '新会话';
+    // TUI footer "· planning" parity: a small badge next to the title while
+    // native plan mode is on (get_state.planMode; toggled by sending /plan).
+    const planBadge = this.doc.getElementById('plan-badge');
+    if (planBadge) planBadge.hidden = !s.planMode;
     // Show the real project path (not the encoded --dir-- name).
     // Session path looks like "--Users-pengkebao-Projects-rpi-zig--/2026-....jsonl".
     // Match the encoded dir against state.projects to find the real cwd.

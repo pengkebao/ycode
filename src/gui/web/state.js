@@ -35,6 +35,7 @@ export const initialState = () => ({
   models: [],              // [{provider, id}]
   thinkingLevels: [],
   commands: [],            // [{name, desc}]
+  planMode: false,         // native plan mode (get_state.planMode / prompt /plan)
   lock: null,              // {holder:{frontend,pid}} when read-only
   zeroModel: false,
   banner: null,            // cleartext / remote notice text
@@ -617,6 +618,7 @@ function applyResponse(state, ev) {
         state.model = data.modelRef || data.model || '';
         state.thinking = data.thinkingLevel || 'off';
         state.approvalEnabled = !!data.approvalEnabled;
+        state.planMode = !!data.planMode;
         state.zeroModel = !data.model;
         state.theme = data.theme || null; // null → keep built-in CSS defaults
         // get_state describes the tab that ISSUED it (rtag). Record THAT
@@ -660,6 +662,15 @@ function applyResponse(state, ev) {
       return;
     case 'set_approval':
       state.approvalEnabled = !!data?.approvalEnabled;
+      return;
+    case 'prompt':
+      // /plan toggle answered inline by the backend (never reaches the
+      // model): apply the returned state immediately and echo a system row.
+      if (data && typeof data.planMode === 'boolean') {
+        state.planMode = data.planMode;
+        if (data.note) appendSystem(state, data.note);
+        state.syncViewBusy();
+      }
       return;
     case 'compact':
       state.tabCompacting[rtag] = false;

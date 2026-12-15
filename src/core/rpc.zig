@@ -1510,6 +1510,31 @@ pub const Rpc = struct {
             self.fail(job.id, "prompt", "missing \"message\"") catch {};
             return;
         };
+        // `/plan` (TUI parity): the GUI has no slash layer — the browser
+        // posts raw text — so prompt is the only entry point. Toggle the
+        // native plan mode (read-only tools + planning directive) and
+        // persist it as a session entry exactly like the TUI does, so a
+        // resume restores it. Answered inline; never sent to the model.
+        {
+            const trimmed = std.mem.trim(u8, text_in, " \t\r\n");
+            if (std.mem.eql(u8, trimmed, "/plan")) {
+                const on = !self.session.plan_mode;
+                self.session.setPlanMode(on);
+                if (self.session.store) |st| {
+                    const d = std.fmt.allocPrint(self.alloc, "{{\"active\":{s}}}", .{if (on) "true" else "false"}) catch null;
+                    if (d) |dd| {
+                        defer self.alloc.free(dd);
+                        st.appendCustomEntry("plan-mode", dd) catch {};
+                    }
+                }
+                const data = if (on)
+                    "{\"planMode\":true,\"note\":\"Plan mode enabled - writes blocked\"}"
+                else
+                    "{\"planMode\":false,\"note\":\"Plan mode disabled - writes enabled\"}";
+                self.okData(job.id, "prompt", data) catch {};
+                return;
+            }
+        }
         // `/skill:name [args]` (pi _expandSkillCommand): force-load a skill by
         // wrapping its SKILL.md body in a <skill> block. The GUI has no slash
         // layer — the browser posts the raw text — so this is the only place
@@ -1823,6 +1848,11 @@ pub const Rpc = struct {
         try o.appendSlice("\",\"followUpMode\":\"");
         try o.appendSlice(if (s.follow_up_mode_all) "all" else "one-at-a-time");
         try o.append('"');
+        // Native plan mode (TUI footer "· planning" parity): the web client
+        // shows a title badge and greys nothing — the write-tool gate lives
+        // in the agent itself.
+        try o.appendSlice(",\"planMode\":");
+        try o.appendSlice(if (s.plan_mode) "true" else "false");
         if (s.store) |st| {
             try o.appendSlice(",\"sessionFile\":");
             try escape(&o, st.path);
@@ -2962,6 +2992,10 @@ pub const Rpc = struct {
             "share", "reload", "skill", "mcp", "trust", "login", "logout",
             "scoped-models", "hotkeys", "changelog",
         };
+        // Only commands the BACKEND actually intercepts belong in the web
+        // palette (/model etc. are toolbar buttons — typing "/model" would
+        // reach the model as plain text). /plan is handled in cmdPrompt.
+        // (Appended with a desc; the builtins loop emits bare names.)
         var o = std.array_list.Managed(u8).init(self.alloc);
         defer o.deinit();
         try o.appendSlice("{\"commands\":[");
@@ -2971,6 +3005,7 @@ pub const Rpc = struct {
             try o.appendSlice(c);
             try o.appendSlice("\"}");
         }
+        try o.appendSlice(",{\"name\":\"/plan\",\"desc\":\"Toggle plan mode (read-only exploration)\"}");
         // Discovered skills as `/skill:<name>` (pi lists skills among the
         // slash commands). The GUI has no slash layer, so this is how the web
         // client learns which skills exist — `prompt` expands `/skill:name`.

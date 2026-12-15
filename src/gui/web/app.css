@@ -185,6 +185,11 @@ button, select, textarea, input { font: inherit; color: inherit; }
   border-bottom: 1px solid var(--line); font-family: var(--mono); font-size: 13px; color: var(--muted);
 }
 .session-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+/* TUI footer "· planning" parity: native plan mode indicator */
+.plan-badge {
+  flex: none; font-size: 11px; padding: 1px 8px; border-radius: 999px;
+  color: var(--accent); border: 1px solid var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
 .spacer { flex: 1; }
 
 /* theme picker: a small anchor around ◐ with its dropdown, like the

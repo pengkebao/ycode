@@ -393,6 +393,17 @@ async function send(text, queueMode) {
   // Note: NOT guarded by state.streaming — a prompt that fails after its
   // agent_start already ran must still surface its error.
   if ((!text.trim() && !state.attachments.length) || state.lock || state.zeroModel) return;
+  // /plan (TUI parity): answered by the backend without a model round-trip
+  // (cmdPrompt intercepts it). Must bypass the streaming→steer branch below,
+  // otherwise typing /plan mid-turn would queue the literal text into the
+  // model's next request instead of toggling the mode.
+  if (text.trim() === '/plan') {
+    appendUser(state, text, []);
+    paint();
+    const r = await rpc('prompt', { message: '/plan' });
+    if (!r.success) { appendError(state, r.error || '切换失败', text); paint(); }
+    return;
+  }
   requestNotifPermission(); // US-005: first send is a user gesture → ask once
   // pi TUI: enter while streaming queues a STEER (injected before the next
   // LLM request of the running turn); alt+enter queues a FOLLOW-UP (a new
@@ -802,9 +813,20 @@ function paletteOpen() { return !palette.hidden; }
 // user can append args; the server expands it on send (Rpc cmdPrompt).
 function showSlash(q) {
   const ql = q.toLowerCase();
+  // All backend commands (get_commands), not just skills: /plan is
+  // intercepted by the server (cmdPrompt) and needs the palette too.
+  // Toolbar-covered commands (model/thinking/settings/…) are still listed
+  // but sending one would reach the model as plain text — same limitation
+  // as before; /plan is the one that must work end to end.
   const items = state.commands
     .map((c) => ({ name: c.name, desc: c.desc || '' }))
-    .filter((c) => c.name.startsWith('/skill:') && (!ql || c.name.slice(1).toLowerCase().startsWith(ql) || c.name.toLowerCase().includes(ql)));
+    .filter((c) => (!ql || c.name.slice(1).toLowerCase().startsWith(ql) || c.name.toLowerCase().includes(ql)));
+  // /plan first (the only locally-executed one), then skills by name.
+  items.sort((a, b) => {
+    const pa = a.name === '/plan' ? 0 : a.name.startsWith('/skill:') ? 2 : 1;
+    const pb = b.name === '/plan' ? 0 : b.name.startsWith('/skill:') ? 2 : 1;
+    return pa !== pb ? pa - pb : a.name.localeCompare(b.name);
+  });
   if (!items.length) { hidePalette(); return; }
   paletteMode = 'slash';
   paletteIdx = 0;
