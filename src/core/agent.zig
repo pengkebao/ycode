@@ -1647,6 +1647,27 @@ pub const Session = struct {
     /// --mode json: write one structured event line to stdout (pi
     /// AgentSessionEvent / assistantMessageEvent shapes). Best-effort:
     /// output errors are ignored (broken pipe exits via SIGPIPE/EPIPE).
+    /// memory_tool refresh callback: replace the <memory> block in the
+    /// system prompt (or drop a stale one when the block is empty). The
+    /// prompt is rebuilt around the SAME base text (the pre-memory prompt
+    /// captured at session setup).
+    pub fn rebuildMemoryBlock(self: *Session, block: []const u8) void {
+        // The base is the current prompt minus any existing <memory> block.
+        const cur = self.context.system_prompt;
+        var base: []const u8 = cur;
+        if (std.mem.lastIndexOf(u8, cur, "\n\n<memory>")) |idx| {
+            base = cur[0..idx];
+        }
+        if (block.len == 0) {
+            if (base.len == cur.len) return; // nothing to drop
+            self.setSystemPrompt(base) catch {};
+            return;
+        }
+        const joined = std.fmt.allocPrint(self.alloc, "{s}\n\n{s}", .{ base, block }) catch return;
+        defer self.alloc.free(joined);
+        self.setSystemPrompt(joined) catch {};
+    }
+
     /// One system-note event (frontend status line; the GUI shows it as a
     /// system row). Used by the goal loop outside a turn.
     pub fn noteJson(self: *Session, kind: []const u8, text: []const u8) void {

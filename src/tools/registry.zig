@@ -15,6 +15,7 @@ const shell = @import("shell.zig");
 const web = @import("web.zig");
 const todo = @import("todo.zig");
 const subagent = @import("subagent.zig");
+const memory_tool = @import("memory_tool.zig");
 const truncate = @import("truncate.zig");
 const match = @import("match.zig");
 const edit_diff = @import("edit_diff.zig");
@@ -1444,6 +1445,10 @@ pub fn registerAll(registry: *Registry) !void {
     // described with the discovered names at install time (main.zig), and
     // the tool explains how to define agents when none exist.
     try subagent.register(registry);
+    // Native memory (pi-memory subset): MEMORY.md/scratchpad/daily + the
+    // <memory> system block. Registered always; no-op paths explain
+    // themselves when the memory dir is missing.
+    try memory_tool.register(registry);
     // E6: a dedicated `powershell` tool, Windows only (pi's powershell.js).
     // On other hosts the `bash` tool already falls back to PowerShell on
     // Windows, and pi itself refuses to expose `powershell` off-Windows.

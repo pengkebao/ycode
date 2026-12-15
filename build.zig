@@ -242,6 +242,14 @@ pub fn build(b: *std.Build) void {
     const test_goal_step = b.step("test:goal", "Run the goal loop tests");
     test_goal_step.dependOn(&b.addRunArtifact(goal_tests).step);
 
+    // memory: MEMORY.md/scratchpad/daily + context block.
+    const memory_tests = b.addTest(.{
+        .name = "memory",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/core/memory.zig"), .target = target }),
+    });
+    const test_memory_step = b.step("test:memory", "Run the memory tests");
+    test_memory_step.dependOn(&b.addRunArtifact(memory_tests).step);
+
     const sse_tests = b.addTest(.{
         .name = "sse",
         .root_module = b.createModule(.{ .root_source_file = b.path("src/ai/sse.zig"), .target = target }),

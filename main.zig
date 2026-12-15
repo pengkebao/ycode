@@ -9,6 +9,8 @@ const platform = @import("src/platform.zig");
 const config = @import("src/core/config.zig");
 const agent = @import("src/core/agent.zig");
 const subagents_mod = @import("src/core/subagents.zig");
+const memory_mod = @import("src/core/memory.zig");
+const memory_tool = @import("src/tools/memory_tool.zig");
 const subagent_tool = @import("src/tools/subagent.zig");
 const ai = @import("src/ai/openai.zig");
 const aiprovider = @import("src/ai/provider.zig");
@@ -2263,6 +2265,28 @@ pub fn main(init: std.process.Init) !void {
     {
         const subagent_defs = subagents_mod.discover(alloc, io, cfg.base_dir, cwd_abs);
         subagent_tool.install(&session, subagent_defs, &cfg);
+    }
+
+    // Native memory (pi-memory subset): install paths + inject the
+    // <memory> block into the system prompt (KV-cache-stable: built once
+    // here; long-term writes mark dirty → rebuild before the next turn).
+    {
+        memory_tool.install(cfg.base_dir, alloc, io, &session, struct {
+            fn rebuild(session_ptr: *anyopaque, block: []const u8) void {
+                const s: *agent.Session = @alignCast(@ptrCast(session_ptr));
+                s.rebuildMemoryBlock(block);
+            }
+        }.rebuild);
+        var mem_paths = memory_mod.Paths.init(alloc, cfg.base_dir) catch null;
+        if (mem_paths) |*mp| {
+            defer mp.deinit();
+            if (memory_mod.contextBlock(alloc, io, mp)) |block| {
+                defer alloc.free(block);
+                const with_mem = try std.fmt.allocPrint(alloc, "{s}\n\n{s}", .{ session.context.system_prompt, block });
+                session.setSystemPrompt(with_mem) catch {};
+                alloc.free(with_mem);
+            }
+        }
     }
 
     // Session store (B)

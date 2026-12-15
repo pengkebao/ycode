@@ -13,7 +13,7 @@
 const std = @import("std");
 const match = @import("match.zig");
 
-pub const DEFAULT_TOOL_NAMES = [_][]const u8{ "read", "bash", "edit", "write", "todo", "web_search", "fetch_content", "subagent" };
+pub const DEFAULT_TOOL_NAMES = [_][]const u8{ "read", "bash", "edit", "write", "todo", "web_search", "fetch_content", "subagent", "memory" };
 
 pub const Error = error{OutOfMemory};
 
