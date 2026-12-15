@@ -807,6 +807,17 @@ pub fn parsePlanModeActive(alloc: std.mem.Allocator, line: []const u8) ?bool {
     };
 }
 
+/// {"type":"custom","customType":"goal","data":{...}} → the raw data JSON
+/// (owned; "null" literal for a cleared goal). null when the shape doesn't
+/// match.
+pub fn parseGoalData(alloc: std.mem.Allocator, line: []const u8) ?[]u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, line, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const data = parsed.value.object.get("data") orelse return null;
+    return std.json.Stringify.valueAlloc(alloc, data, .{}) catch null;
+}
+
 pub const ReplayItem = union(enum) {
     message: msg.Message,
     compaction: CompactionInfo,
@@ -816,6 +827,9 @@ pub const ReplayItem = union(enum) {
     /// Plan-mode toggle (native /plan): {"active":bool}. Replayed so the
     /// mode survives resume, exactly like pi-code's plan-mode entry.
     plan_mode: bool,
+    /// Native /goal state: the LAST goal entry on the branch wins ("null"
+    /// clears — an achieved/cleared goal is not restored, pi parity).
+    goal: []u8, // owned raw data JSON
 
     pub fn deinit(self: ReplayItem, alloc: std.mem.Allocator) void {
         switch (self) {
@@ -823,6 +837,7 @@ pub const ReplayItem = union(enum) {
             .compaction => {},
             .error_text => |t| alloc.free(t),
             .plan_mode => {},
+            .goal => |d| alloc.free(d),
         }
     }
 };
@@ -2014,6 +2029,10 @@ pub const Store = struct {
                         if (std.mem.eql(u8, ct, "plan-mode")) {
                             if (parsePlanModeActive(alloc, e.line)) |active| {
                                 try out.append(.{ .plan_mode = active });
+                            }
+                        } else if (std.mem.eql(u8, ct, "goal")) {
+                            if (parseGoalData(alloc, e.line)) |d| {
+                                try out.append(.{ .goal = d });
                             }
                         }
                     }

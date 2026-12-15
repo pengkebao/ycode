@@ -234,6 +234,14 @@ pub fn build(b: *std.Build) void {
     const test_subagent_step = b.step("test:subagents", "Run the subagent definition tests");
     test_subagent_step.dependOn(&b.addRunArtifact(subagent_tests).step);
 
+    // goal loop: /goal condition, evaluator prompts, verdict parsing.
+    const goal_tests = b.addTest(.{
+        .name = "goal",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/core/goal.zig"), .target = target }),
+    });
+    const test_goal_step = b.step("test:goal", "Run the goal loop tests");
+    test_goal_step.dependOn(&b.addRunArtifact(goal_tests).step);
+
     const sse_tests = b.addTest(.{
         .name = "sse",
         .root_module = b.createModule(.{ .root_source_file = b.path("src/ai/sse.zig"), .target = target }),

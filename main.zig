@@ -2516,12 +2516,65 @@ pub fn main(init: std.process.Init) !void {
         } else {
         var run_failed = false;
         if (prompt) |p| {
-            session.runPromptWithImages(p, image_attachments.items) catch |e| {
-                run_failed = (e != error.Aborted);
-                if (run_failed) {
-                    std.debug.print("[error: {s}]\n", .{@errorName(e)});
+            // Headless slash commands (pi: print mode supports them): /goal
+            // set/show/clear and /plan toggle are answered locally — they
+            // never reach the model. /goal set kicks off its kickoff turn.
+            var turn_text: ?[]const u8 = p;
+            var turn_owned: ?[]u8 = null;
+            defer if (turn_owned) |t| alloc.free(t);
+            const p_trim = std.mem.trim(u8, p, " \t");
+            if (std.mem.eql(u8, p_trim, "/plan")) {
+                const on = !session.plan_mode;
+                session.setPlanMode(on);
+                if (session.store) |st| {
+                    const d = std.fmt.allocPrint(alloc, "{{\"active\":{s}}}", .{if (on) "true" else "false"}) catch null;
+                    if (d) |dd| {
+                        defer alloc.free(dd);
+                        st.appendCustomEntry("plan-mode", dd) catch {};
+                    }
                 }
-            };
+                std.debug.print("[plan] {s}\n", .{if (on) "enabled - writes blocked" else "disabled - writes enabled"});
+                turn_text = null;
+            } else if (std.mem.eql(u8, p_trim, "/goal") or std.mem.startsWith(u8, p_trim, "/goal ")) {
+                const g_arg = if (p_trim.len > 5) std.mem.trim(u8, p_trim[5..], " \t") else "";
+                if (session.goalCommand(g_arg)) |res| {
+                    std.debug.print("[goal] {s}\n", .{res.note});
+                    alloc.free(res.note);
+                    turn_owned = res.kickoff;
+                    turn_text = res.kickoff;
+                } else |_| {
+                    std.debug.print("[goal] out of memory\n", .{});
+                    turn_text = null;
+                }
+            }
+            if (turn_text) |tp| {
+                session.runPromptWithImages(tp, image_attachments.items) catch |e| {
+                    run_failed = (e != error.Aborted);
+                    if (run_failed) std.debug.print("[error: {s}]\n", .{@errorName(e)});
+                };
+            }
+            // Goal loop (pi: headless holds the process open until the goal
+            // resolves or pauses): same driver as the RPC prompt path.
+            if (!run_failed) {
+                var goal_safety: u32 = 0;
+                while (session.goal != null and goal_safety < 16) : (goal_safety += 1) {
+                    const outcome = session.evaluateGoal();
+                    switch (outcome) {
+                        .keep => |note| {
+                            if (note.len > 0) std.debug.print("[goal] {s}\n", .{note});
+                            break;
+                        },
+                        .resolved => |note| {
+                            std.debug.print("[goal] {s}\n", .{note});
+                            break;
+                        },
+                        .continue_turn => |gp| {
+                            defer alloc.free(gp);
+                            session.runPrompt(gp) catch break;
+                        },
+                    }
+                }
+            }
         }
         if (mode_json) {
             session.json_sink = null;

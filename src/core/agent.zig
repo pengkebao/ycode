@@ -10,6 +10,7 @@ const events = @import("events.zig");
 const tools = @import("../tools/registry.zig");
 const todo_tool = @import("../tools/todo.zig");
 const config = @import("config.zig");
+const goal_mod = @import("goal.zig");
 const ss = @import("session_store.zig");
 const compact = @import("compaction.zig");
 const platform = @import("../platform.zig");
@@ -569,6 +570,36 @@ const WarmShim = struct {
     }
 };
 
+/// Minimal shim for the goal evaluator's one-off completion: collects the
+/// text; isAborted reads the session's abort flag (Esc during evaluation).
+const EvalShim = struct {
+    text: std.array_list.Managed(u8),
+    // Providers read these three (hasStreamedOutput); the evaluator output
+    // lands in `text` only, so they stay empty.
+    stream_text: std.array_list.Managed(u8),
+    stream_thinking: std.array_list.Managed(u8),
+    stream_tools: std.array_list.Managed(msg.ToolCall),
+    session: *Session,
+
+    pub fn isAborted(self: *EvalShim) bool {
+        return self.session.isAborted();
+    }
+    pub fn resetStream(self: *EvalShim) void {
+        _ = self;
+    }
+    pub fn emit(self: *EvalShim, kind: OutputKind, text: []const u8) void {
+        _ = self;
+        _ = kind;
+        _ = text;
+    }
+    pub fn onStreamEvent(self: *EvalShim, event: ai.StreamEvent) void {
+        switch (event) {
+            .text_delta => |t| self.text.appendSlice(t) catch {},
+            else => {},
+        }
+    }
+};
+
 /// Codemode mode "only": hide every active direct tool from the LLM request
 /// except the codemode tool itself. The `<codemode>` section is then the only
 /// place those tools are named (pi prepareCodemodeLoadout hiddenDeclarations).
@@ -800,6 +831,14 @@ pub const Session = struct {
     /// Max auto-retries per round (pi settings.retry.maxRetries default 3).
     /// Agent-layer retry policy (pi settings.retry). Defaults = pi's.
     retry_cfg: config.RetrySettings = .{},
+    /// /goal active state (native goal loop). null = no goal. The TUI and
+    /// RPC prompt paths call evaluateGoal() after each settled turn; the
+    /// goal persists as a session custom entry ("goal") and resumes with
+    /// the session (counters/timer reset).
+    goal: ?goal_mod.Goal = null,
+    /// Turn engine read by the goal loop: last turn used any tool (stall
+    /// detection feeds goal.stalled). Set by runPrompt's round loop.
+    goal_turn_used_tools: bool = false,
     /// Plan mode (Claude Code /plan): read-only exploration. Restricts the
     /// wire tools to the read-only set, appends the planning directive to the
     /// system prompt, and gates mutating tool calls. Persisted as a session
@@ -1608,6 +1647,16 @@ pub const Session = struct {
     /// --mode json: write one structured event line to stdout (pi
     /// AgentSessionEvent / assistantMessageEvent shapes). Best-effort:
     /// output errors are ignored (broken pipe exits via SIGPIPE/EPIPE).
+    /// One system-note event (frontend status line; the GUI shows it as a
+    /// system row). Used by the goal loop outside a turn.
+    pub fn noteJson(self: *Session, kind: []const u8, text: []const u8) void {
+        const esc = self.jsonEscaped(text) catch return;
+        defer self.alloc.free(esc);
+        const ek = self.jsonEscaped(kind) catch return;
+        defer self.alloc.free(ek);
+        self.jsonEvent("{{\"type\":\"system_note\",\"kind\":\"{s}\",\"text\":\"{s}\"}}", .{ ek, esc });
+    }
+
     fn jsonEvent(self: *Session, comptime fmt: []const u8, args: anytype) void {
         if (self.json_sink) |sink| {
             const line = std.fmt.allocPrint(self.alloc, fmt, args) catch return;
@@ -2099,6 +2148,179 @@ pub const Session = struct {
         }
     }
 
+    /// /goal: set / show / clear (pi-code goal.ts command semantics). The
+    /// return text is what the frontend prints; `kickoff` is non-null when
+    /// a turn should start with it (the caller runs it like a prompt).
+    pub const GoalCommandResult = struct {
+        note: []u8, // owned by session alloc; caller frees
+        kickoff: ?[]u8 = null, // owned; caller frees
+    };
+
+    pub fn goalCommand(self: *Session, arg: []const u8) !GoalCommandResult {
+        const action = goal_mod.classifyCommand(arg);
+        switch (action) {
+            .show => {
+                if (self.goal) |*g| {
+                    const note = try std.fmt.allocPrint(self.alloc, "◎ goal: {s} (turns continued: {d}{s})", .{ g.condition, g.turns, if (g.paused) ", PAUSED — next prompt resumes" else "" });
+                    return .{ .note = note };
+                }
+                return .{ .note = try self.alloc.dupe(u8, "No goal set. /goal <condition> to set one; /goal clear to remove.") };
+            },
+            .clear => {
+                if (self.goal) |*g| {
+                    const note = try std.fmt.allocPrint(self.alloc, "◎ goal cleared: {s}", .{g.condition});
+                    g.deinit(self.alloc);
+                    self.goal = null;
+                    if (self.store) |st| st.appendCustomEntry("goal", "null") catch {};
+                    return .{ .note = note };
+                }
+                return .{ .note = try self.alloc.dupe(u8, "No goal set.") };
+            },
+            .invalid => {
+                return .{ .note = try std.fmt.allocPrint(self.alloc, "Goal condition too long (max {d} chars).", .{goal_mod.CONDITION_MAX_CHARS}) };
+            },
+            .set => {
+                // Replace any existing goal.
+                if (self.goal) |*g| g.deinit(self.alloc);
+                self.goal = .{
+                    .condition = try self.alloc.dupe(u8, std.mem.trim(u8, arg, " \t")),
+                    .turns = 0,
+                    .started_ms = ss.nowMs(self.io),
+                };
+                if (self.store) |st| {
+                    const j = self.goal.?.toJson(self.alloc) catch null;
+                    if (j) |jj| {
+                        defer self.alloc.free(jj);
+                        st.appendCustomEntry("goal", jj) catch {};
+                    }
+                }
+                const kickoff = try goal_mod.kickoffPrompt(self.alloc, self.goal.?.condition);
+                const note = try std.fmt.allocPrint(self.alloc, "◎ goal set: {s}", .{self.goal.?.condition});
+                return .{ .note = note, .kickoff = kickoff };
+            },
+        }
+    }
+
+    /// The goal loop's core: run the evaluator against the transcript and
+    /// return the next action. Called by the frontend after every settled
+    /// (non-aborted, non-errored) turn while a goal is set and not paused.
+    pub const GoalEvalOutcome = union(enum) {
+        /// Continue the loop: the caller runs this prompt as the next turn.
+        continue_turn: []u8, // owned prompt (session alloc)
+        /// Condition met / impossible / stalled — the goal is resolved.
+        resolved: []const u8, // owned status note (or a static fallback)
+        /// Evaluator error or paused: leave the goal as-is, stop the loop.
+        keep: []const u8,
+    };
+
+    pub fn evaluateGoal(self: *Session) GoalEvalOutcome {
+        const g = &(self.goal orelse return .{ .keep = "" });
+        // Stall guard: BLOCK_CAP consecutive not-met verdicts on turns that
+        // used no tools pause the loop (Claude stop-hook block cap).
+        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        // Build the evaluator request. One completion, no tools, low
+        // thinking: the condition must be provable from transcript output.
+        const transcript = goal_mod.renderTranscript(arena, self.context.messages.items, goal_mod.TRANSCRIPT_BUDGET_CHARS);
+        const eval_msgs = goal_mod.buildEvaluatorMessages(arena, transcript, g.condition) catch
+            return self.goalKeep(g, "goal evaluator: out of memory");
+        var wire = std.array_list.Managed(ai.OpenAiProvider.ChatMessage).init(arena);
+        for (eval_msgs) |em| {
+            const blocks = arena.alloc(msg.ContentBlock, 1) catch return self.goalKeep(g, "goal evaluator: out of memory");
+            blocks[0] = .{ .text = em.text };
+            wire.append(.{ .role = em.role, .blocks = blocks }) catch return self.goalKeep(g, "goal evaluator: out of memory");
+        }
+
+        var shim = EvalShim{
+            .text = .init(arena),
+            .stream_text = .init(arena),
+            .stream_thinking = .init(arena),
+            .stream_tools = .init(arena),
+            .session = self,
+        };
+        const snap = self.modelSnapshot();
+        const tinfo = ai.OpenAiProvider.ThinkingInfo{
+            .format = snap.model.thinking_format,
+            .map = &snap.model.thinking_level_map,
+            .reasoning = snap.model.reasoning,
+            .supports_effort = snap.model.supports_reasoning_effort,
+        };
+        aiprovider.streamDispatch(self.provider, snap.model.id, wire.items, "", false, .off, tinfo, 1024, &shim) catch {
+            // Transient: goal stays set; the loop pauses until the next prompt.
+            return self.goalKeep(g, "goal evaluator failed (transient) — goal stays set; next prompt resumes the loop");
+        };
+        const verdict = goal_mod.parseVerdict(arena, shim.text.items) orelse
+            return self.goalKeep(g, "goal evaluator gave no verdict — goal stays set; next prompt resumes the loop");
+
+        if (verdict.ok) {
+            const note = std.fmt.allocPrint(self.alloc, "◎ goal achieved after {d} continued turn(s): {s}", .{ g.turns, verdict.reason }) catch "◎ goal achieved";
+            self.clearGoal();
+            return .{ .resolved = note };
+        }
+        if (verdict.impossible) {
+            const note = std.fmt.allocPrint(self.alloc, "◎ goal impossible, cleared: {s}", .{verdict.reason}) catch "◎ goal impossible, cleared";
+            self.clearGoal();
+            return .{ .resolved = note };
+        }
+        // Not met.
+        if (!self.goal_turn_used_tools) {
+            g.stalled += 1;
+            if (g.stalled >= goal_mod.BLOCK_CAP) {
+                g.paused = true;
+                self.persistGoal();
+                const note = std.fmt.allocPrint(self.alloc, "◎ goal paused: {d} turns without progress toward \"{s}\". Next prompt resumes the loop.", .{ goal_mod.BLOCK_CAP, g.condition }) catch "◎ goal paused";
+                return .{ .resolved = note };
+            }
+        } else {
+            g.stalled = 0;
+        }
+        g.turns += 1;
+        self.persistGoal();
+        const prompt = goal_mod.continuePrompt(self.alloc, verdict.reason) catch
+            return self.goalKeep(g, "out of memory");
+        return .{ .continue_turn = prompt };
+    }
+
+    fn goalKeep(self: *Session, g: *goal_mod.Goal, note_text: []const u8) GoalEvalOutcome {
+        _ = g;
+        const note = self.alloc.dupe(u8, note_text) catch "goal loop paused";
+        return .{ .keep = note };
+    }
+
+    fn clearGoal(self: *Session) void {
+        if (self.goal) |*g| g.deinit(self.alloc);
+        self.goal = null;
+        if (self.store) |st| st.appendCustomEntry("goal", "null") catch {};
+    }
+
+    fn persistGoal(self: *Session) void {
+        if (self.store) |st| {
+            const j = (self.goal orelse return).toJson(self.alloc) catch return;
+            defer self.alloc.free(j);
+            st.appendCustomEntry("goal", j) catch {};
+        }
+    }
+
+    /// Restore the goal from a replayed custom entry (resume); counters and
+    /// the timer reset (pi: the restored goal starts fresh). "null" clears.
+    pub fn restoreGoalFromJson(self: *Session, data: []const u8) void {
+        if (std.mem.eql(u8, std.mem.trim(u8, data, " \t"), "null")) {
+            if (self.goal) |*g| g.deinit(self.alloc);
+            self.goal = null;
+            return;
+        }
+        if (self.goal) |*g| g.deinit(self.alloc);
+        self.goal = goal_mod.Goal.fromJson(self.alloc, data);
+        if (self.goal) |*g| {
+            g.turns = 0;
+            g.stalled = 0;
+            g.paused = false;
+            g.started_ms = ss.nowMs(self.io);
+        }
+    }
+
     /// Is `name` allowed by the override (true when no override is set)?
     pub fn toolAllowedByOverride(self: *Session, name: []const u8) bool {
         const o = self.active_tool_override orelse return true;
@@ -2212,6 +2434,7 @@ pub const Session = struct {
         // "nothing selected" (fresh install, no provider configured yet).
         if (self.model.id.len == 0) return error.NoModelSelected;
         self.clearAbort();
+        self.goal_turn_used_tools = false;
         self.turn_running.store(true, .release);
         self.turn_started_ms.store(ss.nowMs(self.io), .release);
         defer {
@@ -2644,6 +2867,8 @@ pub const Session = struct {
             const results = try self.alloc.alloc(tools.ToolResult, n_tool_calls);
             defer self.alloc.free(results);
             try self.executeToolsParallel(&assistant_msg, results);
+            // Goal loop stall detection: this turn did real work.
+            self.goal_turn_used_tools = true;
 
             // Todo persistence (pi-code parity): a todo tool call may have
             // mutated the list; flush the snapshot as one session entry.

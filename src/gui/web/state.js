@@ -289,6 +289,12 @@ export function reduce(state, ev) {
       if (state.tabs[0]) state.tabs[0].sessionId = ev.id;
       return;
 
+    case 'system_note':
+      // Backend status notes outside a turn (goal loop outcomes). Shown as
+      // a system row; kind is future-tagging only.
+      appendSystem(state, ev.text || '');
+      return;
+
     case 'agent_start':
       // This case only runs for the ACTIVE tab's engine (wrapped events for
       // other tabs are routed at the top of reduce, and the tagged branch

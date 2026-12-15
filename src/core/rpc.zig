@@ -1534,6 +1534,40 @@ pub const Rpc = struct {
                 self.okData(job.id, "prompt", data) catch {};
                 return;
             }
+            // /goal [condition|clear]: set/show/clear. A set returns the
+            // kickoff text as `kickoff` — the client sends it as the next
+            // prompt (the goal loop then rides every subsequent prompt's
+            // post-turn evaluation on the TUI; GUI drives it in cmdPrompt).
+            if (std.mem.startsWith(u8, trimmed, "/goal") and (trimmed.len == 5 or trimmed[5] == ' ' or trimmed[5] == '\t')) {
+                const g_arg = std.mem.trim(u8, if (trimmed.len > 5) trimmed[5..] else "", " \t");
+                const res = self.session.goalCommand(g_arg) catch {
+                    self.fail(job.id, "prompt", "goal: out of memory") catch {};
+                    return;
+                };
+                var o = std.array_list.Managed(u8).init(self.alloc);
+                defer o.deinit();
+                o.appendSlice("{\"goal\":") catch {};
+                if (self.session.goal) |*g| {
+                    const gj_opt: ?[]u8 = g.toJson(self.alloc) catch null;
+                    if (gj_opt) |gj| {
+                        defer self.alloc.free(gj);
+                        o.appendSlice(gj) catch {};
+                    } else o.appendSlice("null") catch {};
+                } else o.appendSlice("null") catch {};
+                o.appendSlice(",\"note\":") catch {};
+                escape(&o, res.note) catch {};
+                o.appendSlice(",\"kickoff\":") catch {};
+                if (res.kickoff) |kick| {
+                    escape(&o, kick) catch {};
+                    self.alloc.free(kick);
+                } else o.appendSlice("null") catch {};
+                o.appendSlice("}") catch {};
+                self.alloc.free(res.note);
+                const data = self.alloc.dupe(u8, o.items) catch "{}";
+                defer self.alloc.free(data);
+                self.okData(job.id, "prompt", data) catch {};
+                return;
+            }
         }
         // `/skill:name [args]` (pi _expandSkillCommand): force-load a skill by
         // wrapping its SKILL.md body in a <skill> block. The GUI has no slash
@@ -3005,7 +3039,8 @@ pub const Rpc = struct {
             try o.appendSlice(c);
             try o.appendSlice("\"}");
         }
-        try o.appendSlice(",{\"name\":\"/plan\",\"desc\":\"Toggle plan mode (read-only exploration)\"}");
+        try o.appendSlice(",{\"name\":\"/plan\",\"desc\":\"Toggle plan mode (read-only exploration)\",\"takesArg\":true}");
+        try o.appendSlice(",{\"name\":\"/goal\",\"desc\":\"Set a goal the session keeps working toward (/goal clear to stop)\",\"takesArg\":true}");
         // Discovered skills as `/skill:<name>` (pi lists skills among the
         // slash commands). The GUI has no slash layer, so this is how the web
         // client learns which skills exist — `prompt` expands `/skill:name`.

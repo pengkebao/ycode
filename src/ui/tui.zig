@@ -575,6 +575,7 @@ pub const TUI = struct {
         .{ .name = "/llama", .desc = "Manage llama.cpp router models" },
         .{ .name = "/new", .desc = "Start a new session" },
         .{ .name = "/plan", .desc = "Toggle plan mode (read-only exploration)" },
+        .{ .name = "/goal", .desc = "Set a goal the session keeps working toward (/goal clear to stop)", .takes_arg = true },
         .{ .name = "/compact", .desc = "Manually compact the session context" },
         .{ .name = "/resume", .desc = "Resume another session" },
         .{ .name = "/reload", .desc = "Reload keybindings, extensions, skills, prompts, themes, and context files" },
@@ -11034,6 +11035,14 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
                         self.ext_status = null;
                     }
                 },
+                .goal => |data| {
+                    // Restore the goal silently; counters/timer reset. The
+                    // loop resumes on the next settled turn.
+                    self.session.restoreGoalFromJson(data);
+                    if (self.session.goal != null) {
+                        self.note("◎ goal restored (resumes after this turn)", .{});
+                    }
+                },
                 .compaction => |ci| self.addCompactionBlock(ci),
                 .error_text => |txt| {
                     // Persisted turn failure: render like a live error line.
@@ -11804,6 +11813,55 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
         self.stopSpinner();
         self.loader.stop();
         self.redraw();
+        // Goal loop: only on a clean turn (pi: aborts/errors are not
+        // evaluated). This runs the kickoff turn's evaluation too.
+        if (run_err == null and !self.session.isAborted()) self.runGoalLoop();
+    }
+
+    /// The goal loop driver: evaluate, and while the verdict is not-met run
+    /// another turn with the evaluator's reason as guidance (pi goal.ts
+    /// agent_end path). Met/impossible/paused/error ends the loop.
+    fn runGoalLoop(self: *TUI) void {
+        var safety: u32 = 0;
+        while (self.session.goal != null and safety < 16) : (safety += 1) {
+            const outcome = self.session.evaluateGoal();
+            switch (outcome) {
+                .keep => |keep_note| {
+                    if (keep_note.len > 0) {
+                        defer self.alloc.free(keep_note);
+                        self.note("{s}", .{keep_note});
+                        self.redraw();
+                    }
+                    return;
+                },
+                .resolved => |res_note| {
+                    defer self.alloc.free(res_note);
+                    self.note("{s}", .{res_note});
+                    self.redraw();
+                    return;
+                },
+                .continue_turn => |prompt| {
+                    defer self.alloc.free(prompt);
+                    // Same ceremony as submitText minus the goal recursion:
+                    // run the continuation turn inline.
+                    self.addSubmittedMessage(prompt);
+                    self.loader.start();
+                    self.startSpinner();
+                    self.startWatch();
+                    self.redraw();
+                    const run_err: ?anyerror = if (self.session.runPrompt(prompt)) |_| null else |e| e;
+                    self.drainTurnEvents();
+                    if (run_err) |e| self.reportTurnError(e);
+                    self.drainTurnEvents();
+                    self.stopWatch();
+                    self.dropStreamTool();
+                    self.stopSpinner();
+                    self.loader.stop();
+                    self.redraw();
+                    if (run_err != null or self.session.isAborted()) return;
+                },
+            }
+        }
     }
 
     /// pi handleClipboardPaste (ctrl+v): clipboard image → temp file path
@@ -13080,6 +13138,29 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
                 self.ext_status = null;
             }
             self.redrawCached();
+            return false;
+        }
+
+        // /goal [condition|clear] — native goal loop (pi-code goal.ts). Set
+        // kicks off a turn with the kickoff directive; after every settled
+        // turn the evaluator rules met/not-met/impossible (submitText's
+        // loop drives it).
+        if (std.mem.eql(u8, word, "/goal")) {
+            const res = self.session.goalCommand(arg) catch {
+                self.note("goal: out of memory", .{});
+                self.redraw();
+                return false;
+            };
+            defer self.alloc.free(res.note);
+            self.note("{s}", .{res.note});
+            self.redraw();
+            if (res.kickoff) |kick| {
+                defer self.alloc.free(kick);
+                // Run the kickoff turn through the SAME path as a user
+                // prompt (spinner/watch/events); the goal loop continues
+                // in submitText after the turn settles.
+                self.submitText(kick);
+            }
             return false;
         }
 
