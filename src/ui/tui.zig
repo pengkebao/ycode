@@ -13174,7 +13174,8 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
                 return false;
             };
             defer self.alloc.free(res.note);
-            self.noteOwned(res.note);
+            // addMessage copies; free ONCE here (noteOwned would double-free).
+            self.note("{s}", .{res.note});
             self.redraw();
             return false;
         }
