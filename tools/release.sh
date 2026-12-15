@@ -40,10 +40,17 @@ if [ "$MODE" = "--install-local" ]; then
   # step, and the git-derived defaults (build.zig gitDescribe/gitShortSha)
   # run inside it — a plain `zig build` right after a commit reuses the
   # PREVIOUS configure result and bakes a stale sha into the binary.
-  # Same derivation build.zig uses: <next>-dev.<n>+<sha>.
+  # Same derivation build.zig uses: exactly on a release tag with a clean
+  # tree → the release itself; otherwise <next>-dev.<n>+<sha>.
   next_ver=$(sed -n 's/.*zpi  v\([0-9.]*\).*/\1/p' site/index.html | head -1)
-  desc_n=$(git describe --tags --long | cut -d- -f2)
-  local_ver="${next_ver:-0.0.0}-dev.${desc_n:-0}+$COMMIT"
+  ahead=$(git describe --tags --long 2>/dev/null || echo "")
+  desc_n=$(echo "$ahead" | cut -d- -f2)
+  dirty=$(git status --porcelain 2>/dev/null | head -1)
+  if [ -n "$next_ver" ] && [ "$desc_n" = "0" ] && [ -z "$dirty" ]; then
+    local_ver="$next_ver+$COMMIT"
+  else
+    local_ver="${next_ver:-0.0.0}-dev.${desc_n:-0}+$COMMIT"
+  fi
   zig build -Dversion="$local_ver" -Dcommit="$COMMIT" -Dbuild-date="$DATE"
   bin=$ROOT/zig-out/bin/zpi
   [ -x "$bin" ] || { echo "!! build failed — no $bin" >&2; exit 1; }
