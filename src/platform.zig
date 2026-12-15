@@ -343,3 +343,25 @@ const Windows = struct {
         return GetCurrentProcessId();
     }
 };
+
+/// ZPI_WEB_DEBUG: web tools print transport-level diagnostics to stderr.
+/// Module-level getenv snapshot (read once at startup; tool threads read it
+/// without locks).
+pub var web_debug: ?bool = null;
+
+pub fn webDebugFrom(environ: std.process.Environ) bool {
+    return webDebugImpl(environ);
+}
+
+pub fn webDebugImpl(environ: std.process.Environ) bool {
+    if (web_debug) |cached| return cached;
+    var result = false;
+    var map = std.process.Environ.createMap(environ, std.heap.page_allocator) catch {
+        web_debug = false;
+        return false;
+    };
+    defer map.deinit();
+    if (map.get("ZPI_WEB_DEBUG")) |_| result = true;
+    web_debug = result;
+    return result;
+}

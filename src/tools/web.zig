@@ -43,16 +43,68 @@ pub const GetResult = struct {
     content_type: []const u8, // slice into body's header storage; owned by `alloc`
 };
 
+/// Install http_proxy/https_proxy from the standard environment variables
+/// (HTTP_PROXY/HTTPS_PROXY/ALL_PROXY, pi applyHttpProxySettings parity).
+/// No-ops when no proxy var is set or parsing fails. std.http only consults
+/// these for CONNECT-style proxying; NO_PROXY is honored for the request
+/// host by the caller decision below (std has no per-host bypass, so we
+/// skip installation for loopback targets entirely — they never need a
+/// proxy and 127.0.0.1 in NO_PROXY is the universal default).
+/// Proxy state that must outlive the std.http.Client: initDefaultProxies
+/// copies the proxy host/port strings into `arena`, and the client's Proxy
+/// structs point into it. Deinit AFTER the client is done.
+const ProxyState = struct {
+    arena: std.heap.ArenaAllocator,
+    map: *std.process.Environ.Map,
+    client: *std.http.Client,
+
+    fn deinit(self: *ProxyState) void {
+        self.client.http_proxy = null;
+        self.client.https_proxy = null;
+        self.map.deinit();
+        self.arena.deinit();
+    }
+};
+
+/// Install http_proxy/https_proxy from the standard environment variables
+/// (HTTP_PROXY/HTTPS_PROXY/ALL_PROXY, pi applyHttpProxySettings parity).
+/// Leaves state untouched (callers then just deinit the empty arena) when
+/// no proxy var is set or parsing fails.
+fn installProxy(state: *ProxyState, environ: std.process.Environ) void {
+    const alloc = state.arena.allocator();
+    const map = alloc.create(std.process.Environ.Map) catch return;
+    map.* = std.process.Environ.createMap(environ, alloc) catch {
+        alloc.destroy(map);
+        return;
+    };
+    state.map = map;
+    state.client.initDefaultProxies(alloc, map) catch {};
+}
+
+/// True when the URL targets a loopback host — proxy must be bypassed (the
+/// llama.cpp local-server path and any local dev server live there, and
+/// NO_PROXY's universal `127.0.0.1,localhost` entries say the same).
+pub fn loopbackTarget(url: []const u8) bool {
+    const uri = std.Uri.parse(url) catch return true;
+    const host = uriHost(url, uri) orelse return true;
+    if (std.ascii.eqlIgnoreCase(host, "localhost") or std.ascii.eqlIgnoreCase(host, "127.0.0.1") or std.ascii.eqlIgnoreCase(host, "::1") or std.ascii.eqlIgnoreCase(host, "[::1]")) return true;
+    return false;
+}
+
+
 /// GET `url` (with a browser-ish UA) and return the whole body up to
 /// `max_bytes`. Watchdog-protected; every failure returns an error (the
 /// caller renders it).
-pub fn httpGet(alloc: std.mem.Allocator, io: std.Io, url: []const u8, max_bytes: usize) !GetResult {
+pub fn httpGet(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, url: []const u8, max_bytes: usize) !GetResult {
     if (!std.ascii.startsWithIgnoreCase(url, "http://") and !std.ascii.startsWithIgnoreCase(url, "https://"))
         return error.UnsupportedScheme;
     const uri = std.Uri.parse(url) catch return error.BadUrl;
 
     var client = std.http.Client{ .allocator = alloc, .io = io };
     defer client.deinit();
+    var proxy_state = ProxyState{ .arena = std.heap.ArenaAllocator.init(alloc), .map = undefined, .client = &client };
+    defer proxy_state.deinit();
+    if (!loopbackTarget(url)) installProxy(&proxy_state, environ);
 
     const Guard = stream_guard.Guard(*NoAbortSession);
     var guard: Guard = .{};
@@ -61,14 +113,19 @@ pub fn httpGet(alloc: std.mem.Allocator, io: std.Io, url: []const u8, max_bytes:
     defer guard.stop();
 
     var request = client.request(.GET, uri, .{
-        .headers = .{ .user_agent = .{ .override = "Mozilla/5.0 (compatible; zpi-web-tools)" } },
+        .headers = .{ .user_agent = .{ .override = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" } },
         .keep_alive = false,
     }) catch return error.ConnectFailed;
     if (request.connection) |conn| conn.closing = true;
     defer request.deinit();
     if (request.connection) |conn| guard.fd = conn.stream_reader.stream.socket.handle;
 
-    var response = request.receiveHead(&[_]u8{}) catch return error.NoResponse;
+    var response = request.receiveHead(&[_]u8{}) catch |err| {
+        if (@import("../platform.zig").webDebugFrom(environ)) {
+            std.debug.print("[web-debug] receiveHead: {s}\n", .{@errorName(err)});
+        }
+        return error.NoResponse;
+    };
     const status: u16 = @intFromEnum(response.head.status);
     var ctype: []u8 = &.{};
     if (response.head.content_type) |ct| {
@@ -310,9 +367,12 @@ fn setErr(e: *SearchError, provider: []const u8, msg: []const u8) void {
     e.message_len = n;
 }
 
-fn postJson(alloc: std.mem.Allocator, io: std.Io, url: []const u8, body: []const u8, auth_header: ?[]const u8) ![]u8 {
+fn postJson(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, url: []const u8, body: []const u8, auth_header: ?[]const u8) ![]u8 {
     var client = std.http.Client{ .allocator = alloc, .io = io };
     defer client.deinit();
+    var proxy_state = ProxyState{ .arena = std.heap.ArenaAllocator.init(alloc), .map = undefined, .client = &client };
+    defer proxy_state.deinit();
+    if (!loopbackTarget(url)) installProxy(&proxy_state, environ);
     const uri = std.Uri.parse(url) catch return error.BadUrl;
     const Guard = stream_guard.Guard(*NoAbortSession);
     var guard: Guard = .{};
@@ -357,7 +417,7 @@ fn postJson(alloc: std.mem.Allocator, io: std.Io, url: []const u8, body: []const
 
 /// Tavily: POST https://api.tavily.com/search {"api_key","query","max_results"}
 /// → {results:[{title,url,content}]}
-fn searchTavily(alloc: std.mem.Allocator, io: std.Io, key: []const u8, query: []const u8, count: usize, hits: *std.ArrayListUnmanaged(SearchHit), e: *SearchError) !void {
+fn searchTavily(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, key: []const u8, query: []const u8, count: usize, hits: *std.ArrayListUnmanaged(SearchHit), e: *SearchError) !void {
     var body = std.array_list.Managed(u8).init(alloc);
     defer body.deinit();
     var qe = std.ArrayListUnmanaged(u8).empty;
@@ -369,7 +429,7 @@ fn searchTavily(alloc: std.mem.Allocator, io: std.Io, key: []const u8, query: []
     const tavily_body = std.fmt.allocPrint(alloc, "{{\"api_key\":\"{s}\",\"query\":\"{s}\",\"max_results\":{d},\"include_answer\":false}}", .{ ke.items, qe.items, count }) catch return error.OutOfMemory;
     body.appendSlice(tavily_body) catch return error.OutOfMemory;
 
-    const resp = postJson(alloc, io, "https://api.tavily.com/search", body.items, null) catch |err| {
+    const resp = postJson(alloc, io, environ, "https://api.tavily.com/search", body.items, null) catch |err| {
         setErr(e, "tavily", @errorName(err));
         return err;
     };
@@ -407,7 +467,7 @@ fn parseTavilyResults(alloc: std.mem.Allocator, json: []const u8, hits: *std.Arr
 
 /// Brave Search: GET https://api.search.brave.com/res/v1/web/search?q=…
 /// header: X-Subscription-Token → {web:{results:[{title,url,description}]}}
-fn searchBrave(alloc: std.mem.Allocator, io: std.Io, key: []const u8, query: []const u8, count: usize, hits: *std.ArrayListUnmanaged(SearchHit), e: *SearchError) !void {
+fn searchBrave(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, key: []const u8, query: []const u8, count: usize, hits: *std.ArrayListUnmanaged(SearchHit), e: *SearchError) !void {
     var qe = std.ArrayListUnmanaged(u8).empty;
     defer qe.deinit(alloc);
     urlEncode(alloc, &qe, query) catch return error.OutOfMemory;
@@ -416,6 +476,9 @@ fn searchBrave(alloc: std.mem.Allocator, io: std.Io, key: []const u8, query: []c
 
     var client = std.http.Client{ .allocator = alloc, .io = io };
     defer client.deinit();
+    var proxy_state = ProxyState{ .arena = std.heap.ArenaAllocator.init(alloc), .map = undefined, .client = &client };
+    defer proxy_state.deinit();
+    installProxy(&proxy_state, environ);
     const uri = std.Uri.parse(url_str) catch return error.BadUrl;
     const Guard = stream_guard.Guard(*NoAbortSession);
     var guard: Guard = .{};
@@ -479,7 +542,7 @@ fn searchBrave(alloc: std.mem.Allocator, io: std.Io, key: []const u8, query: []c
 
 /// 博查 Bocha: POST https://api.bochaai.com/v1/web-search
 /// {"query", "count"} Authorization: Bearer … → {data:{webPages:{value:[{name,url,snippet}]}}}
-fn searchBocha(alloc: std.mem.Allocator, io: std.Io, key: []const u8, query: []const u8, count: usize, hits: *std.ArrayListUnmanaged(SearchHit), e: *SearchError) !void {
+fn searchBocha(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, key: []const u8, query: []const u8, count: usize, hits: *std.ArrayListUnmanaged(SearchHit), e: *SearchError) !void {
     var qe = std.ArrayListUnmanaged(u8).empty;
     defer qe.deinit(alloc);
     jsonEscape(alloc, &qe, query) catch return error.OutOfMemory;
@@ -489,7 +552,7 @@ fn searchBocha(alloc: std.mem.Allocator, io: std.Io, key: []const u8, query: []c
     body.appendSlice(bocha_body) catch return error.OutOfMemory;
     var auth: [128]u8 = undefined;
     const h = std.fmt.bufPrint(&auth, "Bearer {s}", .{key}) catch return error.HeaderTooLong;
-    const resp = postJson(alloc, io, "https://api.bochaai.com/v1/web-search", body.items, h) catch |err| {
+    const resp = postJson(alloc, io, environ, "https://api.bochaai.com/v1/web-search", body.items, h) catch |err| {
         setErr(e, "bocha", @errorName(err));
         return err;
     };
@@ -557,32 +620,41 @@ pub const SearchResult = struct {
     provider: []const u8,
 };
 
+pub const ProviderKeys = struct {
+    tavily: ?[]const u8 = null,
+    brave: ?[]const u8 = null,
+    bocha: ?[]const u8 = null,
+    /// Process environment, for the proxy install (HTTP_PROXY etc.) on
+    /// outbound provider calls.
+    environ: std.process.Environ = .empty,
+};
+
 /// Run web_search across configured providers. Returns null + filled `e`
-/// when everything failed; the caller renders `e.text()`.
-pub fn webSearch(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, query: []const u8, count: usize, e: *SearchError) ?SearchResult {
+/// when everything failed; the caller renders `e.text()`. `keys` come from
+/// the caller's environment read (ctx.environ via platform.envGet).
+pub fn webSearch(alloc: std.mem.Allocator, io: std.Io, keys: ProviderKeys, query: []const u8, count: usize, e: *SearchError) ?SearchResult {
     var hits = std.ArrayListUnmanaged(SearchHit).empty;
     defer hits.deinit(alloc);
     var used: []const u8 = "";
-    const env = environ;
 
-    if (envGet(env, "TAVILY_API_KEY")) |key| {
+    if (keys.tavily) |key| {
         if (key.len > 0) {
-            searchTavily(alloc, io, key, query, count, &hits, e) catch {};
+            searchTavily(alloc, io, keys.environ, key, query, count, &hits, e) catch {};
             used = "tavily";
         }
     }
     if (hits.items.len == 0) {
-        if (envGet(env, "BRAVE_API_KEY")) |key| {
+        if (keys.brave) |key| {
             if (key.len > 0) {
-                searchBrave(alloc, io, key, query, count, &hits, e) catch {};
+                searchBrave(alloc, io, keys.environ, key, query, count, &hits, e) catch {};
                 used = "brave";
             }
         }
     }
     if (hits.items.len == 0) {
-        if (envGet(env, "BOCHA_API_KEY")) |key| {
+        if (keys.bocha) |key| {
             if (key.len > 0) {
-                searchBocha(alloc, io, key, query, count, &hits, e) catch {};
+                searchBocha(alloc, io, keys.environ, key, query, count, &hits, e) catch {};
                 used = "bocha";
             }
         }
@@ -613,11 +685,7 @@ pub fn webSearch(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Envi
     return .{ .text = text, .provider = used };
 }
 
-const platform = @import("../platform.zig");
 
-fn envGet(environ: std.process.Environ, name: []const u8) ?[]const u8 {
-    return platform.envGet(environ, name);
-}
 
 // ---------------------------------------------------------------------------
 // tools
@@ -645,16 +713,20 @@ fn executeWebSearch(_: *const Tool, args_json: []const u8, ctx: *tools.Execution
     }
 
     var e = SearchError{ .provider = "", .message = undefined, .message_len = 0 };
-    const res = webSearch(ctx.alloc, ctx.io, ctx.environ, query, count, &e) orelse {
+    const keys = ProviderKeys{
+        .tavily = envGetFrom(ctx.environ, "TAVILY_API_KEY"),
+        .brave = envGetFrom(ctx.environ, "BRAVE_API_KEY"),
+        .bocha = envGetFrom(ctx.environ, "BOCHA_API_KEY"),
+        .environ = ctx.environ,
+    };
+    const res = webSearch(ctx.alloc, ctx.io, keys, query, count, &e) orelse {
         const msg = std.fmt.allocPrint(ctx.alloc, "error: web_search failed ({s}): {s}", .{ e.provider, e.text() }) catch "error: web_search failed";
         return .{ .content = msg, .is_error = true };
     };
     defer ctx.alloc.free(res.text);
     const header = std.fmt.allocPrint(ctx.alloc, "[web_search via {s}]\n\n{s}", .{ res.provider, res.text }) catch {
-        ctx.alloc.free(res.text);
         return tools.err(ctx.alloc, "error: oom");
     };
-    ctx.alloc.free(res.text);
     return .{ .content = header, .is_error = false };
 }
 
@@ -674,9 +746,23 @@ fn executeFetchContent(_: *const Tool, args_json: []const u8, ctx: *tools.Execut
         if (m >= 500) max_chars = @min(@as(usize, @intFromFloat(m)), 100_000);
     }
 
-    const res = httpGet(ctx.alloc, ctx.io, url, 2 * 1024 * 1024) catch |err| {
-        const msg = std.fmt.allocPrint(ctx.alloc, "error: fetch failed: {s}", .{@errorName(err)}) catch "error: fetch failed";
-        return .{ .content = msg, .is_error = true };
+    // std TLS occasionally fails a fresh handshake (HttpConnectionClosing
+    // where curl succeeds on the same URL). One immediate retry turns the
+    // intermittent failure into a blip the user never sees.
+    const res = blk: {
+        if (httpGet(ctx.alloc, ctx.io, ctx.environ, url, 2 * 1024 * 1024)) |r| break :blk r else |err1| {
+            if (httpGet(ctx.alloc, ctx.io, ctx.environ, url, 2 * 1024 * 1024)) |r| break :blk r else |err2| {
+                // NoResponse is usually std-TLS-vs-server incompatibility,
+                // not a dead network: curl on the same URL works. Tell the
+                // model the fallback instead of leaving it to guess.
+                if (err2 == error.NoResponse or err2 == error.ConnectFailed) {
+                    const msg = std.fmt.allocPrint(ctx.alloc, "error: fetch failed ({s} then {s} after one retry) — the built-in HTTP/TLS stack cannot talk to this server. FALLBACK: run it via the bash tool instead, e.g. curl -sL '{s}' | head -c {d}", .{ @errorName(err1), @errorName(err2), url, @min(max_chars, 20_000) }) catch "error: fetch failed";
+                    return .{ .content = msg, .is_error = true };
+                }
+                const msg = std.fmt.allocPrint(ctx.alloc, "error: fetch failed: {s} (retried once; {s})", .{ @errorName(err2), @errorName(err1) }) catch "error: fetch failed";
+                return .{ .content = msg, .is_error = true };
+            }
+        }
     };
     defer ctx.alloc.free(res.body);
     defer ctx.alloc.free(res.content_type);
@@ -698,15 +784,26 @@ fn executeFetchContent(_: *const Tool, args_json: []const u8, ctx: *tools.Execut
     };
     defer ctx.alloc.free(text);
 
-    const content: []u8 = if (title) |t| blk: {
+    // Ownership: on the title branch `joined` becomes the result and `text`
+    // is consumed; without a title `text` itself is the result (NOT freed —
+    // an early free here left a dangling return value that crashed the
+    // process on the next allocation).
+    if (title) |t| {
+        defer ctx.alloc.free(t);
         const joined = std.fmt.allocPrint(ctx.alloc, "# {s}\n\n{s}", .{ t, text }) catch {
             ctx.alloc.free(text);
             return tools.err(ctx.alloc, "error: oom");
         };
         ctx.alloc.free(text);
-        break :blk joined;
-    } else text;
-    return .{ .content = content, .is_error = false };
+        return .{ .content = joined, .is_error = false };
+    }
+    return .{ .content = text, .is_error = false };
+}
+
+const platform = @import("../platform.zig");
+
+fn envGetFrom(environ: std.process.Environ, name: []const u8) ?[]const u8 {
+    return platform.envGet(environ, name);
 }
 
 const Tool = tools.Tool;
