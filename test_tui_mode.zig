@@ -13,7 +13,7 @@ fn writeSettings(io: std.Io, body: []const u8) !std.testing.TmpDir {
 }
 
 fn loadFrom(io: std.Io, tmp: *std.testing.TmpDir, alloc: std.mem.Allocator) !config.TuiMode {
-    var cfg = config.Config{ .base_dir = "", .models = .init(alloc), .special_models = .init(alloc) };
+    var cfg = config.Config{ .base_dir = "", .models = .init(alloc), .special_models = .init(alloc), .permission = config.permissions.Config.init(alloc) };
     defer cfg.deinit(alloc);
     const cwd = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer alloc.free(cwd);
@@ -22,7 +22,7 @@ fn loadFrom(io: std.Io, tmp: *std.testing.TmpDir, alloc: std.mem.Allocator) !con
 }
 
 test "tuiMode: default is auto" {
-    try std.testing.expectEqual(config.TuiMode.auto, (config.Config{ .base_dir = "", .models = .init(std.testing.allocator), .special_models = .init(std.testing.allocator) }).tui_mode);
+    try std.testing.expectEqual(config.TuiMode.auto, (config.Config{ .base_dir = "", .models = .init(std.testing.allocator), .special_models = .init(std.testing.allocator), .permission = config.permissions.Config.init(std.testing.allocator) }).tui_mode);
 }
 
 test "tuiMode: settings.json accepts auto / regular / fullscreen" {

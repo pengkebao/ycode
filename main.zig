@@ -789,6 +789,10 @@ fn runGui(
     tui.version_str = @import("build_info").version;
     gui_server.build_version = @import("build_info").version;
     gui_server.build_commit = @import("build_info").commit;
+    // Native permission engine: GUI sessions keep strict_ask OFF — "ask"
+    // rules route through the approval Gate below (the browser decides).
+    session.permission = &cfg.permission;
+    session.permission_strict_ask = false;
     // Structured events go to the hub (both the agent's jsonEvent stream and
     // Rpc's responses), never to stdout — the terminal only shows the URL.
     const rpc = alloc.create(rpcmod.Rpc) catch {
@@ -1205,6 +1209,9 @@ pub fn main(init: std.process.Init) !void {
     // Project-trust override (--approve/-a trusts, --no-approve/-na distrusts;
     // pi projectTrustOverride). null = resolve from the store / interactively.
     var trust_override: ?bool = null;
+    // --strict-permissions: permission "ask" degrades to deny (headless/TUI
+    // runs with no interactive approval channel).
+    var strict_permissions: bool = false;
     var exclude_tools_arg: ?[]const u8 = null;
     var no_tools = false;
     var no_builtin_tools = false;
@@ -1281,6 +1288,8 @@ pub fn main(init: std.process.Init) !void {
             trust_override = true;
         } else if (std.mem.eql(u8, arg, "--no-approve") or std.mem.eql(u8, arg, "-na")) {
             trust_override = false;
+        } else if (std.mem.eql(u8, arg, "--strict-permissions")) {
+            strict_permissions = true;
         } else if (std.mem.eql(u8, arg, "--no-session")) {
             no_session = true;
         } else if (std.mem.eql(u8, arg, "--continue") or std.mem.eql(u8, arg, "-c")) {
@@ -2238,6 +2247,12 @@ pub fn main(init: std.process.Init) !void {
     alloc.free(system_prompt);
     session.compaction = cfg.compaction;
     session.retry_cfg = cfg.retry;
+    // Native permission engine (settings.permission): the session borrows
+    // cfg's engine (cfg outlives the session). TUI/headless have no
+    // interactive approval channel: --strict-permissions turns ask→deny;
+    // default (non-strict) ask passes through when nothing listens.
+    session.permission = &cfg.permission;
+    session.permission_strict_ask = strict_permissions;
 
     // Session store (B)
     var sessions_dir_alloc: ?[]u8 = null;

@@ -18,6 +18,7 @@ const std = @import("std");
 const platform = @import("../platform.zig");
 const compact = @import("compaction.zig");
 const command_tools = @import("../tools/command_tools.zig");
+pub const permissions = @import("permissions.zig");
 
 /// pi SETTINGS_DEFAULTS.retry + RetrySettingsSchema.
 pub const RetrySettings = struct {
@@ -232,6 +233,11 @@ pub const Config = struct {
     /// the model as tools. Owned; merged across global + project settings.
     command_tools: []command_tools.CommandTool = &.{},
 
+    /// settings.json "permission" (native permission engine): per-tool and
+    /// per-bash-command allow/ask/deny rules. Project rules are APPENDED to
+    /// the global ones — last-match-wins means the project file shadows it.
+    permission: permissions.Config,
+
     // ---- Settings-menu values (pi settings-manager, persisted so pi and
     // zpi agree on settings.json). Defaults are pi's SETTINGS_DEFAULTS. ----
     /// "hideThinkingBlock": hide thinking blocks (pi default false).
@@ -354,6 +360,7 @@ pub const Config = struct {
 
 
     pub fn deinit(self: *Config, alloc: std.mem.Allocator) void {
+        self.permission.deinit(alloc);
         if (self.enabled_models) |pats| {
             for (pats) |pat| alloc.free(pat);
             alloc.free(pats);
@@ -822,6 +829,9 @@ pub const Config = struct {
                 else => {},
             }
         }
+        // permission (native engine): project rules APPEND to the global
+        // ones — last-match-wins means the project file shadows the global.
+        permissions.parseSettings(alloc, root, &self.permission);
         // commandTools (Phase I1): merged — project entries append to the
         // global ones (names later in the list shadow earlier duplicates).
         if (root.get("commandTools")) |_| {
@@ -1502,6 +1512,7 @@ pub fn load(io: std.Io, alloc: std.mem.Allocator, environ: std.process.Environ) 
         .base_dir = "",
         .models = .init(alloc),
         .special_models = .init(alloc),
+        .permission = permissions.Config.init(alloc),
     };
     errdefer cfg.deinit(alloc);
 

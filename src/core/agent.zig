@@ -805,6 +805,15 @@ pub const Session = struct {
     /// system prompt, and gates mutating tool calls. Persisted as a session
     /// entry so it survives resume (pi-code plan-mode parity, native).
     plan_mode: bool = false,
+    /// Native permission engine (settings.permission): allow/ask/deny per
+    /// tool name and bash command pattern. null = no rules configured;
+    /// the session borrows cfg's engine for its lifetime (config outlives
+    /// the session in every entry point).
+    permission: ?*const config.permissions.Config = null,
+    /// When true, "ask" degrades to "deny" (headless/TUI has no interactive
+    /// approval channel; --strict-permissions). GUI sessions keep false and
+    /// route ask through the approval Gate instead.
+    permission_strict_ask: bool = false,
     /// pi setActiveTools: when set, ONLY these tools go out in the wire
     /// request AND execution of anything outside the list is rejected
     /// (pi ToolFilter semantics; plan-mode uses it to hide write/edit).
@@ -2963,6 +2972,47 @@ pub const Session = struct {
         // hidden from the request — a hallucinated call is rejected too.
         if (!self.toolAllowedByOverride(name)) {
             return .{ .content = std.fmt.allocPrint(self.alloc, "tool \"{s}\" is not active (setActiveTools override)", .{name}) catch "tool not active", .is_error = true };
+        }
+        // Native permission engine (settings.permission): allow runs, deny
+        // is rejected with an error the model sees, ask goes through the
+        // events bus (GUI approval Gate parks the worker there). Bash is
+        // matched by the COMMAND string (bash rules take precedence), other
+        // tools by name.
+        if (self.permission) |perm| {
+            // NOTE: command_text must be dup'd out of the parsed handle —
+            // parseArgs' arena dies with the defer below.
+            var command_text: []u8 = &.{};
+            if (std.mem.eql(u8, name, "bash") or std.mem.eql(u8, name, "powershell")) {
+                if (tools.parseArgs(args_json, self.alloc)) |*p| {
+                    defer p.deinit();
+                    if (tools.getStr(p.value, "command")) |c| command_text = self.alloc.dupe(u8, c) catch &.{};
+                }
+            }
+            defer if (command_text.len > 0) self.alloc.free(command_text);
+            var action = if (std.mem.eql(u8, name, "bash") or std.mem.eql(u8, name, "powershell"))
+                perm.decideBash(command_text)
+            else
+                perm.decideTool(name);
+            // Frontends without an approval channel (headless -p, TUI) run
+            // with strict_ask: ask degrades to deny. GUI keeps false.
+            if (self.permission_strict_ask and action == .ask) action = .deny;
+            switch (action) {
+                .deny => return .{ .content = std.fmt.allocPrint(self.alloc, "blocked by permission rules: the \"{s}\" tool call is denied", .{name}) catch "blocked by permission rules", .is_error = true },
+                .ask => {
+                    // The events-bus listener (GUI approval Gate) parks this
+                    // thread until the user decides; a non-null return means
+                    // denied. Without a listener (TUI/headless), ask passes
+                    // (non-strict default: rules tighten rather than block).
+                    if (events.getGlobal()) |bus| {
+                        if (bus.emitBlocking(.{ .pre_tool_call = .{ .name = name, .args_json = args_json, .call_id = "" } })) |reason| {
+                            const blocked = std.fmt.allocPrint(self.alloc, "user denied the {s} tool call (permission: ask)", .{name}) catch "user denied";
+                            bus.alloc.free(reason);
+                            return .{ .content = blocked, .is_error = true, .duration_ms = 0 };
+                        }
+                    }
+                },
+                .allow => {},
+            }
         }
         // Plan mode: mutating tools are rejected outright; bash is filtered
         // down to read-only commands (pi-plan-mode semantics, native).

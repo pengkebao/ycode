@@ -94,7 +94,7 @@ test "switch_session into a locked session twice does not double-free the holder
     // BEFORE the session (Session.deinit itself doesn't own the store).
     defer if (session.store) |st| st.deinit();
     defer session.deinit();
-    var cfg = config.Config{ .base_dir = @constCast(root), .models = .init(alloc), .special_models = .init(alloc) };
+    var cfg = config.Config{ .base_dir = @constCast(root), .models = .init(alloc), .special_models = .init(alloc), .permission = config.permissions.Config.init(alloc) };
     var rpc = rpcmod.Rpc.init(alloc, io, &session, &cfg, sess_dir, root, std.Io.File.stdout());
     defer rpc.deinit();
     rpc.lock_pid = myPid();
@@ -169,7 +169,7 @@ test "switch_session applies the model recorded in the session file" {
     var session = try agent.Session.init(alloc, io, &model_a, &registry, provider, "test");
     defer if (session.store) |st| st.deinit();
     defer session.deinit();
-    var cfg = config.Config{ .base_dir = @constCast(root), .models = .init(alloc), .special_models = .init(alloc) };
+    var cfg = config.Config{ .base_dir = @constCast(root), .models = .init(alloc), .special_models = .init(alloc), .permission = config.permissions.Config.init(alloc) };
     try cfg.models.append(model_a);
     try cfg.models.append(model_b);
     defer cfg.models.deinit();

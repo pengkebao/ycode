@@ -218,6 +218,14 @@ pub fn build(b: *std.Build) void {
     const test_retry_step = b.step("test:retry-policy", "Run the provider retry classification tests");
     test_retry_step.dependOn(&b.addRunArtifact(retry_tests).step);
 
+    // permission engine: settings.permission rules (tools/bash allow/ask/deny).
+    const perm_tests = b.addTest(.{
+        .name = "permissions",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/core/permissions.zig"), .target = target }),
+    });
+    const test_perm_step = b.step("test:permissions", "Run the permission engine tests");
+    test_perm_step.dependOn(&b.addRunArtifact(perm_tests).step);
+
     const sse_tests = b.addTest(.{
         .name = "sse",
         .root_module = b.createModule(.{ .root_source_file = b.path("src/ai/sse.zig"), .target = target }),
