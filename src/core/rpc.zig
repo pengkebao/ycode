@@ -3041,7 +3041,7 @@ pub const Rpc = struct {
         const builtins = [_][]const u8{
             "model", "thinking", "settings", "session", "name", "tree", "fork",
             "clone", "resume", "new", "compact", "export", "import", "copy",
-            "share", "reload", "skill", "mcp", "trust", "login", "logout",
+            "reload", "skill", "mcp", "trust", "login", "logout",
             "scoped-models", "hotkeys", "changelog",
         };
         // Only commands the BACKEND actually intercepts belong in the web

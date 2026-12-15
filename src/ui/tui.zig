@@ -564,7 +564,6 @@ pub const TUI = struct {
         .{ .name = "/scoped-models", .desc = "Enable/disable models for Ctrl+P cycling" },
         .{ .name = "/export", .desc = "Export session (HTML default, or specify path: .html/.jsonl)" },
         .{ .name = "/import", .desc = "Import a JSONL session, preserving its ID and working directory" },
-        .{ .name = "/share", .desc = "Share session via a Radius artifact or a GitHub gist" },
         .{ .name = "/bug", .desc = "Report a bug to the Pi developers", .takes_arg = true },
         .{ .name = "/copy", .desc = "Copy last agent message to clipboard" },
         .{ .name = "/name", .desc = "Set session display name" },
@@ -12865,14 +12864,6 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
         // /scoped-models — pi ScopedModelsSelector (Enter toggles, Esc closes).
         if (std.mem.eql(u8, word, "/scoped-models")) {
             self.openScopedModelsMenu();
-            return false;
-        }
-
-        // /share — pi shares via Radius artifact or GitHub gist; both need a
-        // remote backend zpi does not have yet (K3).
-        if (std.mem.eql(u8, word, "/share")) {
-            self.addMessage("\x1b[90mshare is not available yet (needs a Radius/gist backend — planned)\x1b[0m");
-            self.redraw();
             return false;
         }
 

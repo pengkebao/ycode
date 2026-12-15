@@ -181,7 +181,7 @@ apiKey 支持 字面量 / `$ENV_VAR` / `!command` 三种写法；凭据回退顺
 
 ## 斜杠命令
 
-常用：`/help` `/model` `/think` `/compact` `/new` `/session` `/name` `/tree` `/fork` `/resume` `/settings` `/mcp` `/skills` `/trust` `/login` `/logout` `/copy` `/export` `/themes` `/reload` `/bug` `/debug` 等 26+ 个，与 pi 同名同义（`/share` 尚未实现，命令存在但会提示）。**zpi 原生新增**：`/plan`（只读规划模式，TUI 与 Web 模式均可用，续接恢复）、`/goal`（目标循环，见上）、`/rewind`（代码检查点回滚，见上）。
+常用：`/help` `/model` `/think` `/compact` `/new` `/session` `/name` `/tree` `/fork` `/resume` `/settings` `/mcp` `/skills` `/trust` `/login` `/logout` `/copy` `/export` `/themes` `/reload` `/bug` `/debug` 等 26+ 个，与 pi 同名同义。**zpi 原生新增**：`/plan`（只读规划模式，TUI 与 Web 模式均可用，续接恢复）、`/goal`（目标循环，见上）、`/rewind`（代码检查点回滚，见上）。
 
 亮点：
 
