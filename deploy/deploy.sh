@@ -13,7 +13,7 @@ cd "$(dirname "$0")/.."
 
 HOST=${ZPI_HOST:-root@zpi.yumakeji.cn}
 SSH=${ZPI_SSH:-}
-REMOTE_DIR=${ZPI_REMOTE_DIR:-/srv/zpi}
+REMOTE_DIR=${ZPI_REMOTE_DIR:-/home/wwwroot/zpi}
 DL=0; NGINX=0
 for a in "$@"; do case "$a" in --dl) DL=1;; --nginx) NGINX=1;; *) echo "unknown arg $a" >&2; exit 2;; esac; done
 
