@@ -82,7 +82,7 @@ test "loadConfig merges user + project (project overrides)" {
     try writeStr(io, user_path, user_json);
 
     // project mcp.json: overrides beta (partial: only enabled=false) + adds gamma.
-    const proj_dir = try std.fs.path.join(alloc, &.{ root, "proj", ".pi" });
+    const proj_dir = try std.fs.path.join(alloc, &.{ root, "proj", ".ycode" });
     defer alloc.free(proj_dir);
     try std.Io.Dir.cwd().createDirPath(io, proj_dir);
     const proj_path = try std.fs.path.join(alloc, &.{ proj_dir, "mcp.json" });

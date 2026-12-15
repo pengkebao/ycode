@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# Publish the site + download tree to zpi.yumakeji.cn.
+# Publish the site + download tree to ycode.yumakeji.cn.
 #
 #   deploy/deploy.sh            site only (index.html / css / js / installers)
-#   deploy/deploy.sh --dl       site + dist/ → /srv/zpi/dl/ (run tools/release.sh first)
-#   deploy/deploy.sh --nginx    also install deploy/nginx-zpi.conf and reload
+#   deploy/deploy.sh --dl       site + dist/ → /srv/ycode/dl/ (run tools/release.sh first)
+#   deploy/deploy.sh --nginx    also install deploy/nginx-ycode.conf and reload
 #
-# Needs SSH access to the box. Set ZPI_HOST (user@host, default root@zpi.yumakeji.cn)
-# and optionally ZPI_SSH (extra ssh flags, e.g. "-p 2222"). rsync is --delete
+# Needs SSH access to the box. Set YCODE_HOST (user@host, default root@ycode.yumakeji.cn)
+# and optionally YCODE_SSH (extra ssh flags, e.g. "-p 2222"). rsync is --delete
 # inside site/ but never inside dl/ (old versions stay downloadable).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-HOST=${ZPI_HOST:-root@zpi.yumakeji.cn}
-SSH=${ZPI_SSH:-}
-REMOTE_DIR=${ZPI_REMOTE_DIR:-/home/wwwroot/zpi}
+HOST=${YCODE_HOST:-root@ycode.yumakeji.cn}
+SSH=${YCODE_SSH:-}
+REMOTE_DIR=${YCODE_REMOTE_DIR:-/home/wwwroot/ycode}
 DL=0; NGINX=0
 for a in "$@"; do case "$a" in --dl) DL=1;; --nginx) NGINX=1;; *) echo "unknown arg $a" >&2; exit 2;; esac; done
 
@@ -39,11 +39,11 @@ fi
 
 if [ $NGINX -eq 1 ]; then
   echo "==> nginx config"
-  scp $SSH deploy/nginx-zpi.conf "$HOST:/etc/nginx/conf.d/zpi.conf"
+  scp $SSH deploy/nginx-ycode.conf "$HOST:/etc/nginx/conf.d/ycode.conf"
   ssh $SSH "$HOST" "nginx -t && (systemctl reload nginx || nginx -s reload)"
 fi
 
 echo "==> verifying"
-ver=$(curl -fsSL https://zpi.yumakeji.cn/dl/latest/version.txt | cut -d' ' -f1 || true)
-[ -n "$ver" ] && echo "    https://zpi.yumakeji.cn  →  dl latest = $ver" || echo "    (https not reachable yet — TLS still to configure?)"
-curl -fsSI https://zpi.yumakeji.cn/install.sh | grep -qi "200 OK" && echo "    install.sh served" || true
+ver=$(curl -fsSL https://ycode.yumakeji.cn/dl/latest/version.txt | cut -d' ' -f1 || true)
+[ -n "$ver" ] && echo "    https://ycode.yumakeji.cn  →  dl latest = $ver" || echo "    (https not reachable yet — TLS still to configure?)"
+curl -fsSI https://ycode.yumakeji.cn/install.sh | grep -qi "200 OK" && echo "    install.sh served" || true

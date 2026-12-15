@@ -69,7 +69,7 @@ pub var max_server_retry_ms: i64 = 60_000;
 
 /// Provider-layer attempts after the first, shared by all four adapters
 /// (settings.retry.provider.maxRetries, default 3). pi leaves this to the
-/// SDK; zpi's providers own their retry loop, so it lives here.
+/// SDK; ycode's providers own their retry loop, so it lives here.
 pub var provider_max_retries: usize = 3;
 
 /// Per-process handoff from the transport (which sees the response head) to

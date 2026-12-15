@@ -8,9 +8,9 @@ fn myPid() i64 {
 }
 
 test "lockPath: strips .jsonl and sits beside the session" {
-    const p = try lock.lockPath(std.testing.allocator, "/home/u/.pi/agent/sessions/--proj--/2026-12-04T10-00_abcd.jsonl");
+    const p = try lock.lockPath(std.testing.allocator, "/home/u/.ycode/sessions/--proj--/2026-12-04T10-00_abcd.jsonl");
     defer std.testing.allocator.free(p);
-    try std.testing.expectEqualStrings("/home/u/.pi/agent/sessions/--proj--/2026-12-04T10-00_abcd.lock", p);
+    try std.testing.expectEqualStrings("/home/u/.ycode/sessions/--proj--/2026-12-04T10-00_abcd.lock", p);
 }
 
 test "acquire: fresh → acquired; file has pid/frontend/generation" {

@@ -1,5 +1,5 @@
 //! The model-facing `memory` tool (pi-memory's six tools folded into one
-//! action-dispatch tool — zpi's schema style, see todo/subagent). Actions:
+//! action-dispatch tool — ycode's schema style, see todo/subagent). Actions:
 //!   write  {target: long_term|daily|scratchpad, text}
 //!   read   {which: memory|scratchpad|daily|daily_logs}
 //!   forget {needle, target?: long_term|scratchpad}  — removed lines returned
@@ -14,7 +14,7 @@ const params_json =
     "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"write\",\"read\",\"forget\",\"done\"],\"description\":\"write=append an entry, read=view a file, forget=remove matching lines, done=mark a scratchpad item done\"},\"target\":{\"type\":\"string\",\"enum\":[\"long_term\",\"daily\",\"scratchpad\"],\"description\":\"write/forget destination (write default: long_term)\"},\"text\":{\"type\":\"string\",\"description\":\"write: the entry text (one fact/decision, concise)\"},\"which\":{\"type\":\"string\",\"enum\":[\"memory\",\"scratchpad\",\"daily\",\"daily_logs\"],\"description\":\"read: which file to view\"},\"needle\":{\"type\":\"string\",\"description\":\"forget: remove lines containing this substring\"},\"index\":{\"type\":\"number\",\"description\":\"done: 1-based index of the open scratchpad item\"}},\"required\":[\"action\"]}";
 
 const description_text =
-    "Persistent memory across sessions (plain markdown in ~/.pi/agent/memory/). " ++
+    "Persistent memory across sessions (plain markdown in ~/.ycode/memory/). " ++
     "Actions: write {target: long_term|daily|scratchpad, text} — long_term for durable facts/preferences/decisions (injected into every future session's context), daily for a dated log line, scratchpad for a thing-to-fix checklist item; " ++
     "read {which: memory|scratchpad|daily|daily_logs}; " ++
     "forget {needle, target?} — deletes matching lines and returns them (to replace a fact, forget then write the correction); " ++

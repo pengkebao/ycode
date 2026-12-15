@@ -1,4 +1,4 @@
-// zpi GUI render — block-granular DOM updates over `state`.
+// ycode GUI render — block-granular DOM updates over `state`.
 //
 // Each transcript item owns one element (keyed by item.id). Streaming
 // only touches the last element's text; everything else is appended or
@@ -774,7 +774,7 @@ export class Renderer {
         if (compacting) {
           run.textContent = '✂';
         } else {
-          run.classList.add('zpi-spin', 'f1');
+          run.classList.add('ycode-spin', 'f1');
           run.textContent = '';
           for (let k = 0; k < 6; k++) run.appendChild(d.createElement('i'));
         }

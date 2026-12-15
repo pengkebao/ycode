@@ -37,7 +37,7 @@ pub const VtState = enum {
 };
 pub var vt_state: VtState = .unknown;
 /// Whether SetConsoleOutputCP(65001)/SetConsoleCP(65001) succeeded (Windows);
-/// always true on POSIX. Read by `zpi doctor` / the terminal probe.
+/// always true on POSIX. Read by `ycode doctor` / the terminal probe.
 pub var console_utf8: bool = true;
 
 /// Can the terminal understand VT sequences (colours, cursor addressing,

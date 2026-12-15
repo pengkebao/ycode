@@ -1,7 +1,7 @@
-//! `zpi --install` / `zpi --update [version]` — self-install & self-update.
+//! `ycode --install` / `ycode --update [version]` — self-install & self-update.
 //!
 //! --install (offline, the manual-download path):
-//!   Someone downloads a zpi binary by hand (browser, scp, AirDrop), drops it
+//!   Someone downloads a ycode binary by hand (browser, scp, AirDrop), drops it
 //!   anywhere, chmod +x, then runs it ONCE with --install: the binary copies
 //!   ITSELF to the user's bin directory (read own exe → write sibling →
 //!   rename). No network, no scripts. Re-running after a version bump there
@@ -11,11 +11,11 @@
 //!   Fetch the latest release (or the pinned version) and install it. Mirrors
 //!   install.sh: SHA256 checked against the SAME source's SHA256SUMS, atomic
 //!   replace, macOS un-quarantine + ad-hoc re-sign. Sources in order:
-//!   https://zpi.yumakeji.cn/dl/<version>/ (fast in CN), GitHub Releases
+//!   https://ycode.yumakeji.cn/dl/<version>/ (fast in CN), GitHub Releases
 //!   (global fallback). Network failure → clear error, exit 1.
 //!
-//! Destination for both: `~/.local/bin/zpi` (POSIX) / `%LOCALAPPDATA%\zpi
-//! \zpi.exe` (Windows), overridable with `ZPI_INSTALL_DIR`.
+//! Destination for both: `~/.local/bin/ycode` (POSIX) / `%LOCALAPPDATA%\ycode
+//! \ycode.exe` (Windows), overridable with `YCODE_INSTALL_DIR`.
 //!
 //! Runs before any config load; needs no config, model, or session.
 
@@ -23,8 +23,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 const platform = @import("../platform.zig");
 
-const primary_base = "https://zpi.yumakeji.cn/dl/";
-const github_base = "https://github.com/pengkebao/zpi/releases/download/v";
+const primary_base = "https://ycode.yumakeji.cn/dl/";
+const legacy_base = "https://ycode.yumakeji.cn/dl/";
+const github_base = "https://github.com/pengkebao/ycode/releases/download/v";
 
 const sha_hex_len = 64;
 /// Release binaries are ~4 MB; the cap only bounds a hostile response.
@@ -47,15 +48,15 @@ fn startWatchdog(io: std.Io) void {
 fn watchdog(io: std.Io) void {
     io.sleep(.fromNanoseconds(update_deadline_ns), .awake) catch {};
     std.debug.print(
-        "zpi update: timed out after {d}s — aborting (network too slow or unreachable)\n",
+        "ycode update: timed out after {d}s — aborting (network too slow or unreachable)\n",
         .{update_deadline_ns / std.time.ns_per_s},
     );
     std.process.exit(1);
 }
 
-/// `zpi --install` — install THIS binary to the user's bin directory.
+/// `ycode --install` — install THIS binary to the user's bin directory.
 /// Zero network: the bytes come from the running executable itself. This is
-/// the manual-download path: browser / scp / AirDrop a zpi binary anywhere,
+/// the manual-download path: browser / scp / AirDrop a ycode binary anywhere,
 /// chmod +x, run it once with --install, done.
 pub fn runInstall(
     alloc: std.mem.Allocator,
@@ -64,7 +65,7 @@ pub fn runInstall(
     self_version: []const u8,
 ) u8 {
     var target = InstallTarget.detect(alloc, environ) orelse {
-        say("cannot determine the install location (set HOME / LOCALAPPDATA, or ZPI_INSTALL_DIR)");
+        say("cannot determine the install location (set HOME / LOCALAPPDATA, or YCODE_INSTALL_DIR)");
         return 1;
     };
     defer target.deinit(alloc);
@@ -77,21 +78,21 @@ pub fn runInstall(
         return 1;
     }
 
-    // Running FROM the destination already (e.g. ~/.local/bin/zpi --install)?
+    // Running FROM the destination already (e.g. ~/.local/bin/ycode --install)?
     // Compare REAL paths: executablePathAlloc resolves symlinks (/tmp →
     // /private/tmp on macOS), so a string compare would never match.
     {
         var dest_real_buf: [std.fs.max_path_bytes]u8 = undefined;
         const dest_dir_path = dirName(target.dest_path);
         const dest_base = target.dest_path[dest_dir_path.len..];
-        const stripped_base = if (dest_base.len > 0) dest_base[1..] else "zpi";
+        const stripped_base = if (dest_base.len > 0) dest_base[1..] else "ycode";
         var dr = std.Io.Dir.openDirAbsolute(io, dest_dir_path, .{}) catch null;
         if (dr) |*d| {
             defer d.close(io);
             if (d.realPathFile(io, stripped_base, &dest_real_buf)) |n| {
                 if (std.mem.eql(u8, dest_real_buf[0..n], self_path.?)) {
                     sayf("v{s} is already installed at {s} — nothing to do", .{ self_version, target.dest_path });
-                    say("run 'zpi' to start");
+                    say("run 'ycode' to start");
                     return 0;
                 }
             } else |_| {}
@@ -104,12 +105,12 @@ pub fn runInstall(
     };
     defer alloc.free(binary);
 
-    // Idempotence: a same-version zpi already lives at the destination?
+    // Idempotence: a same-version ycode already lives at the destination?
     if (installedVersionAt(io, alloc, target.dest_path)) |existing| {
         defer alloc.free(existing);
         if (std.mem.eql(u8, existing, self_version)) {
             sayf("v{s} is already installed at {s} — nothing to do", .{ self_version, target.dest_path });
-            say("run 'zpi' to start");
+            say("run 'ycode' to start");
             return 0;
         }
         sayf("updating {s} → {s}", .{ existing, self_version });
@@ -118,7 +119,7 @@ pub fn runInstall(
     return finishInstall(io, alloc, environ, binary, self_version, target);
 }
 
-/// `zpi --update [version]` — fetch a release over the network (latest by
+/// `ycode --update [version]` — fetch a release over the network (latest by
 /// default, or the pinned version) and install it. Never falls back to the
 /// running binary: if the network fails, say so and exit 1.
 pub fn runUpdate(
@@ -139,14 +140,14 @@ pub fn runUpdate(
     else blk: {
         say("checking the latest release…");
         break :blk fetchLatestVersion(io, &version_buf) catch {
-            say("cannot reach zpi.yumakeji.cn or GitHub to look up the latest release — check your network");
+            say("cannot reach ycode.yumakeji.cn or GitHub to look up the latest release — check your network");
             return 1;
         };
     };
     sayf("updating to v{s} (this binary is v{s})", .{ version, self_version });
 
     var target = InstallTarget.detect(alloc, environ) orelse {
-        say("cannot determine the install location (set HOME / LOCALAPPDATA, or ZPI_INSTALL_DIR)");
+        say("cannot determine the install location (set HOME / LOCALAPPDATA, or YCODE_INSTALL_DIR)");
         return 1;
     };
     defer target.deinit(alloc);
@@ -157,7 +158,7 @@ pub fn runUpdate(
         defer alloc.free(existing);
         if (std.mem.eql(u8, existing, version)) {
             sayf("{s} is already installed at {s} — nothing to do", .{ version, target.dest_path });
-            say("run 'zpi' to start");
+            say("run 'ycode' to start");
             return 0;
         }
         sayf("updating {s} → {s}", .{ existing, version });
@@ -183,7 +184,7 @@ fn finishInstall(
     installBinary(io, alloc, binary, t.dest_path) catch |e| {
         switch (e) {
             error.DestBusy => sayf(
-                "cannot replace {s} — close running zpi sessions and retry",
+                "cannot replace {s} — close running ycode sessions and retry",
                 .{t.dest_path},
             ),
             error.DestPermission => sayf(
@@ -197,7 +198,7 @@ fn finishInstall(
 
     sayf("{s} installed → {s}", .{ version, t.dest_path });
     printPathHint(alloc, environ, t.install_dir);
-    say("run 'zpi' to start. First time: /login to add a provider (API key), then just talk.");
+    say("run 'ycode' to start. First time: /login to add a provider (API key), then just talk.");
     return 0;
 }
 
@@ -225,7 +226,8 @@ fn tryDownload(alloc: std.mem.Allocator, io: std.Io, version: []const u8) ?[]u8 
     defer alloc.free(asset_name);
 
     const sources = [_]struct { label: []const u8, base: []const u8 }{
-        .{ .label = "zpi.yumakeji.cn", .base = primary_base },
+        .{ .label = "ycode.yumakeji.cn", .base = primary_base },
+        .{ .label = "ycode.yumakeji.cn", .base = legacy_base },
         .{ .label = "github.com", .base = github_base },
     };
     for (sources) |src| {
@@ -250,7 +252,7 @@ fn tryDownload(alloc: std.mem.Allocator, io: std.Io, version: []const u8) ?[]u8 
         };
         return got;
     }
-    say("download failed from zpi.yumakeji.cn and GitHub — nothing was installed");
+    say("download failed from ycode.yumakeji.cn and GitHub — nothing was installed");
     return null;
 }
 
@@ -321,7 +323,7 @@ fn fetchLimited(
 
 /// `<64 hex><spaces><filename>` lines → expected hex for `asset_name`.
 /// Skips blank/malformed lines; requires the filename to match exactly
-/// (bounded by separator spaces), so "zpi-linux-x64" never matches "…-x64-musl".
+/// (bounded by separator spaces), so "ycode-linux-x64" never matches "…-x64-musl".
 fn expectedShaFor(sums: []const u8, asset_name: []const u8) ?[]const u8 {
     var it = std.mem.tokenizeScalar(u8, sums, '\n');
     while (it.next()) |line_raw| {
@@ -338,7 +340,7 @@ fn expectedShaFor(sums: []const u8, asset_name: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Write beside the destination, rename over it (atomic; a running zpi keeps
+/// Write beside the destination, rename over it (atomic; a running ycode keeps
 /// its old inode on POSIX). macOS finishing: un-quarantine + ad-hoc sign.
 fn installBinary(
     io: std.Io,
@@ -348,7 +350,7 @@ fn installBinary(
 ) !void {
     const dir_path = dirName(dest_path);
     const base_name = dest_path[dir_path.len..];
-    const sibling = if (base_name.len > 0) base_name[1..] else "zpi"; // strip separator
+    const sibling = if (base_name.len > 0) base_name[1..] else "ycode"; // strip separator
     const tmp_name = std.fmt.allocPrint(
         alloc,
         "{s}{s}",
@@ -438,7 +440,7 @@ fn looksLikeVersion(v: []const u8) bool {
 }
 
 /// Version at `path`, if any: run `<path> --version`, parse
-/// "zpi v0.2.0 (1430818)". printVersion writes to stderr (std.debug.print),
+/// "ycode v0.2.0 (1430818)". printVersion writes to stderr (std.debug.print),
 /// so scan stdout first, then stderr. Missing file, non-executable, or
 /// unrecognized output → null ("not installed here"; the install proceeds).
 fn installedVersionAt(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ?[]u8 {
@@ -449,7 +451,7 @@ fn installedVersionAt(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ?[
     const printed = if (firstTokenLine(res.stdout) != null) res.stdout else res.stderr;
     const line = firstTokenLine(printed) orelse return null;
     var it = std.mem.tokenizeAny(u8, line, " \t");
-    _ = it.next() orelse return null; // "zpi"
+    _ = it.next() orelse return null; // "ycode"
     const v = it.next() orelse return null; // "v0.2.0" / "v0.2.1-dev"
     if (v.len < 2 or v[0] != 'v') return null;
     // Same charset as looksLikeVersion (semver-ish); output is NOT used as a
@@ -471,7 +473,7 @@ fn printPathHint(alloc: std.mem.Allocator, environ: std.process.Environ, install
         if (std.mem.eql(u8, entry, install_dir)) return; // already on PATH
     }
     say("");
-    say("zpi is not on your PATH. Add this line to ~/.zshrc (or ~/.bashrc):");
+    say("ycode is not on your PATH. Add this line to ~/.zshrc (or ~/.bashrc):");
     say("");
     sayf("    export PATH=\"$PATH:{s}\"", .{install_dir});
     say("");
@@ -480,11 +482,11 @@ fn printPathHint(alloc: std.mem.Allocator, environ: std.process.Environ, install
 // ---- helpers ------------------------------------------------------------------
 
 fn say(msg: []const u8) void {
-    std.debug.print("zpi install: {s}\n", .{msg});
+    std.debug.print("ycode install: {s}\n", .{msg});
 }
 
 fn sayf(comptime fmt: []const u8, args: anytype) void {
-    std.debug.print("zpi install: " ++ fmt ++ "\n", args);
+    std.debug.print("ycode install: " ++ fmt ++ "\n", args);
 }
 
 fn firstToken(body: []const u8) ?[]const u8 {
@@ -498,8 +500,8 @@ fn firstTokenLine(bytes: []const u8) ?[]const u8 {
     return if (line.len == 0) null else line;
 }
 
-/// Release asset for the RUNNING binary's platform, e.g. "zpi-macos-arm64",
-/// "zpi-linux-x64-musl", "zpi-windows-x64.exe". Compiled in, so `--install`
+/// Release asset for the RUNNING binary's platform, e.g. "ycode-macos-arm64",
+/// "ycode-linux-x64-musl", "ycode-windows-x64.exe". Compiled in, so `--install`
 /// always picks the flavor matching the binary the user is running.
 fn assetName(alloc: std.mem.Allocator) ![]u8 {
     const arch: []const u8 = switch (builtin.cpu.arch) {
@@ -518,7 +520,7 @@ fn assetName(alloc: std.mem.Allocator) ![]u8 {
         .windows => ".exe",
         else => "",
     };
-    return std.fmt.allocPrint(alloc, "zpi-{s}-{s}{s}", .{ tag, arch, suffix });
+    return std.fmt.allocPrint(alloc, "ycode-{s}-{s}{s}", .{ tag, arch, suffix });
 }
 
 fn dirName(path: []const u8) []const u8 {
@@ -532,12 +534,12 @@ const InstallTarget = struct {
     install_dir: []u8,
     dest_path: []u8,
 
-    /// `ZPI_INSTALL_DIR` > Windows `%LOCALAPPDATA%\zpi` > POSIX `~/.local/bin`.
+    /// `YCODE_INSTALL_DIR` > Windows `%LOCALAPPDATA%\ycode` > POSIX `~/.local/bin`.
     /// Mirrors install.sh / install.ps1 defaults exactly.
     fn detect(alloc: std.mem.Allocator, environ: std.process.Environ) ?InstallTarget {
-        if (platform.envGetAlloc(alloc, environ, "ZPI_INSTALL_DIR")) |dir| {
+        if (platform.envGetAlloc(alloc, environ, "YCODE_INSTALL_DIR")) |dir| {
             const trimmed = trimTrailingSlashes(dir);
-            const name: []const u8 = if (platform.is_windows) "zpi.exe" else "zpi";
+            const name: []const u8 = if (platform.is_windows) "ycode.exe" else "ycode";
             const sep: []const u8 = if (platform.is_windows) "\\" else "/";
             const joined = std.fmt.allocPrint(alloc, "{s}{s}{s}", .{ trimmed, sep, name }) catch {
                 alloc.free(dir);
@@ -550,8 +552,8 @@ const InstallTarget = struct {
             const local = platform.envGetAlloc(alloc, environ, "LOCALAPPDATA") orelse return null;
             defer alloc.free(local);
             const trimmed = trimTrailingSlashes(local);
-            const dir = std.fmt.allocPrint(alloc, "{s}\\zpi", .{trimmed}) catch return null;
-            const joined = std.fmt.allocPrint(alloc, "{s}\\zpi\\zpi.exe", .{trimmed}) catch {
+            const dir = std.fmt.allocPrint(alloc, "{s}\\ycode", .{trimmed}) catch return null;
+            const joined = std.fmt.allocPrint(alloc, "{s}\\ycode\\ycode.exe", .{trimmed}) catch {
                 alloc.free(dir);
                 return null;
             };
@@ -561,7 +563,7 @@ const InstallTarget = struct {
         defer alloc.free(home);
         const trimmed = trimTrailingSlashes(home);
         const dir = std.fmt.allocPrint(alloc, "{s}/.local/bin", .{trimmed}) catch return null;
-        const joined = std.fmt.allocPrint(alloc, "{s}/.local/bin/zpi", .{trimmed}) catch {
+        const joined = std.fmt.allocPrint(alloc, "{s}/.local/bin/ycode", .{trimmed}) catch {
             alloc.free(dir);
             return null;
         };
@@ -582,21 +584,21 @@ fn trimTrailingSlashes(p: []const u8) []const u8 {
 
 test "expectedShaFor matches the exact asset, ignores foreign lines" {
     const sums =
-        "0a3e8c1362101cfb04eb5bb3d66e12804adddd18e9e50eaac4849b1403dca1e9  zpi-linux-arm64\n" ++
-        "a52c66b8c666f76a415c01ef98c5de73e2c7b0abc1bc40e0496b9feaad82d499  zpi-macos-arm64\n" ++
-        "86f907c6d9491b8252e9e03759744daadee699f4dc305b20d383c0923af4bc89  zpi-windows-x64.exe\n";
-    const got = expectedShaFor(sums, "zpi-macos-arm64").?;
+        "0a3e8c1362101cfb04eb5bb3d66e12804adddd18e9e50eaac4849b1403dca1e9  ycode-linux-arm64\n" ++
+        "a52c66b8c666f76a415c01ef98c5de73e2c7b0abc1bc40e0496b9feaad82d499  ycode-macos-arm64\n" ++
+        "86f907c6d9491b8252e9e03759744daadee699f4dc305b20d383c0923af4bc89  ycode-windows-x64.exe\n";
+    const got = expectedShaFor(sums, "ycode-macos-arm64").?;
     try std.testing.expectEqualStrings("a52c66b8c666f76a415c01ef98c5de73e2c7b0abc1bc40e0496b9feaad82d499", got);
     try std.testing.expectEqualStrings(
         "0a3e8c1362101cfb04eb5bb3d66e12804adddd18e9e50eaac4849b1403dca1e9",
-        expectedShaFor(sums, "zpi-linux-arm64").?,
+        expectedShaFor(sums, "ycode-linux-arm64").?,
     );
     // Exact-name matching: the musl sibling must not satisfy the plain name.
-    try std.testing.expect(expectedShaFor(sums, "zpi-linux-arm64-musl") == null);
-    try std.testing.expect(expectedShaFor(sums, "zpi-nonexistent") == null);
+    try std.testing.expect(expectedShaFor(sums, "ycode-linux-arm64-musl") == null);
+    try std.testing.expect(expectedShaFor(sums, "ycode-nonexistent") == null);
     try std.testing.expectEqualStrings(
         "86f907c6d9491b8252e9e03759744daadee699f4dc305b20d383c0923af4bc89",
-        expectedShaFor(sums, "zpi-windows-x64.exe").?,
+        expectedShaFor(sums, "ycode-windows-x64.exe").?,
     );
 }
 
@@ -613,6 +615,6 @@ test "looksLikeVersion rejects junk" {
 }
 
 test "dirName handles posix paths" {
-    try std.testing.expectEqualStrings("/home/u/.local/bin", dirName("/home/u/.local/bin/zpi"));
-    try std.testing.expectEqualStrings("/", dirName("/zpi"));
+    try std.testing.expectEqualStrings("/home/u/.local/bin", dirName("/home/u/.local/bin/ycode"));
+    try std.testing.expectEqualStrings("/", dirName("/ycode"));
 }

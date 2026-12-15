@@ -1,4 +1,4 @@
-// zpi GUI state — one reducer over the SSE event stream.
+// ycode GUI state — one reducer over the SSE event stream.
 //
 // The server sends the K1 event stream (agent_start / message_* / text /
 // tool_execution_* / turn_end / agent_settled) interleaved with RPC

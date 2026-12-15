@@ -1,9 +1,9 @@
 //! Phase I1 — Command tools: shell commands declared in settings.json and
 //! exposed to the model as callable tools (pi's `customTools` subset —
-//! pi's come from TypeScript extensions; zpi's are declarative because
+//! pi's come from TypeScript extensions; ycode's are declarative because
 //! there is no embedded interpreter).
 //!
-//! settings.json / .pi/settings.json (project-trust gated):
+//! settings.json / .ycode/settings.json (project-trust gated):
 //! {
 //!   "commandTools": [
 //!     { "name": "deploy",

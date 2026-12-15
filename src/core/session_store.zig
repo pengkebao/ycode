@@ -1,7 +1,7 @@
 //! Session persistence: pi-compatible JSONL v3 session files.
 //!
 //! Layout (matches pi 1.5.0 session-format.md):
-//!   ~/.pi/agent/sessions/--<cwd-with-separators-dashed>--/<ISO-ts>_<uuid>.jsonl
+//!   ~/.ycode/sessions/--<cwd-with-separators-dashed>--/<ISO-ts>_<uuid>.jsonl
 //!
 //! Line 1: {"type":"session","version":3,"id":"<uuid>","timestamp":"<ISO>","cwd":"<abs>"}
 //!   (+ "parentSession":"<path>" when forked)
@@ -1092,7 +1092,7 @@ pub const Store = struct {
         // Write to a sibling temp file, then rename over the target: a
         // crash mid-write can no longer leave a truncated/corrupt session
         // file behind (rename is atomic on POSIX). The tmp name includes
-        // the pid so concurrent zpi instances never collide.
+        // the pid so concurrent ycode instances never collide.
         var tmp_buf: [PATH_TMP_MAX]u8 = undefined;
         const tmp = std.fmt.bufPrint(&tmp_buf, "{s}.tmp.{d}", .{ self.path, platform.pid() }) catch {
             // Path too long for the stack buffer: fall back to direct write.
@@ -1324,7 +1324,7 @@ pub const Store = struct {
         }
         line.appendSlice(",\"timestamp\":") catch return;
         writeJsonStr(&line, iso) catch return;
-        line.appendSlice(",\"customType\":\"zpi-error\",\"subtype\":\"error\",\"text\":") catch return;
+        line.appendSlice(",\"customType\":\"ycode-error\",\"subtype\":\"error\",\"text\":") catch return;
         writeJsonStr(&line, text) catch return;
         line.appendSlice("}\n") catch return;
         self.appendLine(id, self.leaf_id, .custom, line.items) catch {};

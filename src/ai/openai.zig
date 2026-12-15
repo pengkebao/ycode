@@ -11,7 +11,7 @@ const sse = @import("sse.zig");
 /// shared provider-layer knobs without a second import.
 pub const sse_settings = sse;
 
-/// Debug: when set (main.zig reads $ZPI_DEBUG_BODY), every outgoing
+/// Debug: when set (main.zig reads $YCODE_DEBUG_BODY), every outgoing
 /// chat-completions body is written to this path for inspection
 /// (a .1, .2, ... suffix distinguishes successive requests).
 pub var debug_body_path: ?[]const u8 = null;
@@ -287,7 +287,7 @@ pub const OpenAiProvider = struct {
         // chunk cadence); identity makes the error text readable.
         sse.requestIdentityEncoding(&request);
 
-        // Debug: dump the outgoing body for inspection (ZPI_DEBUG_BODY=path,
+        // Debug: dump the outgoing body for inspection (YCODE_DEBUG_BODY=path,
         // wired from main.zig into `debug_body_path`).
         if (debug_body_path) |base| {
             debug_body_n += 1;

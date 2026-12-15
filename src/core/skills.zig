@@ -8,7 +8,7 @@
 //!
 //! Discovery locations (first discovered wins on a name collision):
 //!   user:    <agent_dir>/skills,  <home>/.agents/skills
-//!   project: <cwd>/.pi/skills,    <cwd>/.agents/skills
+//!   project: <cwd>/.ycode/skills,    <cwd>/.agents/skills
 //!
 //! Recursive rule (pi loadSkillsFromDirInternal): a directory that contains a
 //! SKILL.md is a skill root and is not recursed into; otherwise direct `.md`
@@ -64,7 +64,7 @@ pub fn discover(
     agent_dir: []const u8,
     cwd: []const u8,
     home_dir: ?[]const u8,
-    /// Project-trust gate (pi): when false, project locations (cwd/.pi/skills,
+    /// Project-trust gate (pi): when false, project locations (cwd/.ycode/skills,
     /// cwd/.agents/skills and cwd ancestors) are skipped — only user-level
     /// skills load.
     include_project: bool,
@@ -86,7 +86,7 @@ pub fn discover(
     try addLoc(alloc, &locs, agent_dir, "skills");
     if (home_dir) |h| try addLoc(alloc, &locs, h, ".agents/skills");
     if (include_project) {
-        try addLoc(alloc, &locs, cwd, ".pi/skills");
+        try addLoc(alloc, &locs, cwd, ".ycode/skills");
         try addLoc(alloc, &locs, cwd, ".agents/skills");
     }
 
@@ -633,7 +633,7 @@ test "discover scans agent + project dirs recursively" {
     const alloc = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     // Unique temp root so parallel test runs don't collide.
-    const root = try alloc.dupe(u8, "/tmp/zpi-skill-test");
+    const root = try alloc.dupe(u8, "/tmp/ycode-skill-test");
     defer alloc.free(root);
     // Clean any stale run, then build the tree.
     _ = std.Io.Dir.cwd().deleteTree(io, root) catch {};
@@ -641,7 +641,7 @@ test "discover scans agent + project dirs recursively" {
 
     const agent_skills = try std.fs.path.join(alloc, &.{ root, "agent", "skills" });
     defer alloc.free(agent_skills);
-    const proj_skills = try std.fs.path.join(alloc, &.{ root, "proj", ".pi", "skills" });
+    const proj_skills = try std.fs.path.join(alloc, &.{ root, "proj", ".ycode", "skills" });
     defer alloc.free(proj_skills);
 
     // agent/skills/pdf-tools/SKILL.md
@@ -656,8 +656,8 @@ test "discover scans agent + project dirs recursively" {
     // agent/skills/hidden-skill/SKILL.md (disable-model-invocation)
     try writeFile(alloc, io, try join3(alloc, root, "agent/skills/hidden-skill", "SKILL.md"),
         "---\nname: hidden-skill\ndescription: Hidden.\ndisable-model-invocation: true\n---\nbody");
-    // proj/.pi/skills/proj-skill/SKILL.md
-    try writeFile(alloc, io, try join3(alloc, root, "proj/.pi/skills/proj-skill", "SKILL.md"),
+    // proj/.ycode/skills/proj-skill/SKILL.md
+    try writeFile(alloc, io, try join3(alloc, root, "proj/.ycode/skills/proj-skill", "SKILL.md"),
         "---\nname: proj-skill\ndescription: Project skill.\n---\nbody");
 
     const agent_dir = try std.fs.path.join(alloc, &.{ root, "agent" });
@@ -688,7 +688,7 @@ test "discover scans agent + project dirs recursively" {
 test "discover: name/description violations produce diagnostics, skill still loads" {
     const alloc = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const root = try alloc.dupe(u8, "/tmp/zpi-skill-diag-test");
+    const root = try alloc.dupe(u8, "/tmp/ycode-skill-diag-test");
     defer alloc.free(root);
     _ = std.Io.Dir.cwd().deleteTree(io, root) catch {};
     defer _ = std.Io.Dir.cwd().deleteTree(io, root) catch {};

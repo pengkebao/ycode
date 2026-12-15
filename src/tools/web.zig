@@ -1,6 +1,6 @@
 //! Web access tools (P1): `web_search` + `fetch_content`.
 //!
-//! Native zpi alternative to the pi-web-access extension (~120-file TS app):
+//! Native ycode alternative to the pi-web-access extension (~120-file TS app):
 //! just the two tools that matter, as first-party tools.
 //!
 //! web_search tries configured providers in order and uses the first with a
@@ -489,7 +489,7 @@ fn searchBrave(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
     var auth_buf: [128]u8 = undefined;
     const token = std.fmt.bufPrint(&auth_buf, "{s}", .{key}) catch return error.HeaderTooLong;
     var request = client.request(.GET, uri, .{
-        .headers = .{ .user_agent = .{ .override = "zpi-web-tools" } },
+        .headers = .{ .user_agent = .{ .override = "ycode-web-tools" } },
         .extra_headers = &.{
             .{ .name = "X-Subscription-Token", .value = token },
             .{ .name = "Accept", .value = "application/json" },

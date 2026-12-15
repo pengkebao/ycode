@@ -256,7 +256,7 @@ pub const Rpc = struct {
 
     /// Run a git command in `cwd` (the CURRENT session's working directory —
     /// the review pane must diff against the project the session belongs to,
-    /// not the directory zpi gui was started in).
+    /// not the directory ycode gui was started in).
     fn runGit(self: *Rpc, cwd: []const u8, args: []const []const u8) struct { out: ?[]u8, code: ?i32 } {
         var argv = std.array_list.Managed([]const u8).init(self.alloc);
         defer argv.deinit();
@@ -746,7 +746,7 @@ pub const Rpc = struct {
                 self.dropLock();
             } else return .no_lock_dir; // already holding this session's lock
         }
-        const res = sl.acquire(self.alloc, self.io, path, self.lock_frontend, "zpi", self.lock_pid);
+        const res = sl.acquire(self.alloc, self.io, path, self.lock_frontend, "ycode", self.lock_pid);
         switch (res) {
             .acquired => |lkv| {
                 const node = self.alloc.create(sl.Lock) catch {
@@ -1850,7 +1850,7 @@ pub const Rpc = struct {
         self.okData(job.id, "set_theme", o.items) catch {};
     }
 
-    /// Read the "theme" key of `~/.pi/agent/settings.json` (owned dupe), or
+    /// Read the "theme" key of `~/.ycode/settings.json` (owned dupe), or
     /// null when the file/key is absent or unreadable.
     fn settingsThemeName(self: *Rpc, alloc: std.mem.Allocator) ?[]u8 {
         const path = std.fmt.allocPrint(alloc, "{s}/settings.json", .{self.cfg.base_dir}) catch return null;
@@ -2481,7 +2481,7 @@ pub const Rpc = struct {
         // acquire() treats our own pid in a left-over lock file as stale
         // (session_lock.acquireWithPid), so re-selecting a session we had
         // open is simply re-acquired — no special case here.
-        const res = sl.acquire(self.alloc, self.io, path, self.lock_frontend, "zpi", self.lock_pid);
+        const res = sl.acquire(self.alloc, self.io, path, self.lock_frontend, "ycode", self.lock_pid);
         switch (res) {
             .locked => |h| {
                 // We are LEAVING the previous session regardless of whether
@@ -2547,7 +2547,7 @@ pub const Rpc = struct {
             return;
         };
         defer self.alloc.free(path);
-        var lk = sl.takeoverWithPid(self.alloc, self.io, path, self.lock_frontend, "zpi", self.lock_pid) catch {
+        var lk = sl.takeoverWithPid(self.alloc, self.io, path, self.lock_frontend, "ycode", self.lock_pid) catch {
             self.fail(job.id, "takeover_session", "takeover failed") catch {};
             return;
         };
@@ -3036,7 +3036,7 @@ pub const Rpc = struct {
     }
 
     fn cmdGetCommands(self: *Rpc, job: *const Job) !void {
-        // pi lists extension commands + prompt templates + skills. zpi's
+        // pi lists extension commands + prompt templates + skills. ycode's
         // equivalent: the built-in slash command set (no extension system).
         const builtins = [_][]const u8{
             "model", "thinking", "settings", "session", "name", "tree", "fork",

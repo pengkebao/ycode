@@ -1,4 +1,4 @@
-//! GuiServer — the `zpi gui` backend: an HTTP server bound to loopback that
+//! GuiServer — the `ycode gui` backend: an HTTP server bound to loopback that
 //! serves the embedded web UI and bridges browser ↔ Rpc over POST + SSE.
 //!
 //!   GET  /                      index.html (embedded)
@@ -142,7 +142,7 @@ pub const GuiServer = struct {
     io: std.Io,
     opts: Options,
     hub: sse.SseHub,
-    /// Null in tests of the HTTP surface alone; `zpi gui` always sets it.
+    /// Null in tests of the HTTP surface alone; `ycode gui` always sets it.
     rpc: ?*rpcmod.Rpc = null,
     /// Multi-session: tab N owns rpcs[N] (its own Session/Rpc/job thread).
     /// Tag 0 = the boot Rpc (rpc above), 1.. = opened later. The frontend
@@ -183,7 +183,7 @@ pub const GuiServer = struct {
         return self;
     }
 
-    /// Pin the token (e.g. from `ZPI_GUI_TOKEN` for a long-running service
+    /// Pin the token (e.g. from `YCODE_GUI_TOKEN` for a long-running service
     /// whose URL must survive restarts). Must be 32 hex chars; anything
     /// else is ignored so a typo cannot weaken the token.
     pub fn setFixedToken(self: *GuiServer, candidate: []const u8) bool {
@@ -485,7 +485,7 @@ pub const GuiServer = struct {
         return true;
     }
 
-    /// sw.js with a per-boot cache VERSION: replace the `zpi-x.y.z` literal
+    /// sw.js with a per-boot cache VERSION: replace the `ycode-x.y.z` literal
     /// in `const VERSION = '…'` with `<version>-<boot_ms>` so every restart
     /// (and therefore every new binary) yields different worker bytes and
     /// the browser re-installs + re-caches the shell.

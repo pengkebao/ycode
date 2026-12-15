@@ -1,15 +1,15 @@
-//! Native subagents (pi-subagents foreground subset, zpi-native).
+//! Native subagents (pi-subagents foreground subset, ycode-native).
 //!
 //! pi's extension is ~9k lines: detached Node runners, missions, intercom,
 //! workflows, watchdogs — infrastructure for npm distribution and background
-//! jobs. zpi's single-binary shape needs none of that: a subagent is a
+//! jobs. ycode's single-binary shape needs none of that: a subagent is a
 //! child Session with its own context window, system prompt and tool
 //! allowlist, run to completion INSIDE the subagent tool call. The result
 //! text comes back as the tool result — the parent's context stays clean
 //! no matter how much the child read.
 //!
 //! Definitions: <agent_dir>/agents/<name>.md (user) and
-//! <cwd>/.pi/agents/<name>.md (project, same name shadows user):
+//! <cwd>/.ycode/agents/<name>.md (project, same name shadows user):
 //!
 //!     ---
 //!     name: reviewer
@@ -128,7 +128,7 @@ fn parseAgentFile(alloc: std.mem.Allocator, data: []const u8, fallback_name: []c
 }
 
 /// Discover agent definitions: <agent_dir>/agents/*.md then
-/// <cwd>/.pi/agents/*.md (project shadows user on name collision).
+/// <cwd>/.ycode/agents/*.md (project shadows user on name collision).
 pub fn discover(
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -137,7 +137,7 @@ pub fn discover(
 ) []AgentDef {
     var defs = std.array_list.Managed(AgentDef).init(alloc);
     addDir(alloc, io, &defs, agent_dir, "agents");
-    if (cwd.len > 0) addDir(alloc, io, &defs, cwd, ".pi/agents");
+    if (cwd.len > 0) addDir(alloc, io, &defs, cwd, ".ycode/agents");
     return defs.toOwnedSlice() catch &.{};
 }
 
@@ -237,7 +237,7 @@ test "parseAgentFile: no frontmatter → whole body is the prompt" {
 
 test "wildcard-free name matching via discover (no dirs on CI → empty)" {
     const alloc = std.testing.allocator;
-    const defs = discover(alloc, std.testing.io, "/nonexistent/zpi-agents", "/nonexistent/proj");
+    const defs = discover(alloc, std.testing.io, "/nonexistent/ycode-agents", "/nonexistent/proj");
     defer freeDefs(alloc, defs);
     try std.testing.expectEqual(@as(usize, 0), defs.len);
 }

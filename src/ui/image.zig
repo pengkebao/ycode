@@ -15,7 +15,7 @@ const platform = @import("../platform.zig");
 const mem = std.mem;
 const base64 = std.base64;
 
-/// Supported image protocols. `kitty` is the only one zpi encodes (Ghostty,
+/// Supported image protocols. `kitty` is the only one ycode encodes (Ghostty,
 /// Kitty, WezTerm). tmux strips image protocols, so it is always `none`.
 pub const Protocol = enum { none, kitty };
 

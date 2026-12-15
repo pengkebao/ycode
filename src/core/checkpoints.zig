@@ -1,5 +1,5 @@
 //! Native checkpoints — a per-session shadow git repo backing /rewind
-//! (pi-code git-checkpoint.ts subset, zpi-native).
+//! (pi-code git-checkpoint.ts subset, ycode-native).
 //!
 //! Claude Code semantics: snapshots cover the files THIS SESSION's edit
 //! tools (edit/write) touched — the edit set, not the working tree, so
@@ -10,8 +10,8 @@
 //! survives resume. Restore checks the snapshot out over the working tree
 //! and resets those files' contents.
 //!
-//! zpi simplification vs pi-code: one checkpoint per TURN (pi does one per
-//! user prompt within a run via a moving ref; zpi's per-turn ref is
+//! ycode simplification vs pi-code: one checkpoint per TURN (pi does one per
+//! user prompt within a run via a moving ref; ycode's per-turn ref is
 //! equivalent in practice because a turn is the unit users think in),
 //! and restore always resets to the snapshot (files created after the
 //! checkpoint stay — matching pi's documented behavior).
@@ -20,7 +20,7 @@ const std = @import("std");
 const shell = @import("../tools/shell.zig");
 
 pub const ENTRY_TYPE = "git-checkpoint";
-/// stderr trace of git commands ([60m env ZPI_CP_DEBUG).
+/// stderr trace of git commands ([60m env YCODE_CP_DEBUG).
 pub var dbg_trace: bool = false;
 
 pub const Checkpoint = struct {

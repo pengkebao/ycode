@@ -1,7 +1,7 @@
 {
-  "name": "zpi",
-  "short_name": "zpi",
-  "description": "zpi — a zero-dependency Zig coding agent with a terminal and web GUI.",
+  "name": "ycode",
+  "short_name": "ycode",
+  "description": "ycode — a zero-dependency Zig coding agent with a terminal and web GUI.",
   "id": "/",
   "start_url": "/",
   "scope": "/",

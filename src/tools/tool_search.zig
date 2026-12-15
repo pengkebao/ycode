@@ -5,7 +5,7 @@
 //! Mirrors pi's `extensions/tool-search/tool.js`:
 //!   - Unicode-ish tokenization with identifier boundaries, English stop words
 //!     and naive singular forms (pi additionally uses Intl.Segmenter for
-//!     non-ASCII scripts; zpi keeps whole non-ASCII runs as single terms).
+//!     non-ASCII scripts; ycode keeps whole non-ASCII runs as single terms).
 //!   - Okapi BM25 (k1=1.2, b=0.75) over the description with the name
 //!     (weight 3) and the namespace (weight 0.5) as separate fields.
 //!   - Ordering: exact-name queries first, then query coverage, then score;
@@ -13,7 +13,7 @@
 //!
 //! pi activates `tool_search` when a server with `deferred` exposure connects
 //! (`codemode` exposure for MCP servers behaves the same as `deferred` —
-//! zpi has no QuickJS script runner, so a "codemode"-exposed MCP tool is
+//! ycode has no QuickJS script runner, so a "codemode"-exposed MCP tool is
 //! simply loadable via tool_search). It auto-activates for BOTH `codemode` and
 //! `deferred` servers; without it those tools would be unreachable.
 

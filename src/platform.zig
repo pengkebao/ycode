@@ -134,7 +134,7 @@ fn windowsEnvGet(environ: std.process.Environ, name: []const u8) ?[]const u8 {
     // invalidates the first — call sites dup when the value outlives the
     // current statement). It MUST be module-scope: a function-local buffer
     // returns a slice of dead stack (every caller that survives one call
-    // between envGet and use read garbage — the ZPI_DEBUG_DUMP path never
+    // between envGet and use read garbage — the YCODE_DEBUG_DUMP path never
     // fired because of exactly that).
     if (val.len > env_scratch.len) return null;
     @memcpy(env_scratch[0..val.len], val);
@@ -344,7 +344,7 @@ const Windows = struct {
     }
 };
 
-/// ZPI_WEB_DEBUG: web tools print transport-level diagnostics to stderr.
+/// YCODE_WEB_DEBUG: web tools print transport-level diagnostics to stderr.
 /// Module-level getenv snapshot (read once at startup; tool threads read it
 /// without locks).
 pub var web_debug: ?bool = null;
@@ -361,7 +361,7 @@ pub fn webDebugImpl(environ: std.process.Environ) bool {
         return false;
     };
     defer map.deinit();
-    if (map.get("ZPI_WEB_DEBUG")) |_| result = true;
+    if (map.get("YCODE_WEB_DEBUG")) |_| result = true;
     web_debug = result;
     return result;
 }

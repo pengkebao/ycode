@@ -79,7 +79,7 @@ fn jstr(alloc: std.mem.Allocator, s: []const u8) ![]u8 {
     return out.toOwnedSlice();
 }
 
-/// `zpi mcp add <name> [options] (-- <command> [args...] | --url <url>)`.
+/// `ycode mcp add <name> [options] (-- <command> [args...] | --url <url>)`.
 fn mcpAdd(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, argv: []const []const u8) !void {
     const base = try config.baseDir(alloc, environ);
     defer alloc.free(base);
@@ -177,20 +177,20 @@ fn mcpAdd(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, ar
     defer alloc.free(entry_json);
 
     const path = if (local)
-        try std.fmt.allocPrint(alloc, "{s}/.pi/mcp.json", .{cwd})
+        try std.fmt.allocPrint(alloc, "{s}/.ycode/mcp.json", .{cwd})
     else
         try std.fmt.allocPrint(alloc, "{s}/mcp.json", .{base});
     defer alloc.free(path);
     if (local) {
-        _ = std.Io.Dir.cwd().createDirPath(io, ".pi") catch {};
+        _ = std.Io.Dir.cwd().createDirPath(io, ".ycode") catch {};
     }
     const replaced = try mcp.addServer(alloc, io, path, n, entry_json);
     const scope = if (local) "project" else "global";
     std.debug.print("{s} {s} MCP server \"{s}\" in {s}.\n", .{ if (replaced) "Replaced" else "Added", scope, n, path });
-    std.debug.print("Check it with: zpi mcp list\n", .{});
+    std.debug.print("Check it with: ycode mcp list\n", .{});
 }
 
-/// `zpi mcp login <server>` — store a bearer token (pure-std approximation of
+/// `ycode mcp login <server>` — store a bearer token (pure-std approximation of
 /// pi's browser OAuth flow: the user pastes the token).
 fn mcpLogin(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, argv: []const []const u8) !void {
     const base = try config.baseDir(alloc, environ);
@@ -228,7 +228,7 @@ fn mcpLogin(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, 
     std.debug.print("{s} token for MCP server \"{s}\".\n", .{ if (replaced) "Replaced" else "Stored", name.? });
 }
 
-/// `zpi mcp logout <server>` — remove a stored bearer token.
+/// `ycode mcp logout <server>` — remove a stored bearer token.
 fn mcpLogout(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, argv: []const []const u8) !void {
     const base = try config.baseDir(alloc, environ);
     defer alloc.free(base);
@@ -251,7 +251,7 @@ fn mcpLogout(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ,
     }
 }
 
-/// `zpi mcp remove <name> [-l]`.
+/// `ycode mcp remove <name> [-l]`.
 fn mcpRemove(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, argv: []const []const u8) !void {
     const base = try config.baseDir(alloc, environ);
     defer alloc.free(base);
@@ -268,7 +268,7 @@ fn mcpRemove(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ,
     }
     if (name == null) return error.MissingName;
     const path = if (local)
-        try std.fmt.allocPrint(alloc, "{s}/.pi/mcp.json", .{cwd})
+        try std.fmt.allocPrint(alloc, "{s}/.ycode/mcp.json", .{cwd})
     else
         try std.fmt.allocPrint(alloc, "{s}/mcp.json", .{base});
     defer alloc.free(path);
@@ -324,7 +324,7 @@ fn handleSignal(sig: std.c.SIG) callconv(.c) void {
     agent.requestAbort();
 }
 
-/// Startup phase timer: with ZPI_DEBUG=1, print how long each phase took
+/// Startup phase timer: with YCODE_DEBUG=1, print how long each phase took
 /// (to stderr, so it never pollutes TUI output). Used to diagnose slow
 /// starts (Windows: MCP connect, DNS, AV scans, trust scan).
 const StartupTimer = struct {
@@ -332,7 +332,7 @@ const StartupTimer = struct {
     io: std.Io,
 
     fn init(io: std.Io, environ: std.process.Environ) StartupTimer {
-        return .{ .enabled = platform.envContains(environ, "ZPI_DEBUG"), .io = io };
+        return .{ .enabled = platform.envContains(environ, "YCODE_DEBUG"), .io = io };
     }
 
     fn nowMs(self: *StartupTimer) i64 {
@@ -760,21 +760,21 @@ fn jsonStr(alloc: std.mem.Allocator, s: []const u8) ![]u8 {
 
 
 
-/// `zpi --help` / `-h`. Mirrors pi's flag set; printed before any config
+/// `ycode --help` / `-h`. Mirrors pi's flag set; printed before any config
 /// load so it works on an unconfigured machine.
-/// "zpi v0.1.0 (abc1234, 2026-12-04)". Dev builds say (dev).
+/// "ycode v0.1.0 (abc1234, 2026-12-04)". Dev builds say (dev).
 pub fn printVersion() void {
     const bi = build_info;
     if (bi.build_date.len > 0 and !std.mem.eql(u8, bi.commit, "dev")) {
-        std.debug.print("zpi v{s} ({s}, {s})\n", .{ bi.version, bi.commit, bi.build_date });
+        std.debug.print("ycode v{s} ({s}, {s})\n", .{ bi.version, bi.commit, bi.build_date });
     } else if (!std.mem.eql(u8, bi.commit, "dev")) {
-        std.debug.print("zpi v{s} ({s})\n", .{ bi.version, bi.commit });
+        std.debug.print("ycode v{s} ({s})\n", .{ bi.version, bi.commit });
     } else {
-        std.debug.print("zpi v{s} (dev)\n", .{bi.version});
+        std.debug.print("ycode v{s} (dev)\n", .{bi.version});
     }
 }
 
-/// `zpi gui`: serve the embedded UI on loopback, bridge browser ↔ Rpc,
+/// `ycode gui`: serve the embedded UI on loopback, bridge browser ↔ Rpc,
 /// open the browser, block until Ctrl+C. Everything the TUI/RPC modes use
 /// (model, provider, MCP, tools, session) is already set up on `session`.
 fn runGui(
@@ -802,7 +802,7 @@ fn runGui(
     // Structured events go to the hub (both the agent's jsonEvent stream and
     // Rpc's responses), never to stdout — the terminal only shows the URL.
     const rpc = alloc.create(rpcmod.Rpc) catch {
-        std.debug.print("zpi gui: out of memory\n", .{});
+        std.debug.print("ycode gui: out of memory\n", .{});
         std.process.exit(1);
     };
     rpc.* = rpcmod.Rpc.init(alloc, io, session, cfg, sessions_dir, cwd_abs, std.Io.File.stdout());
@@ -829,11 +829,11 @@ fn runGui(
         .home_dir = home_dir,
         .project_trusted = project_trusted,
     };
-    // ZPI_GUI_TOKEN pins the token for long-running services (docs/remote.md).
+    // YCODE_GUI_TOKEN pins the token for long-running services (docs/remote.md).
     // Malformed values are ignored with a warning — never a weaker token.
-    if (platform.envGet(init_environ, "ZPI_GUI_TOKEN")) |fixed| {
+    if (platform.envGet(init_environ, "YCODE_GUI_TOKEN")) |fixed| {
         if (!server.setFixedToken(std.mem.sliceTo(fixed, 0))) {
-            std.debug.print("zpi gui: ZPI_GUI_TOKEN must be 32 lowercase hex chars; using a random token\n", .{});
+            std.debug.print("ycode gui: YCODE_GUI_TOKEN must be 32 lowercase hex chars; using a random token\n", .{});
         }
     }
     session.quiet = true;
@@ -854,7 +854,7 @@ fn runGui(
     // turns it on with set_approval. Pending calls pause the tool's worker
     // thread until /api/approve decides.
     const gate = alloc.create(gui_approval.Gate) catch {
-        std.debug.print("zpi gui: out of memory\n", .{});
+        std.debug.print("ycode gui: out of memory\n", .{});
         std.process.exit(1);
     };
     gate.* = gui_approval.Gate.init(alloc, io);
@@ -865,14 +865,14 @@ fn runGui(
 
     server.listen() catch |e| {
         if (opts.port != 0) {
-            std.debug.print("zpi gui: cannot listen on {s}:{d} ({s}); try --port 0\n", .{ opts.host, opts.port, @errorName(e) });
+            std.debug.print("ycode gui: cannot listen on {s}:{d} ({s}); try --port 0\n", .{ opts.host, opts.port, @errorName(e) });
         } else {
-            std.debug.print("zpi gui: cannot find a free port ({s})\n", .{@errorName(e)});
+            std.debug.print("ycode gui: cannot find a free port ({s})\n", .{@errorName(e)});
         }
         std.process.exit(1);
     };
     server.start() catch {
-        std.debug.print("zpi gui: cannot start accept loop\n", .{});
+        std.debug.print("ycode gui: cannot start accept loop\n", .{});
         std.process.exit(1);
     };
 
@@ -886,7 +886,7 @@ fn runGui(
     var base_buf: [128]u8 = undefined;
     const url = server.urlWith(display_host, &url_buf); // carries ?token= once; the server trades it for a cookie
     const base = server.baseUrlWith(display_host, &base_buf);
-    std.debug.print("zpi gui · {s}\n", .{base});
+    std.debug.print("ycode gui · {s}\n", .{base});
     if (!std.mem.eql(u8, display_host, opts.host)) {
         std.debug.print("  (bound to {s}; from another device use this machine's LAN IP with port {d})\n", .{ opts.host, server.bound_port });
     }
@@ -923,7 +923,7 @@ fn runGui(
 
     // Agent thread: the Rpc job loop (prompt runs the whole turn inline).
     const agent_thread = std.Thread.spawn(.{}, rpcThread, .{rpc}) catch {
-        std.debug.print("zpi gui: cannot start agent thread\n", .{});
+        std.debug.print("ycode gui: cannot start agent thread\n", .{});
         std.process.exit(1);
     };
     // Main thread: wait for Ctrl+C. The signal handler only flips a flag
@@ -933,7 +933,7 @@ fn runGui(
     while (!gui_shutdown.load(.acquire)) {
         std.Io.sleep(io, std.Io.Duration.fromMilliseconds(100), .awake) catch {};
     }
-    std.debug.print("\nzpi gui: shutting down\n", .{});
+    std.debug.print("\nycode gui: shutting down\n", .{});
     server.stop(); // wakes SSE waiters, sets rpc.quit, closes listener
     agent_thread.join();
     server.deinit();
@@ -969,11 +969,11 @@ fn consoleVtUnavailable() bool {
     if (builtin.os.tag != .windows) return false;
     if (terminal.vtAvailable()) return false;
     std.debug.print(
-        \\zpi: this console does not support VT sequences (Windows 10 before
+        \\ycode: this console does not support VT sequences (Windows 10 before
         \\1903, or a legacy host). The terminal UI cannot run here.
         \\
-        \\  zpi doctor     terminal capability report
-        \\  zpi gui        the full interface in a browser
+        \\  ycode doctor     terminal capability report
+        \\  ycode gui        the full interface in a browser
         \\
     , .{});
     return true;
@@ -984,7 +984,7 @@ fn consoleVtUnavailable() bool {
 fn printDoctor(io: std.Io, r: *const terminal_probe.Report, tui_mode_name: []const u8) void {
     _ = io;
     std.debug.print(
-        \\zpi doctor — terminal capability report
+        \\ycode doctor — terminal capability report
         \\
         \\  terminal      : {s}
         \\  color         : {s}
@@ -1012,7 +1012,7 @@ fn printDoctor(io: std.Io, r: *const terminal_probe.Report, tui_mode_name: []con
             \\
             \\  settings.json has tuiMode=fullscreen but this is classic conhost:
             \\  the transcript cannot be scrolled back after exit. Remove the key
-            \\  (auto will pick inline mode here) or set ZPI_ALT_SCREEN=0.
+            \\  (auto will pick inline mode here) or set YCODE_ALT_SCREEN=0.
             \\
         , .{});
     }
@@ -1025,17 +1025,17 @@ fn printDoctor(io: std.Io, r: *const terminal_probe.Report, tui_mode_name: []con
         std.debug.print("\n", .{});
         if (r.inline_forced) {
             // The user asked for inline; it is not a limitation.
-            std.debug.print("  note          : ZPI_ALT_SCREEN=0 — inline mode requested, transcript stays in the scrollback\n", .{});
+            std.debug.print("  note          : YCODE_ALT_SCREEN=0 — inline mode requested, transcript stays in the scrollback\n", .{});
         } else if (!r.alt_screen) {
             std.debug.print(
                 \\
-                \\  This terminal cannot drive the full-screen TUI reliably, so zpi
+                \\  This terminal cannot drive the full-screen TUI reliably, so ycode
                 \\  will use inline mode (transcript stays in the scrollback).
-                \\  For the full experience run `zpi gui` in any browser.
+                \\  For the full experience run `ycode gui` in any browser.
                 \\
             , .{});
         } else if (r.degradations().len > 0) {
-            std.debug.print("  note          : reduced fidelity (see above); `zpi gui` renders in a browser and is unaffected\n", .{});
+            std.debug.print("  note          : reduced fidelity (see above); `ycode gui` renders in a browser and is unaffected\n", .{});
         }
     } else {
         std.debug.print("  degradations : none\n", .{});
@@ -1044,9 +1044,9 @@ fn printDoctor(io: std.Io, r: *const terminal_probe.Report, tui_mode_name: []con
 
 fn printUsage() void {
     std.debug.print(
-        \\zpi — pi coding agent, in Zig (https://pi.dev)
+        \\ycode — YCODE coding agent, in Zig
         \\
-        \\Usage: zpi [options] [prompt] [@file...]
+        \\Usage: ycode [options] [prompt] [@file...]
         \\
         \\Modes
         \\  (default)              interactive TUI (starts even with no model configured)
@@ -1104,7 +1104,7 @@ fn printUsage() void {
         \\  --version               print version and exit
         \\  -h, --help              this text
         \\
-        \\Config lives in $PI_CODING_AGENT_DIR (default ~/.pi/agent), shared with pi:
+        \\Config lives in $YCODE_AGENT_DIR (default ~/.ycode), shared with pi:
         \\  models.json   custom providers     auth.json     keys saved by /login
         \\  settings.json defaults and switches  sessions/     transcripts
         \\
@@ -1120,7 +1120,7 @@ pub fn main(init: std.process.Init) !void {
 
     installSignalHandlers();
 
-    // `zpi --install` / `zpi --update [version]` — self-install & self-update
+    // `ycode --install` / `ycode --update [version]` — self-install & self-update
     // (--install is purely local; --update hits the network). Both run before
     // any config load; they need no model, session, or config.
     {
@@ -1149,7 +1149,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    // ZPI_DEBUG=1 → phase-by-phase startup timing on stderr (diagnoses slow
+    // YCODE_DEBUG=1 → phase-by-phase startup timing on stderr (diagnoses slow
     // starts: config, MCP connect, TUI init, first frame).
     var startup = StartupTimer.init(io, init.minimal.environ);
     var st_t0: i64 = startup.nowMs();
@@ -1157,7 +1157,7 @@ pub fn main(init: std.process.Init) !void {
 
     var argv = std.array_list.Managed([]const u8).init(alloc);
     var prompt_from_argv: ?usize = null; // positional prompt owns this slot
-    // `zpi gui` may rewrite argv (see below); the original list is then
+    // `ycode gui` may rewrite argv (see below); the original list is then
     // freed through `gui_original` and the new list owns dup'd copies.
     var gui_original: ?std.array_list.Managed([]const u8) = null;
     defer {
@@ -1372,9 +1372,9 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    // `zpi mcp <subcommand>` (pi `pi mcp …`). Handled before config load —
+    // `ycode mcp <subcommand>` (pi `pi mcp …`). Handled before config load —
     // it only needs the base dir, not a model.
-    // `zpi gui [--port N] [--host ADDR] [--no-browser]`: the browser UI
+    // `ycode gui [--port N] [--host ADDR] [--no-browser]`: the browser UI
     // (issue #7). Shares everything below (config, model, provider, MCP,
     // tools, session); only the front-end differs. The flags are consumed
     // here and argv is reduced to the program name so the main parser does
@@ -1390,7 +1390,7 @@ pub fn main(init: std.process.Init) !void {
         mode_gui = true;
         // Consume only the GUI's own flags; everything else (-m, --provider,
         // --thinking, --no-mcp, …) stays in argv for the main parser, so
-        // `zpi gui -m GLM/x --thinking off` works exactly like the TUI.
+        // `ycode gui -m GLM/x --thinking off` works exactly like the TUI.
         var rest = std.array_list.Managed([]const u8).init(alloc);
         try rest.append(alloc.dupe(u8, argv.items[0]) catch argv.items[0]);
         var gi: usize = 2;
@@ -1399,7 +1399,7 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.eql(u8, a, "--port") and gi + 1 < argv.items.len) {
                 gi += 1;
                 gui_opts.port = std.fmt.parseInt(u16, argv.items[gi], 10) catch {
-                    std.debug.print("zpi gui: --port wants a number, got \"{s}\"\n", .{argv.items[gi]});
+                    std.debug.print("ycode gui: --port wants a number, got \"{s}\"\n", .{argv.items[gi]});
                     std.process.exit(2);
                 };
             } else if (std.mem.eql(u8, a, "--host") and gi + 1 < argv.items.len) {
@@ -1430,7 +1430,7 @@ pub fn main(init: std.process.Init) !void {
                 printUsage();
                 return;
             } else if (std.mem.eql(u8, a, "gui")) {
-                // `zpi gui gui` is just a doubled subcommand; ignore.
+                // `ycode gui gui` is just a doubled subcommand; ignore.
             } else {
                 try rest.append(alloc.dupe(u8, a) catch a);
             }
@@ -1443,7 +1443,7 @@ pub fn main(init: std.process.Init) !void {
         gui_original = argv;
         argv = rest;
     }
-    // `zpi doctor [--json]`: terminal capability report (issue #1). Runs
+    // `ycode doctor [--json]`: terminal capability report (issue #1). Runs
     // before any config/model work so it is useful on a broken setup.
     if (argv.items.len >= 2 and std.mem.eql(u8, argv.items[1], "doctor")) {
         var json = false;
@@ -1496,14 +1496,14 @@ pub fn main(init: std.process.Init) !void {
             defer {
                 if (proj_cwd.len > 0) alloc.free(proj_cwd);
             }
-            const proj_mcp = try std.fmt.allocPrint(alloc, "{s}/.pi/mcp.json", .{proj_cwd});
+            const proj_mcp = try std.fmt.allocPrint(alloc, "{s}/.ycode/mcp.json", .{proj_cwd});
             defer alloc.free(proj_mcp);
             // Trust-gated (pi): without a saved decision this listing shows
             // the user-level file only when the project is not yet trusted.
             var early_store = trust.Store.init(alloc, io, base) catch null;
             defer if (early_store) |*st| st.deinit();
             const early_trusted = if (early_store) |*st| (st.get(proj_cwd) orelse false) else false;
-            const cfgs = mcp.loadConfig(alloc, io, user_mcp, if (early_trusted) proj_mcp else "/nonexistent/.pi/mcp.json") catch &[_]mcp.ServerConfig{};
+            const cfgs = mcp.loadConfig(alloc, io, user_mcp, if (early_trusted) proj_mcp else "/nonexistent/.ycode/mcp.json") catch &[_]mcp.ServerConfig{};
             defer mcp.freeConfigs(alloc, cfgs);
             if (cfgs.len == 0) {
                 std.debug.print("no MCP servers configured\n", .{});
@@ -1545,14 +1545,14 @@ pub fn main(init: std.process.Init) !void {
                 return error.McpCli;
             };
         }
-        std.debug.print("usage: zpi mcp <list|add|remove|login|logout>\n", .{});
+        std.debug.print("usage: ycode mcp <list|add|remove|login|logout>\n", .{});
         return;
     }
 
     // Load config
     var cfg = try config.load(io, alloc, init.minimal.environ);
     startup.mark(&st_t0, "argparse+config");
-    // First launch: create ~/.pi/agent so settings.json / auth.json /
+    // First launch: create ~/.ycode so settings.json / auth.json /
     // sessions/ can be written (pi does the same on its first run).
     config.ensureAgentDir(io, cfg.base_dir);
 
@@ -1570,12 +1570,12 @@ pub fn main(init: std.process.Init) !void {
     const home_borrow = platform.envGet(init.minimal.environ, "HOME") orelse
         platform.envGet(init.minimal.environ, "USERPROFILE");
     const home_dir_early = if (home_borrow) |h| alloc.dupe(u8, h) catch null else null;
-    if (platform.envGet(init.minimal.environ, "ZPI_DEBUG_BODY")) |p| {
+    if (platform.envGet(init.minimal.environ, "YCODE_DEBUG_BODY")) |p| {
         ai.debug_body_path = p;
     }
     // SSE idle timeout (pi httpIdleTimeoutMs, default 300s): no bytes for this
     // long fails the stream and the provider retry loop retries. "0" disables.
-    if (platform.envGet(init.minimal.environ, "ZPI_HTTP_IDLE_TIMEOUT_MS")) |raw| {
+    if (platform.envGet(init.minimal.environ, "YCODE_HTTP_IDLE_TIMEOUT_MS")) |raw| {
         if (std.fmt.parseInt(i64, raw, 10)) |ms| {
             if (ms >= 0) stream_guard.idle_timeout_ms = ms;
         } else |_| {}
@@ -1584,7 +1584,7 @@ pub fn main(init: std.process.Init) !void {
     // the stream — keep-alive heartbeats (blank lines/comments) do NOT reset
     // it, so a proxy that stalls upstream while heartbeating cannot hide the
     // stall from the byte-level window. "0" disables.
-    if (platform.envGet(init.minimal.environ, "ZPI_HTTP_DATA_TIMEOUT_MS")) |raw| {
+    if (platform.envGet(init.minimal.environ, "YCODE_HTTP_DATA_TIMEOUT_MS")) |raw| {
         if (std.fmt.parseInt(i64, raw, 10)) |ms| {
             if (ms >= 0) stream_guard.data_timeout_ms = ms;
         } else |_| {}
@@ -1637,14 +1637,14 @@ pub fn main(init: std.process.Init) !void {
         break :blk2 false; // conservative until the prompt confirms
     };
 
-    // Trusted projects may override settings via .pi/settings.json (pi
+    // Trusted projects may override settings via .ycode/settings.json (pi
     // settings-manager project scope): merged here so defaultTools and the
     // default model resolution below see the effective values.
     if (project_trusted) {
         cfg.loadProjectSettings(alloc, io, cwd_abs) catch {};
     }
     // Settings "HTTP idle timeout" (pi httpIdleTimeoutMs) feeds the SSE
-    // watchdog; the $ZPI_HTTP_* env vars above still win when set (they
+    // watchdog; the $YCODE_HTTP_* env vars above still win when set (they
     // were applied first, so re-apply them after the setting).
     {
         const env = init.minimal.environ;
@@ -1653,12 +1653,12 @@ pub fn main(init: std.process.Init) !void {
         // settings.retry.provider: provider-layer attempts + server-delay cap.
         ai.sse_settings.provider_max_retries = cfg.retry.provider_max_retries;
         ai.sse_settings.max_server_retry_ms = @intCast(cfg.retry.provider_max_retry_delay_ms);
-        if (platform.envGet(env, "ZPI_HTTP_IDLE_TIMEOUT_MS")) |raw| {
+        if (platform.envGet(env, "YCODE_HTTP_IDLE_TIMEOUT_MS")) |raw| {
             if (std.fmt.parseInt(i64, raw, 10)) |ms| {
                 if (ms >= 0) stream_guard.idle_timeout_ms = ms;
             } else |_| {}
         }
-        if (platform.envGet(env, "ZPI_HTTP_DATA_TIMEOUT_MS")) |raw| {
+        if (platform.envGet(env, "YCODE_HTTP_DATA_TIMEOUT_MS")) |raw| {
             if (std.fmt.parseInt(i64, raw, 10)) |ms| {
                 if (ms >= 0) stream_guard.data_timeout_ms = ms;
             } else |_| {}
@@ -1775,8 +1775,8 @@ pub fn main(init: std.process.Init) !void {
     // prints the guidance instead of crashing on models.items[0].
     if (cfg.models.items.len == 0 and print_mode and !list_models) {
         std.debug.print(
-            "No models available. Log in to a provider with `zpi` then /login <provider>,\n" ++
-                "or add a provider to {s}/models.json. See https://pi.dev/providers\n",
+            "No models available. Log in to a provider with `ycode` then /login <provider>,\n" ++
+                "or add a provider to {s}/models.json. Run /login to add a provider.\n",
             .{cfg.base_dir},
         );
         // Guidance already printed — exit 1 without a second "error:" line.
@@ -1972,12 +1972,12 @@ pub fn main(init: std.process.Init) !void {
         if (no_mcp) break :blk; // pi --no-mcp: skip MCP server loading entirely
         const user_mcp = std.fmt.allocPrint(alloc, "{s}/mcp.json", .{cfg.base_dir}) catch break :blk;
         defer alloc.free(user_mcp);
-        const proj_mcp = std.fmt.allocPrint(alloc, "{s}/.pi/mcp.json", .{cwd_abs}) catch break :blk;
+        const proj_mcp = std.fmt.allocPrint(alloc, "{s}/.ycode/mcp.json", .{cwd_abs}) catch break :blk;
         defer alloc.free(proj_mcp);
         // Untrusted projects keep only the user-level file (pi gates
-        // .pi/mcp.json behind project trust); a sentinel empty path reads
+        // .ycode/mcp.json behind project trust); a sentinel empty path reads
         // as an absent file.
-        const effective_proj: []const u8 = if (project_trusted) proj_mcp else "/nonexistent/.pi/mcp.json";
+        const effective_proj: []const u8 = if (project_trusted) proj_mcp else "/nonexistent/.ycode/mcp.json";
         const cfgs = mcp.loadConfig(alloc, io, user_mcp, effective_proj) catch break :blk;
         const mgr = alloc.create(mcp.Manager) catch break :blk;
         mgr.* = mcp.Manager.init(alloc, io);
@@ -2018,7 +2018,7 @@ pub fn main(init: std.process.Init) !void {
     // selection includes it (`--tools tool_search`, `--tools +tool_search`,
     // the defaultTools setting) or automatically when a server with
     // codemode/deferred exposure connected (pi activates the codemode script
-    // runner for codemode servers; zpi has no codemode yet, so tool_search is
+    // runner for codemode servers; ycode has no codemode yet, so tool_search is
     // the access path for those tools). Registration follows the selection:
     // excluded tools never register, and a `mcp__`-prefixed plain allowlist
     // that does not list tool_search drops it (pi _isAllowedTool).
@@ -2104,7 +2104,7 @@ pub fn main(init: std.process.Init) !void {
         .cfg = &cfg,
         .cwd_abs = cwd_abs,
         .user_mcp = std.fmt.allocPrint(alloc, "{s}/mcp.json", .{cfg.base_dir}) catch "",
-        .proj_mcp = std.fmt.allocPrint(alloc, "{s}/.pi/mcp.json", .{cwd_abs}) catch "",
+        .proj_mcp = std.fmt.allocPrint(alloc, "{s}/.ycode/mcp.json", .{cwd_abs}) catch "",
         .registry = &registry,
         .mcp_mgr = &mcp_mgr,
         .mcp_connect = &mcp_connect,
@@ -2123,8 +2123,8 @@ pub fn main(init: std.process.Init) !void {
         // placeholder model; print the guidance instead of a request to nowhere.
         if (cfg.models.items.len == 0 and !(stdin_file.isTty(io) catch true) and !mode_rpc and !mode_gui) {
             std.debug.print(
-                "No models available. Log in to a provider with `zpi` then /login <provider>,\n" ++
-                    "or add a provider to {s}/models.json. See https://pi.dev/providers\n",
+                "No models available. Log in to a provider with `ycode` then /login <provider>,\n" ++
+                    "or add a provider to {s}/models.json. Run /login to add a provider.\n",
                 .{cfg.base_dir},
             );
             std.process.exit(1);
@@ -2271,7 +2271,7 @@ pub fn main(init: std.process.Init) !void {
     // Native subagents (pi-subagents foreground subset): discover agent
     // definitions and install the host wiring (parent session + config for
     // model overrides). The subagent tool is registered unconditionally;
-    // with no definitions it explains how to add ~/.pi/agent/agents/*.md.
+    // with no definitions it explains how to add ~/.ycode/agents/*.md.
     {
         const subagent_defs = subagents_mod.discover(alloc, io, cfg.base_dir, cwd_abs);
         subagent_tool.install(&session, subagent_defs, &cfg);
@@ -2316,7 +2316,7 @@ pub fn main(init: std.process.Init) !void {
     // dirs and never block startup.
     const mig = ss.migrateLegacyDirs(alloc, io, sessions_dir) catch .{ .migrated = 0, .skipped = 0 };
     if (mig.migrated > 0 or mig.skipped > 0) {
-        std.debug.print("zpi: migrated {d} session dir(s) to lossless encoding ({d} skipped)\n", .{ mig.migrated, mig.skipped });
+        std.debug.print("ycode: migrated {d} session dir(s) to lossless encoding ({d} skipped)\n", .{ mig.migrated, mig.skipped });
     }
 
     if (list_sessions) {

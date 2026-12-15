@@ -1,9 +1,9 @@
 //! Declarative hooks (Phase I2) — `hooks.json` files that run shell
 //! scripts around agent events (pi parity: the equivalent of extension
 //! event handlers, delivered as declarative config + subprocess scripts
-//! since zpi does not embed a JS interpreter).
+//! since ycode does not embed a JS interpreter).
 //!
-//! Locations: `<agent-dir>/hooks.json` plus `<cwd>/.pi/hooks.json`
+//! Locations: `<agent-dir>/hooks.json` plus `<cwd>/.ycode/hooks.json`
 //! (project-trust gated; entries are merged, project last).
 //!
 //! Shape:
@@ -176,7 +176,7 @@ pub fn loadConfig(
     defer alloc.free(user_path);
     parseFile(alloc, io, user_path, &cfg);
     if (include_project) {
-        const proj_path = try std.fmt.allocPrint(alloc, "{s}/.pi/hooks.json", .{cwd});
+        const proj_path = try std.fmt.allocPrint(alloc, "{s}/.ycode/hooks.json", .{cwd});
         defer alloc.free(proj_path);
         parseFile(alloc, io, proj_path, &cfg);
     }

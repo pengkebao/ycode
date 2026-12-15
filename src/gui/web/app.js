@@ -1,4 +1,4 @@
-// zpi GUI entry — connection, commands, and the wiring between them.
+// ycode GUI entry — connection, commands, and the wiring between them.
 //
 // One EventSource carries everything: agent events and RPC responses.
 // Commands go over POST /api/rpc and come back on that stream, matched
@@ -188,7 +188,7 @@ async function resync() {
 // A system notification fires when the agent finishes a turn (agent_end) or
 // when a tool is waiting for approval, but only when the user is not looking
 // at the page: hidden (other tab / phone locked / window minimized) OR the
-// window simply lost focus (the zpi window is behind the terminal the user
+// window simply lost focus (the ycode window is behind the terminal the user
 // is working in — document.hidden is FALSE there, and the old hidden-only
 // check meant those completions were never announced; "每次对话都问权限，完成
 // 时却什么都没有"). While the page is visible AND focused, the user sees
@@ -213,7 +213,7 @@ function notifAvailable() {
 
 // Is the user actually LOOKING at the page right now? Hidden covers other
 // tabs / minimized / locked phone; hasFocus covers a visible window sitting
-// BEHIND the active app (the terminal the user is working in) — a common zpi
+// BEHIND the active app (the terminal the user is working in) — a common ycode
 // layout where the turn runs unattended even though document.hidden is false.
 function userWatching() {
   return !document.hidden && document.hasFocus();
@@ -248,7 +248,7 @@ function focusAndScroll() {
 function fireNotification(title, body) {
   if (!notifAvailable()) return false;
   try {
-    const n = new Notification(title, { body: body || undefined, icon: '/icons/192.png', tag: 'zpi-' + title });
+    const n = new Notification(title, { body: body || undefined, icon: '/icons/192.png', tag: 'ycode-' + title });
     n.onclick = () => { focusAndScroll(); n.close(); };
     return true;
   } catch {
@@ -262,7 +262,7 @@ function showApprovalFallbackBanner(toolName) {
   approvalBannerShown = true;
   const el = document.getElementById('approval-banner');
   if (!el) return;
-  el.textContent = 'zpi 等待审批：' + toolName;
+  el.textContent = 'ycode 等待审批：' + toolName;
   el.hidden = false;
 }
 function hideApprovalFallbackBanner() {
@@ -281,7 +281,7 @@ function onEvent(ev) {
       if (turnNotified) return;
       if (userWatching()) return; // visible + focused → user sees it live
       turnNotified = true;
-      fireNotification('zpi 回合完成', lastAssistantText());
+      fireNotification('ycode 回合完成', lastAssistantText());
       return;
     }
     case 'approval_required': {
@@ -289,7 +289,7 @@ function onEvent(ev) {
       if (approvalNotified.has(callId)) return;
       if (userWatching()) return; // visible + focused → the inline prompt shows
       approvalNotified.add(callId);
-      const fired = fireNotification('zpi 等待审批：' + (ev.name || '工具'), '');
+      const fired = fireNotification('ycode 等待审批：' + (ev.name || '工具'), '');
       if (!fired) showApprovalFallbackBanner(ev.name || '工具');
       return;
     }
@@ -371,7 +371,7 @@ async function refreshAll() {
   // Restore the last session. The server remembers which session it was
   // on (get_state.sessionId), but its history is not in the stream — fetch
   // it. If the server has none yet, switch to the last-used one.
-  const last = localStorage.getItem('zpi.session');
+  const last = localStorage.getItem('ycode.session');
   if (!state.session?.id && allSessions.length) {
     const pick = allSessions.find((x) => x.id === last) || allSessions[0];
     if (pick) await selectSession(pick, true);
@@ -382,7 +382,7 @@ async function refreshAll() {
       if (r2.success) reduce(state, r2);
     }
     // Keep the sidebar's active state in sync with the server's session.
-    if (cur) localStorage.setItem('zpi.session', cur.id);
+    if (cur) localStorage.setItem('ycode.session', cur.id);
   }
   paint();
 }
@@ -524,7 +524,7 @@ async function selectSession(x, quiet) {
   }
   const r1 = await rpc('switch_session', { name: x.path }); // pi rpc: `name` carries the path
   if (!r1.success) { restoreComposerDraft(); paint(); return; }
-  localStorage.setItem('zpi.session', x.id);
+  localStorage.setItem('ycode.session', x.id);
   // Review pane is per-session (same hazard as switchTab).
   state.changes = [];
   state.changesStale = false;
@@ -556,7 +556,7 @@ async function newSession(cwd) {
     return;
   }
   const r1 = await rpc('new_session', cwd ? { cwd } : {});
-  if (r1.success) localStorage.removeItem('zpi.session');
+  if (r1.success) localStorage.removeItem('ycode.session');
   restoreComposerDraft(); // view now belongs to the fresh (empty-draft) session
   // A fresh session has no changes; drop the previous session's pane data.
   state.changes = [];
@@ -611,7 +611,7 @@ async function syncRunning() {
   paint();
 }
 
-// Working spinner: a CSS dot ring (see .zpi-spin in app.css) advanced by
+// Working spinner: a CSS dot ring (see .ycode-spin in app.css) advanced by
 // swapping a frame class every 120ms — the same 10-step cadence as pi's
 // braille spinner, but drawn with real circles so every frame is visibly
 // different in every browser/font (font braille rendered as 1px specks, or
@@ -1011,8 +1011,8 @@ window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && themeOpen)
   const MIN = 160, MAX = () => Math.max(MIN, Math.floor(window.innerWidth * 0.5));
   const clamp = (v) => Math.min(Math.max(v, MIN), MAX());
   const apply = (key, cssVar, v) => { root.style.setProperty(cssVar, v + 'px'); localStorage.setItem(key, String(v)); };
-  const saved = localStorage.getItem('zpi.sideW'); if (saved) root.style.setProperty('--side-w', clamp(+saved) + 'px');
-  const savedR = localStorage.getItem('zpi.rightW'); if (savedR) root.style.setProperty('--right-w', clamp(+savedR) + 'px');
+  const saved = localStorage.getItem('ycode.sideW'); if (saved) root.style.setProperty('--side-w', clamp(+saved) + 'px');
+  const savedR = localStorage.getItem('ycode.rightW'); if (savedR) root.style.setProperty('--right-w', clamp(+savedR) + 'px');
   window.addEventListener('resize', () => { // the window may have shrunk
     const a = root.style.getPropertyValue('--side-w'); if (a) root.style.setProperty('--side-w', clamp(parseInt(a, 10) || MIN) + 'px');
     const b = root.style.getPropertyValue('--right-w'); if (b) root.style.setProperty('--right-w', clamp(parseInt(b, 10) || MIN) + 'px');
@@ -1041,8 +1041,8 @@ window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && themeOpen)
       h.addEventListener('pointercancel', up);
     });
   };
-  bind('resize-left', '--side-w', 'zpi.sideW', false);
-  bind('resize-right', '--right-w', 'zpi.rightW', true);
+  bind('resize-left', '--side-w', 'ycode.sideW', false);
+  bind('resize-right', '--right-w', 'ycode.rightW', true);
 })();
 
 // ---- chrome wiring ---------------------------------------------------------
@@ -1296,14 +1296,14 @@ r.transcript = function () {
     w.innerHTML = `
       <div class="onboarding">
         <h1>还没有配置模型</h1>
-        <p>zpi 和 pi 共用配置。在终端里运行 <code>zpi</code> 然后 <code>/login &lt;provider&gt;</code>，或在
+        <p>ycode 和 pi 共用配置。在终端里运行 <code>ycode</code> 然后 <code>/login &lt;provider&gt;</code>，或在
         <code>~/.pi/agent/models.json</code> 里添加一个供应商。</p>
         <p>配置好后刷新这个页面。文档：<a href="https://pi.dev/providers" target="_blank" rel="noopener">pi.dev/providers</a></p>
       </div>`;
     w.classList.add('onboard');
   } else if (w.classList.contains('onboard')) {
     w.classList.remove('onboard');
-    w.innerHTML = `<div class="welcome-logo" aria-hidden="true"><svg viewBox="0 0 24 24" width="48" height="48"><rect x="1" y="1" width="22" height="22" rx="6" style="fill: var(--accent)"/><path d="M7 8h10l-6.5 7.5H17V18H7l6.5-7.5H7z" fill="#0f1113"/></svg></div><h1>zpi</h1><p>pi coding agent 的 Zig 实现。在下面输入，<kbd>@</kbd> 引用文件。</p>`;
+    w.innerHTML = `<div class="welcome-logo" aria-hidden="true"><svg viewBox="0 0 24 24" width="48" height="48"><rect x="1" y="1" width="22" height="22" rx="6" style="fill: var(--accent)"/><path d="M7 8h10l-6.5 7.5H17V18H7l6.5-7.5H7z" fill="#0f1113"/></svg></div><h1>ycode</h1><p>pi coding agent 的 Zig 实现。在下面输入，<kbd>@</kbd> 引用文件。</p>`;
   }
 };
 

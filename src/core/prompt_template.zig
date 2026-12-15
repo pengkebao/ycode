@@ -1,6 +1,6 @@
 //! Prompt templates (pi core/prompt-templates.js).
 //!
-//! Discovery: `<agent-dir>/prompts/*.md` (user) + `<cwd>/.pi/prompts/*.md`
+//! Discovery: `<agent-dir>/prompts/*.md` (user) + `<cwd>/.ycode/prompts/*.md`
 //! (project). Template name = file stem. Frontmatter (`---` block) is
 //! stripped; `description` / `argument-hint` are recognised but only used
 //! for display.
@@ -19,25 +19,25 @@ pub const Template = struct {
     name: []u8,
     content: []u8, // body after frontmatter strip (owned)
     description: []u8, // frontmatter description or first line (owned)
-    /// Autocomplete source tag scope: "u" user (~/.pi/agent) or "p" project
+    /// Autocomplete source tag scope: "u" user (~/.ycode) or "p" project
     /// (pi getAutocompleteSourceTag renders it as `[u]`/`[p]` prefix).
     scope: []const u8 = "p",
 };
 
-/// Discover templates: agent_dir/prompts + cwd/.pi/prompts. Later entries
+/// Discover templates: agent_dir/prompts + cwd/.ycode/prompts. Later entries
 /// (project) win on name clash (they are found first during lookup).
 pub fn discover(
     alloc: std.mem.Allocator,
     io: std.Io,
     agent_dir: []const u8,
     cwd: []const u8,
-    /// Project-trust gate (pi): when false, cwd/.pi/prompts is skipped.
+    /// Project-trust gate (pi): when false, cwd/.ycode/prompts is skipped.
     include_project: bool,
 ) []Template {
     var list = std.array_list.Managed(Template).init(alloc);
     // Project first so user-level entries cannot shadow project ones.
     if (include_project) {
-        const proj = std.fmt.allocPrint(alloc, "{s}/.pi/prompts", .{cwd}) catch return list.toOwnedSlice() catch return &.{};
+        const proj = std.fmt.allocPrint(alloc, "{s}/.ycode/prompts", .{cwd}) catch return list.toOwnedSlice() catch return &.{};
         defer alloc.free(proj);
         addDir(&list, alloc, io, proj, "p");
     }

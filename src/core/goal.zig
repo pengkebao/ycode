@@ -1,5 +1,5 @@
 //! Native /goal — a completion condition the session keeps working toward
-//! (Claude Code /goal, pi-code goal.ts subset, zpi-native).
+//! (Claude Code /goal, pi-code goal.ts subset, ycode-native).
 //!
 //! Loop: `/goal <condition>` sets the goal and kicks off a turn whose
 //! directive is the condition itself. After EVERY turn, an evaluator (the

@@ -1,5 +1,5 @@
 //! Native memory — durable facts across sessions (pi-memory subset,
-//! zpi-native: plain markdown, no external search binary).
+//! ycode-native: plain markdown, no external search binary).
 //!
 //! Layout (`<agent_dir>/memory/`):
 //!   MEMORY.md       curated long-term memory (injected into the system
@@ -15,7 +15,7 @@
 //! gets a <memory> block built once per session (KV-cache-stable: built at
 //! session start and after long_term writes mark it dirty, not per turn).
 //!
-//! No semantic search (qmd is an external binary — zpi's zero-dep rule);
+//! No semantic search (qmd is an external binary — ycode's zero-dep rule);
 //! grep-style `read` covers retrieval well enough at personal-memory scale.
 
 const std = @import("std");

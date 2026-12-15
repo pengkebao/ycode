@@ -82,7 +82,7 @@ pub const Event = union(enum) {
     /// A run is about to start from a user prompt. BLOCKING: a handler may
     /// return a system-prompt override (JSON: {"systemPrompt":"..."}) which
     /// replaces the turn's system prompt (pi BeforeAgentStartEventResult
-    /// systemPrompt; zpi implements the systemPrompt part only — custom
+    /// systemPrompt; ycode implements the systemPrompt part only — custom
     /// message drafts are a pi SessionManager concept).
     before_agent_start: BeforeAgentStartPayload,
     /// The user ran `!cmd` / `!!cmd` locally. BLOCKING: returning a reason

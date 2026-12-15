@@ -1,4 +1,4 @@
-//! Configurable keybindings (G7) — `~/.pi/agent/keybindings.json`.
+//! Configurable keybindings (G7) — `~/.ycode/keybindings.json`.
 //!
 //! Maps UI actions to keys. Format mirrors pi: an object where each value is
 //! a key name string or an array of them:

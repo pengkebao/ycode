@@ -1,4 +1,4 @@
-//! Terminal capability probe — the shared basis of `zpi doctor` and the
+//! Terminal capability probe — the shared basis of `ycode doctor` and the
 //! TUI's automatic degradation (`tui_mode = auto`, issue #2).
 //!
 //! Pure function of (environment, platform, console setup result) so the
@@ -13,7 +13,7 @@
 //!    "color":"truecolor|256|16","utf8":true,"vt":true,"altScreen":false,
 //!    "cjkWidth":"calibrated|default",
 //!    "degradations":["inline-mode","256-color",...],
-//!    "suggestion":"zpi gui"}
+//!    "suggestion":"ycode gui"}
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -87,7 +87,7 @@ pub const Report = struct {
     /// Fixed capacity: there are only 6 degradation kinds, so no allocation.
     degradations_buf: [8]Degradation = undefined,
     degradations_len: u8 = 0,
-    /// The conhost-without-VT case (or an explicit ZPI_ALT_SCREEN=0): inline
+    /// The conhost-without-VT case (or an explicit YCODE_ALT_SCREEN=0): inline
     /// mode keeps the transcript in the scrollback.
     inline_forced: bool = false,
 
@@ -124,7 +124,7 @@ pub const Report = struct {
     }
 
     /// `true` when any degradation is active — doctor prints the
-    /// "use zpi gui" suggestion and the TUI shows its inline-mode notice.
+    /// "use ycode gui" suggestion and the TUI shows its inline-mode notice.
     pub fn degraded(self: *const Report) bool {
         return self.degradations_len > 0;
     }
@@ -153,7 +153,7 @@ pub const Report = struct {
             if (i > 0) try o.append(',');
             try o.print("\"{s}\"", .{d.name()});
         }
-        try o.print("],\"suggestion\":\"{s}\"}}", .{if (self.degraded()) "zpi gui" else ""});
+        try o.print("],\"suggestion\":\"{s}\"}}", .{if (self.degraded()) "ycode gui" else ""});
         return o.toOwnedSlice();
     }
 };
@@ -183,7 +183,7 @@ pub const Inputs = struct {
     platform: Platform,
     setup: ConsoleSetup = .{},
     /// Returns the value for `key` or null. Called for TERM, COLORTERM,
-    /// TERM_PROGRAM, WT_SESSION, TMUX, STY, ConEmuANSI, ANSICON, ZPI_ALT_SCREEN.
+    /// TERM_PROGRAM, WT_SESSION, TMUX, STY, ConEmuANSI, ANSICON, YCODE_ALT_SCREEN.
     env_get: *const fn (ctx: ?*anyopaque, key: []const u8) ?[]const u8,
     ctx: ?*anyopaque = null,
 
@@ -254,7 +254,7 @@ pub fn probeFrom(in: Inputs) Report {
     // ---- degradations ------------------------------------------------
     // conhost without VT is the case inline mode exists for: no alt screen
     // (the transcript would vanish on exit) and no reliable cursor control.
-    const alt_env = in.get("ZPI_ALT_SCREEN");
+    const alt_env = in.get("YCODE_ALT_SCREEN");
     const forced_inline = if (alt_env) |v| std.mem.eql(u8, v, "0") else false;
     const forced_fullscreen = if (alt_env) |v| std.mem.eql(u8, v, "1") else false;
     r.inline_forced = forced_inline;
@@ -323,13 +323,13 @@ test "probeFrom: Windows Terminal → truecolor, fullscreen" {
     try std.testing.expect(!r.degraded());
 }
 
-test "probeFrom: ZPI_ALT_SCREEN overrides the decision both ways" {
-    const conhost_vt = TestEnv{ .kv = &.{ .{ "TERM", "" }, .{ "ZPI_ALT_SCREEN", "0" } } };
+test "probeFrom: YCODE_ALT_SCREEN overrides the decision both ways" {
+    const conhost_vt = TestEnv{ .kv = &.{ .{ "TERM", "" }, .{ "YCODE_ALT_SCREEN", "0" } } };
     const a = probeFrom(conhost_vt.inputs(.windows, .{ .vt = true, .cjk_calibrated = true }));
     try std.testing.expect(!a.alt_screen);
     try std.testing.expect(a.inline_forced);
 
-    const conhost_novt = TestEnv{ .kv = &.{ .{ "TERM", "" }, .{ "ZPI_ALT_SCREEN", "1" } } };
+    const conhost_novt = TestEnv{ .kv = &.{ .{ "TERM", "" }, .{ "YCODE_ALT_SCREEN", "1" } } };
     const b = probeFrom(conhost_novt.inputs(.windows, .{ .vt = false }));
     try std.testing.expect(b.alt_screen);
     try std.testing.expect(!hasDeg(b, .inline_mode));
@@ -388,7 +388,7 @@ test "Report.toJson matches the documented shape" {
         "{\"terminal\":\"conhost\",\"displayName\":\"Windows Console (conhost / cmd.exe)\"," ++
             "\"color\":\"16\",\"utf8\":true,\"vt\":false,\"altScreen\":false," ++
             "\"cjkWidth\":\"default\",\"degradations\":[\"inline-mode\",\"no-vt\"]," ++
-            "\"suggestion\":\"zpi gui\"}",
+            "\"suggestion\":\"ycode gui\"}",
         json,
     );
 }

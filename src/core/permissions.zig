@@ -1,9 +1,9 @@
-//! Native permission engine (pi-permission-system subset, zpi-native).
+//! Native permission engine (pi-permission-system subset, ycode-native).
 //!
 //! pi's extension carries OpenCode-style rules over agent markdown files,
-//! zellij modals and config UIs (~7k lines). zpi's version is the core
+//! zellij modals and config UIs (~7k lines). ycode's version is the core
 //! decision engine only: rules live in settings.json (global +
-//! project `.pi/settings.json`, project overrides — same merge as every
+//! project `.ycode/settings.json`, project overrides — same merge as every
 //! other settings key), and enforcement sits in `Session.execTool`, the
 //! single path every tool call takes.
 //!
@@ -27,7 +27,7 @@
 //!     means every rule is skipped entirely)
 //!   - "ask" needs a frontend: GUI uses the approval Gate; TUI and headless
 //!     (-p) have no interactive channel, so ask degrades to allow there
-//!     unless zpi is run with --strict-permissions (ask → deny).
+//!     unless ycode is run with --strict-permissions (ask → deny).
 
 const std = @import("std");
 

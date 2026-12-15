@@ -1,6 +1,6 @@
 //! Configuration: native pi (pi.dev) format.
 //!
-//! Agent dir: `PI_CODING_AGENT_DIR` env var, else `~/.pi/agent`.
+//! Agent dir: `YCODE_AGENT_DIR` env var, else `~/.ycode`.
 //!   <agent-dir>/models.json   — custom providers/models:
 //!     { "providers": { "<id>": { "baseUrl", "api", "apiKey", "authHeader",
 //!                                "models": [{ "id", "name", "contextWindow",
@@ -33,7 +33,7 @@ pub const RetrySettings = struct {
     max_agent_delay_ms: u32 = 60_000,
     /// Provider-layer attempts after the first (settings.retry.provider.maxRetries,
     /// default 3 — pi leaves it to the SDK, whose default is 2 + the
-    /// retryProviderRequest budget; 3 matches zpi's historical behaviour).
+    /// retryProviderRequest budget; 3 matches ycode's historical behaviour).
     provider_max_retries: u32 = 3,
     /// Maximum server-requested delay before failing
     /// (settings.retry.provider.maxRetryDelayMs, default 60 s).
@@ -310,7 +310,7 @@ pub const Config = struct {
     web_settings: WebSettingsSnapshot = .{},
 
     // ---- Settings-menu values (pi settings-manager, persisted so pi and
-    // zpi agree on settings.json). Defaults are pi's SETTINGS_DEFAULTS. ----
+    // ycode agree on settings.json). Defaults are pi's SETTINGS_DEFAULTS. ----
     /// "hideThinkingBlock": hide thinking blocks (pi default false).
     hide_thinking: bool = false,
     /// "enableSkillCommands": register skills as /skill:name (pi default true).
@@ -339,7 +339,7 @@ pub const Config = struct {
     /// "fullscreenExitOutput": "transcript" (pi default) | "resume-hint".
     fullscreen_exit_output: enum { transcript, resume_hint } = .transcript,
     /// "transport": "sse" | "websocket" | "websocket-cached" | "auto"
-    /// (pi default "auto"). zpi only speaks SSE; stored for pi.
+    /// (pi default "auto"). ycode only speaks SSE; stored for pi.
     transport: enum { sse, websocket, websocket_cached, auto } = .auto,
     /// "sessionShareDestination": "auto" | "gist" | "radius" (pi default auto).
     share_destination: enum { auto, gist, radius } = .auto,
@@ -349,7 +349,7 @@ pub const Config = struct {
     mermaid: enum { off, final, streaming } = .streaming,
     /// "collapseChangelog" (pi default false).
     collapse_changelog: bool = false,
-    /// "images.autoResize" (pi default true) — zpi always downsizes large
+    /// "images.autoResize" (pi default true) — ycode always downsizes large
     /// images to the 2000x2000 model cap; false is honoured by skipping it.
     auto_resize_images: bool = true,
     /// "images.blockImages" (pi default false): strip image blocks before
@@ -660,7 +660,7 @@ pub const Config = struct {
     /// Persist current settings (compaction, default model) to
     /// <agent-dir>/settings.json, preserving unrelated fields.
     /// Apply one settings.json JSON object (shared by the global agent-dir
-    /// settings and the project `.pi/settings.json`, which overrides — pi
+    /// settings and the project `.ycode/settings.json`, which overrides — pi
     /// settings-manager project scope). Fields already set are freed/re-set.
     fn applySettingsValue(self: *Config, alloc: std.mem.Allocator, root: std.json.ObjectMap) void {
         if (strIn(root, "defaultProvider")) |dp| {
@@ -968,14 +968,14 @@ pub const Config = struct {
         }
     }
 
-    /// Load `<cwd>/.pi/settings.json` (project scope) on top of the global
+    /// Load `<cwd>/.ycode/settings.json` (project scope) on top of the global
     /// settings. Project-trust gated: the caller only invokes this when the
     /// project is trusted (pi settings-manager project scope).
     
 
 pub fn loadProjectSettings(self: *Config, alloc: std.mem.Allocator, io: std.Io, cwd: []const u8) !void {
         var buf: [1 << 20]u8 = undefined;
-        const joined = std.fmt.allocPrint(alloc, "{s}/.pi/settings.json", .{cwd}) catch return error.OutOfMemory;
+        const joined = std.fmt.allocPrint(alloc, "{s}/.ycode/settings.json", .{cwd}) catch return error.OutOfMemory;
         defer alloc.free(joined);
         const data = std.Io.Dir.cwd().readFile(io, joined, &buf) catch return error.NotFound;
         const parsed = std.json.parseFromSlice(std.json.Value, alloc, data, .{}) catch return error.InvalidJson;
@@ -986,7 +986,7 @@ pub fn loadProjectSettings(self: *Config, alloc: std.mem.Allocator, io: std.Io, 
         };
         self.applySettingsValue(alloc, root);
         // modelThinkingLevels need the model list (already loaded by now);
-        // the project file is <cwd>/.pi/settings.json.
+        // the project file is <cwd>/.ycode/settings.json.
         if (std.fmt.allocPrint(alloc, "{s}/.pi", .{cwd})) |pi_dir| {
             defer alloc.free(pi_dir);
             applyModelThinkingOverrides(self, alloc, io, pi_dir);
@@ -1446,7 +1446,7 @@ fn appendJsonString(out: *std.array_list.Managed(u8), s: []const u8) !void {
 
 // ── Built-in provider catalog (generated from pi-ai's model catalog) ──
 // tools/gen_catalog.py regenerates src/ai/catalog.json from pi 1.9.1:
-// chat models on the four wire protocols zpi implements, from providers
+// chat models on the four wire protocols ycode implements, from providers
 // that authenticate with a plain API-key env var (~34 providers, ~1300
 // models: openai-completions / anthropic-messages / openai-responses /
 // google-generative-ai).
@@ -1609,9 +1609,9 @@ fn resolveValue(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, environ: 
 
 // ── Load ────────────────────────────────────────────────────────────
 
-/// Create the agent dir (`~/.pi/agent`) if it does not exist yet. pi does
+/// Create the agent dir (`~/.ycode`) if it does not exist yet. pi does
 /// this on first launch (its first run also writes empty auth.json /
-/// models-store.json there); zpi only needs the directory so that
+/// models-store.json there); ycode only needs the directory so that
 /// settings.json, auth.json and sessions/ can be written later.
 /// Errors are swallowed: a read-only home still allows a running session,
 /// it just cannot persist anything.
@@ -1620,16 +1620,16 @@ pub fn ensureAgentDir(io: std.Io, base_dir: []const u8) void {
     std.Io.Dir.cwd().createDirPath(io, base_dir) catch {};
 }
 
-/// Load config from the pi agent dir (PI_CODING_AGENT_DIR or ~/.pi/agent).
+/// Load config from the pi agent dir (YCODE_AGENT_DIR or ~/.ycode).
 /// Compute the base dir without loading models (for CLI subcommands like
 /// `mcp list` that don't need a model configured).
 pub fn baseDir(alloc: std.mem.Allocator, environ: std.process.Environ) ![]u8 {
-    const env_dir = platform.envGet(environ, "PI_CODING_AGENT_DIR") orelse
-        platform.envGet(environ, "RPI_CODING_AGENT_DIR");
+    const env_dir = platform.envGet(environ, "YCODE_AGENT_DIR") orelse
+        platform.envGet(environ, "RYCODE_AGENT_DIR");
     if (env_dir) |dir| return alloc.dupe(u8, std.mem.sliceTo(dir, 0));
     const home = platform.envGet(environ, "HOME") orelse
         platform.envGet(environ, "USERPROFILE") orelse return error.NoHome;
-    return std.fs.path.join(alloc, &.{ std.mem.sliceTo(home, 0), ".pi", "agent" });
+    return std.fs.path.join(alloc, &.{ std.mem.sliceTo(home, 0), ".ycode" });
 }
 
 pub fn load(io: std.Io, alloc: std.mem.Allocator, environ: std.process.Environ) !Config {
@@ -1642,15 +1642,15 @@ pub fn load(io: std.Io, alloc: std.mem.Allocator, environ: std.process.Environ) 
     errdefer cfg.deinit(alloc);
 
     // 1. Determine base dir
-    const env_dir = platform.envGet(environ, "PI_CODING_AGENT_DIR") orelse
-        platform.envGet(environ, "RPI_CODING_AGENT_DIR");
+    const env_dir = platform.envGet(environ, "YCODE_AGENT_DIR") orelse
+        platform.envGet(environ, "RYCODE_AGENT_DIR");
     if (env_dir) |dir| {
         cfg.base_dir = try alloc.dupe(u8, std.mem.sliceTo(dir, 0));
     } else {
         // Windows has no HOME; USERPROFILE is the equivalent.
         const home = platform.envGet(environ, "HOME") orelse
             platform.envGet(environ, "USERPROFILE") orelse return error.NoHome;
-        cfg.base_dir = try std.fs.path.join(alloc, &.{ std.mem.sliceTo(home, 0), ".pi", "agent" });
+        cfg.base_dir = try std.fs.path.join(alloc, &.{ std.mem.sliceTo(home, 0), ".ycode" });
     }
 
     var buf: [1 << 20]u8 = undefined;

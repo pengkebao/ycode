@@ -34,7 +34,7 @@ fn gitDescribe(b: *std.Build) []const u8 {
 fn nextVersion(b: *std.Build) []const u8 {
     const io = std.Io.Threaded.global_single_threaded.io();
     const src = std.Io.Dir.cwd().readFileAlloc(io, "site/index.html", b.allocator, .limited(1 << 20)) catch return "0.0.0";
-    const marker = "zpi  v";
+    const marker = "ycode  v";
     const i = std.mem.indexOf(u8, src, marker) orelse return "0.0.0";
     const rest = src[i + marker.len ..];
     var end: usize = 0;
@@ -101,11 +101,11 @@ pub fn build(b: *std.Build) void {
         // `extern "kernel32"`, but the screen-buffer / VT-processing functions
         // are pulled in late, so link kernel32 explicitly for the cross target.
         root.linkSystemLibrary("kernel32", .{});
-        // ShellExecuteW (zpi gui → open the browser).
+        // ShellExecuteW (ycode gui → open the browser).
         root.linkSystemLibrary("shell32", .{});
     }
     const exe = b.addExecutable(.{
-        .name = "zpi",
+        .name = "ycode",
         .root_module = root,
     });
 

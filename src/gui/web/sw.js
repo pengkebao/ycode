@@ -1,4 +1,4 @@
-// zpi service worker — offline shell + static cache.
+// ycode service worker — offline shell + static cache.
 //
 // The backend serves every asset with `Cache-Control: no-store` (freshness is
 // the server's job), so ALL caching lives here. Three rules:
@@ -14,8 +14,8 @@
 // different SW), the browser installs the new worker and `activate` deletes the
 // old cache — so an upgrade always shows the new UI.
 
-const VERSION = 'zpi-0.2.0';
-const CACHE = 'zpi-static-' + VERSION;
+const VERSION = 'ycode-0.2.0';
+const CACHE = 'ycode-static-' + VERSION;
 
 // Everything the shell needs to paint offline. Must match the server's static
 // asset table (src/gui/server.zig).

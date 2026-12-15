@@ -14,7 +14,7 @@
 //!
 //! Best-effort throughout: a missing/unwritable directory yields
 //! `.no_lock_dir` and the caller treats the session as unlocked (with a
-//! warning) — a lock must never make zpi unusable.
+//! warning) — a lock must never make ycode unusable.
 
 const std = @import("std");
 const builtin = @import("builtin");

@@ -1,6 +1,6 @@
 //! MCP (Model Context Protocol) client — stdio transport.
 //!
-//! Reads `mcp.json` (user `<agent-dir>/mcp.json` + project `.pi/mcp.json`,
+//! Reads `mcp.json` (user `<agent-dir>/mcp.json` + project `.ycode/mcp.json`,
 //! project overrides a user entry with the same name), spawns every enabled
 //! stdio server, performs the JSON-RPC handshake
 //! (initialize → notifications/initialized → tools/list) and registers each
@@ -39,7 +39,7 @@ pub const ServerConfig = struct {
     enabled: bool = true,
     description: ?[]const u8 = null,
     /// Tool exposure: "codemode" (pi default), "deferred", "direct", "hidden".
-    /// zpi has no codemode, so codemode tools (like deferred ones) are not
+    /// ycode has no codemode, so codemode tools (like deferred ones) are not
     /// declared; `tool_search` (auto-activated) loads them on demand. Only
     /// "hidden" suppresses registration entirely.
     exposure: ?[]const u8 = null,
@@ -667,7 +667,7 @@ fn connectStdio(self: *Server, cfg: ServerConfig) !void {
         try statelessDiscover(self);
         return;
     }
-    const init_params = "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"zpi\",\"version\":\"0.2.0\"}}";
+    const init_params = "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"ycode\",\"version\":\"0.2.0\"}}";
     const init_res = request(self, "initialize", init_params) catch |e| {
         // pi: not after a timeout (that server ignores unknown requests) —
         // but a rejection (error / EOF right after spawn) is the stateless
@@ -764,7 +764,7 @@ fn connectHttp(self: *Server, cfg: ServerConfig) !void {
     // 1) initialize (pi parity: latest advertised revision; a server that
     // rejects it is probed with `server/discover` — the MCP 2026-07-28
     // stateless revision, no handshake and no session).
-    const init_params = "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"zpi\",\"version\":\"0.2.0\"}}";
+    const init_params = "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"ycode\",\"version\":\"0.2.0\"}}";
     const init_res = httpRequest(self, "initialize", init_params) catch {
         // HTTP 4xx / transport rejection: probe the stateless revision.
         self.stateless = true;

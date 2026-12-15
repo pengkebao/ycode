@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>zpi — pi coding agent 的 Zig 实现</title>
-<meta name="description" content="zpi 是 pi coding agent 的行为级重实现：单二进制、零依赖、和 pi 共用配置与会话。macOS / Linux / Windows。">
+<title>ycode — YCODE coding agent，纯 Zig 实现</title>
+<meta name="description" content="ycode 是 pi coding agent 的行为级重实现：单二进制、零依赖、和 pi 共用配置与会话。macOS / Linux / Windows。">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#0f1113">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%23a798d7'/%3E%3Cpath d='M7 8h10l-6.5 7.5H17V18H7l6.5-7.5H7z' fill='%230f1113'/%3E%3C/svg%3E">
@@ -13,14 +13,14 @@
 <body>
 
 <header class="top">
-  <a class="brand" href="#"><span class="brand-logo" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20"><rect x="1" y="1" width="22" height="22" rx="6" fill="#a798d7"/><path d="M7 8h10l-6.5 7.5H17V18H7l6.5-7.5H7z" fill="#0f1113"/></svg></span><span>zpi</span></a>
+  <a class="brand" href="#"><span class="brand-logo" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20"><rect x="1" y="1" width="22" height="22" rx="6" fill="#a798d7"/><path d="M7 8h10l-6.5 7.5H17V18H7l6.5-7.5H7z" fill="#0f1113"/></svg></span><span>ycode</span></a>
   <nav>
     <a href="#install">安装</a>
     <a href="#why">为什么</a>
     <a href="#features">特性</a>
     <a href="#gui">Web 模式</a>
     <a href="#pi">与 pi</a>
-    <a href="https://github.com/pengkebao/zpi">GitHub</a>
+    <a href="https://github.com/pengkebao/ycode">GitHub</a>
   </nav>
 </header>
 
@@ -28,20 +28,20 @@
 
 <section class="hero">
   <h1>终端里的编码智能体，<br>一个文件，零依赖。</h1>
-  <p class="lede">zpi 是 <a href="https://pi.dev">pi coding agent</a> 的 Zig 重实现。和 pi 共用配置、会话、快捷键与扩展——换一个可执行文件，其余不变。</p>
+  <p class="lede">ycode 是 <a href="https://pi.dev">pi coding agent</a> 的 Zig 重实现。和 pi 共用配置、会话、快捷键与扩展——换一个可执行文件，其余不变。</p>
 
   <div class="install-cmd" x-data>
-    <code>curl -fsSL https://zpi.yumakeji.cn/install.sh | sh</code>
-    <button class="copy" data-copy="curl -fsSL https://zpi.yumakeji.cn/install.sh | sh" aria-label="复制安装命令">复制</button>
+    <code>curl -fsSL https://ycode.yumakeji.cn/install.sh | sh</code>
+    <button class="copy" data-copy="curl -fsSL https://ycode.yumakeji.cn/install.sh | sh" aria-label="复制安装命令">复制</button>
   </div>
-  <p class="install-alt"><span>Windows PowerShell：</span><code>irm https://zpi.yumakeji.cn/install.ps1 | iex</code>
-    <button class="copy copy-inline" data-copy="irm https://zpi.yumakeji.cn/install.ps1 | iex">复制</button>
+  <p class="install-alt"><span>Windows PowerShell：</span><code>irm https://ycode.yumakeji.cn/install.ps1 | iex</code>
+    <button class="copy copy-inline" data-copy="irm https://ycode.yumakeji.cn/install.ps1 | iex">复制</button>
     <span class="sep">·</span><a href="#download">手动下载</a></p>
 
-  <div class="term" id="demo" aria-label="zpi 会话演示">
-    <div class="term-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="term-title">zpi — ~/Projects/rpi-zig</span></div>
+  <div class="term" id="demo" aria-label="ycode 会话演示">
+    <div class="term-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="term-title">ycode — ~/Projects/rpi-zig</span></div>
     <pre class="term-body" id="demo-body"></pre>
-    <noscript><pre class="term-body">zpi  v0.3.0
+    <noscript><pre class="term-body">ycode  v0.3.0
 Press ctrl+o to show full startup help and loaded resources.
 
   看看这个项目有几个 .zig 文件，一句话总结
@@ -68,10 +68,10 @@ Press ctrl+o to show full startup help and loaded resources.
     </div>
     <div>
       <h3>和 pi 一模一样</h3>
-      <p>读同一个 <code>~/.pi/agent/</code>：模型配置、API key、会话记录、主题、skills、MCP 服务器全部共用。pi 和 zpi 可以在同一台机器上交替使用。</p>
+      <p>读同一个 <code>~/.ycode/</code>：模型配置、API key、会话记录、主题、skills、MCP 服务器全部共用。pi 和 ycode 可以在同一台机器上交替使用。</p>
     </div>
   </div>
-  <p class="why-note">不是为了替代 pi，是为了给你多一个选择：当你不想装 Node，或者想要一个能塞进 Docker 镜像的 agent，zpi 在那里。</p>
+  <p class="why-note">不是为了替代 pi，是为了给你多一个选择：当你不想装 Node，或者想要一个能塞进 Docker 镜像的 agent，ycode 在那里。</p>
 </section>
 
 <section id="features" class="section">
@@ -122,7 +122,7 @@ Press ctrl+o to show full startup help and loaded resources.
 
 <section id="gui" class="section">
   <h2>Web 模式</h2>
-  <p><code>zpi gui</code> 把同一个 agent 装进浏览器：本地起一个零依赖 HTTP 服务，打开页面就能用——三栏布局、流式渲染、Codex 式的纯控件操作（没有斜杠命令可记）。手机、平板、远程机器上都能操作同一台服务器上的 agent。</p>
+  <p><code>ycode gui</code> 把同一个 agent 装进浏览器：本地起一个零依赖 HTTP 服务，打开页面就能用——三栏布局、流式渲染、Codex 式的纯控件操作（没有斜杠命令可记）。手机、平板、远程机器上都能操作同一台服务器上的 agent。</p>
   <div class="feat-grid">
     <div class="feat">
       <h3>项目分组会话</h3>
@@ -142,7 +142,7 @@ Press ctrl+o to show full startup help and loaded resources.
     </div>
     <div class="feat">
       <h3>远程控制</h3>
-      <p><code>--host 0.0.0.0</code> + <code>ZPI_GUI_TOKEN</code>：手机浏览器连家里的服务器，token 鉴权，Origin 校验防 CSRF。</p>
+      <p><code>--host 0.0.0.0</code> + <code>YCODE_GUI_TOKEN</code>：手机浏览器连家里的服务器，token 鉴权，Origin 校验防 CSRF。</p>
     </div>
     <div class="feat">
       <h3>零前端依赖</h3>
@@ -150,23 +150,23 @@ Press ctrl+o to show full startup help and loaded resources.
     </div>
   </div>
   <div class="install-cmd wide">
-    <code>zpi gui --port 8787</code>
-    <button class="copy" data-copy="zpi gui --port 8787" aria-label="复制">复制</button>
+    <code>ycode gui --port 8787</code>
+    <button class="copy" data-copy="ycode gui --port 8787" aria-label="复制">复制</button>
   </div>
-  <p class="install-alt">启动后控制台会打印带 token 的 URL，浏览器打开即可。远程：<code>zpi gui --host 0.0.0.0</code>（详见 <a href="https://github.com/pengkebao/zpi/blob/main/docs/remote.md">docs/remote.md</a>）。</p>
+  <p class="install-alt">启动后控制台会打印带 token 的 URL，浏览器打开即可。远程：<code>ycode gui --host 0.0.0.0</code>（详见 <a href="https://github.com/pengkebao/ycode/blob/main/docs/remote.md">docs/remote.md</a>）。</p>
 </section>
 
 <section id="pi" class="section">
   <h2>与 pi 的兼容性</h2>
-  <p>zpi 以 pi 1.7.0 为基准做行为级对齐——不是“兼容”，是“一样”。下表是实测结果。</p>
+  <p>ycode 以 pi 1.7.0 为基准做行为级对齐——不是“兼容”，是“一样”。下表是实测结果。</p>
   <table class="compat">
     <thead><tr><th>层面</th><th>状态</th><th>说明</th></tr></thead>
     <tbody>
-      <tr><td>配置目录</td><td class="ok">共用</td><td><code>~/.pi/agent/</code>：models.json、auth.json、settings.json、skills、themes、sessions</td></tr>
+      <tr><td>配置目录</td><td class="ok">共用</td><td><code>~/.ycode/</code>：models.json、auth.json、settings.json、skills、themes、sessions</td></tr>
       <tr><td>命令行参数</td><td class="ok">一致</td><td><code>-p</code> <code>-c</code> <code>-r</code> <code>-m</code> <code>--thinking</code> <code>--mode json|rpc</code> <code>--no-tools</code> …</td></tr>
       <tr><td>斜杠命令</td><td class="ok">一致</td><td><code>/login</code> <code>/model</code> <code>/compact</code> <code>/resume</code> <code>/fork</code> <code>/export</code> <code>/settings</code> <code>/themes</code> …</td></tr>
       <tr><td>快捷键</td><td class="ok">一致</td><td>ctrl+c / ctrl+d / esc / alt+enter / ctrl+o / ctrl+v …</td></tr>
-      <tr><td>会话格式</td><td class="ok">共用</td><td>jsonl，pi 能读 zpi 的会话，zpi 能读 pi 的</td></tr>
+      <tr><td>会话格式</td><td class="ok">共用</td><td>jsonl，pi 能读 ycode 的会话，ycode 能读 pi 的</td></tr>
       <tr><td>主题 / Skills</td><td class="ok">共用</td><td>同一套 JSON 主题引擎、同一套 SKILL.md 发现机制</td></tr>
     </tbody>
   </table>
@@ -177,13 +177,13 @@ Press ctrl+o to show full startup help and loaded resources.
   <div class="install-grid">
     <div>
       <h3>macOS / Linux</h3>
-      <div class="install-cmd"><code>curl -fsSL https://zpi.yumakeji.cn/install.sh | sh</code><button class="copy" data-copy="curl -fsSL https://zpi.yumakeji.cn/install.sh | sh">复制</button></div>
-      <p>装到 <code>~/.local/bin/zpi</code>，校验 SHA256，不改你的 shell 配置文件。</p>
+      <div class="install-cmd"><code>curl -fsSL https://ycode.yumakeji.cn/install.sh | sh</code><button class="copy" data-copy="curl -fsSL https://ycode.yumakeji.cn/install.sh | sh">复制</button></div>
+      <p>装到 <code>~/.local/bin/ycode</code>，校验 SHA256，不改你的 shell 配置文件。</p>
     </div>
     <div>
       <h3>Windows</h3>
-      <div class="install-cmd"><code>irm https://zpi.yumakeji.cn/install.ps1 | iex</code><button class="copy" data-copy="irm https://zpi.yumakeji.cn/install.ps1 | iex">复制</button></div>
-      <p>装到 <code>%LOCALAPPDATA%\zpi\</code>，加入用户 PATH。conhost 和 Windows Terminal 都能跑。</p>
+      <div class="install-cmd"><code>irm https://ycode.yumakeji.cn/install.ps1 | iex</code><button class="copy" data-copy="irm https://ycode.yumakeji.cn/install.ps1 | iex">复制</button></div>
+      <p>装到 <code>%LOCALAPPDATA%\ycode\</code>，加入用户 PATH。conhost 和 Windows Terminal 都能跑。</p>
     </div>
   </div>
 
@@ -191,27 +191,27 @@ Press ctrl+o to show full startup help and loaded resources.
   <table class="dl" id="dl-table">
     <thead><tr><th>平台</th><th>文件</th><th class="num">大小</th><th></th></tr></thead>
     <tbody>
-      <tr><td>macOS Apple Silicon</td><td><a href="dl/latest/zpi-macos-arm64">zpi-macos-arm64</a></td><td class="num">3.4 MB</td><td><a href="dl/latest/zpi-macos-arm64">下载</a></td></tr>
-      <tr><td>macOS Intel</td><td><a href="dl/latest/zpi-macos-x64">zpi-macos-x64</a></td><td class="num">3.8 MB</td><td><a href="dl/latest/zpi-macos-x64">下载</a></td></tr>
-      <tr><td>Linux x64</td><td><a href="dl/latest/zpi-linux-x64">zpi-linux-x64</a></td><td class="num">3.9 MB</td><td><a href="dl/latest/zpi-linux-x64">下载</a></td></tr>
-      <tr><td>Linux arm64</td><td><a href="dl/latest/zpi-linux-arm64">zpi-linux-arm64</a></td><td class="num">3.4 MB</td><td><a href="dl/latest/zpi-linux-arm64">下载</a></td></tr>
-      <tr><td>Linux x64 (musl)</td><td><a href="dl/latest/zpi-linux-x64-musl">zpi-linux-x64-musl</a></td><td class="num">4.0 MB</td><td><a href="dl/latest/zpi-linux-x64-musl">下载</a></td></tr>
-      <tr><td>Linux arm64 (musl)</td><td><a href="dl/latest/zpi-linux-arm64-musl">zpi-linux-arm64-musl</a></td><td class="num">3.5 MB</td><td><a href="dl/latest/zpi-linux-arm64-musl">下载</a></td></tr>
-      <tr><td>Windows x64</td><td><a href="dl/latest/zpi-windows-x64.exe">zpi-windows-x64.exe</a></td><td class="num">4.4 MB</td><td><a href="dl/latest/zpi-windows-x64.exe">下载</a></td></tr>
-      <tr><td>Windows arm64</td><td><a href="dl/latest/zpi-windows-arm64.exe">zpi-windows-arm64.exe</a></td><td class="num">3.6 MB</td><td><a href="dl/latest/zpi-windows-arm64.exe">下载</a></td></tr>
+      <tr><td>macOS Apple Silicon</td><td><a href="dl/latest/ycode-macos-arm64">ycode-macos-arm64</a></td><td class="num">3.4 MB</td><td><a href="dl/latest/ycode-macos-arm64">下载</a></td></tr>
+      <tr><td>macOS Intel</td><td><a href="dl/latest/ycode-macos-x64">ycode-macos-x64</a></td><td class="num">3.8 MB</td><td><a href="dl/latest/ycode-macos-x64">下载</a></td></tr>
+      <tr><td>Linux x64</td><td><a href="dl/latest/ycode-linux-x64">ycode-linux-x64</a></td><td class="num">3.9 MB</td><td><a href="dl/latest/ycode-linux-x64">下载</a></td></tr>
+      <tr><td>Linux arm64</td><td><a href="dl/latest/ycode-linux-arm64">ycode-linux-arm64</a></td><td class="num">3.4 MB</td><td><a href="dl/latest/ycode-linux-arm64">下载</a></td></tr>
+      <tr><td>Linux x64 (musl)</td><td><a href="dl/latest/ycode-linux-x64-musl">ycode-linux-x64-musl</a></td><td class="num">4.0 MB</td><td><a href="dl/latest/ycode-linux-x64-musl">下载</a></td></tr>
+      <tr><td>Linux arm64 (musl)</td><td><a href="dl/latest/ycode-linux-arm64-musl">ycode-linux-arm64-musl</a></td><td class="num">3.5 MB</td><td><a href="dl/latest/ycode-linux-arm64-musl">下载</a></td></tr>
+      <tr><td>Windows x64</td><td><a href="dl/latest/ycode-windows-x64.exe">ycode-windows-x64.exe</a></td><td class="num">4.4 MB</td><td><a href="dl/latest/ycode-windows-x64.exe">下载</a></td></tr>
+      <tr><td>Windows arm64</td><td><a href="dl/latest/ycode-windows-arm64.exe">ycode-windows-arm64.exe</a></td><td class="num">3.6 MB</td><td><a href="dl/latest/ycode-windows-arm64.exe">下载</a></td></tr>
     </tbody>
   </table>
-  <p class="dl-note">校验和：<a href="dl/latest/SHA256SUMS">SHA256SUMS</a>　·　当前版本 <span id="ver">—</span>　·　镜像：<a href="https://github.com/pengkebao/zpi/releases">GitHub Releases</a></p>
+  <p class="dl-note">校验和：<a href="dl/latest/SHA256SUMS">SHA256SUMS</a>　·　当前版本 <span id="ver">—</span>　·　镜像：<a href="https://github.com/pengkebao/ycode/releases">GitHub Releases</a></p>
 
   <h3>从源码构建</h3>
-  <div class="install-cmd wide"><code>git clone https://github.com/pengkebao/zpi &amp;&amp; cd zpi &amp;&amp; zig build &amp;&amp; ./zig-out/bin/zpi</code><button class="copy" data-copy="git clone https://github.com/pengkebao/zpi &amp;&amp; cd zpi &amp;&amp; zig build &amp;&amp; ./zig-out/bin/zpi">复制</button></div>
+  <div class="install-cmd wide"><code>git clone https://github.com/pengkebao/ycode &amp;&amp; cd ycode &amp;&amp; zig build &amp;&amp; ./zig-out/bin/ycode</code><button class="copy" data-copy="git clone https://github.com/pengkebao/ycode &amp;&amp; cd ycode &amp;&amp; zig build &amp;&amp; ./zig-out/bin/ycode">复制</button></div>
   <p>需要 <a href="https://ziglang.org/download/">Zig 0.17.0</a>。没有其它构建依赖。</p>
 </section>
 
 <section class="section" id="start">
   <h2>第一次使用</h2>
   <ol class="steps">
-    <li><code>zpi</code>——启动时自动创建 <code>~/.pi/agent/</code>，环境里已有 <code>OPENAI_API_KEY</code> / <code>ANTHROPIC_API_KEY</code> / <code>DEEPSEEK_API_KEY</code> 等的话，模型已经就位。</li>
+    <li><code>ycode</code>——启动时自动创建 <code>~/.ycode/</code>，环境里已有 <code>OPENAI_API_KEY</code> / <code>ANTHROPIC_API_KEY</code> / <code>DEEPSEEK_API_KEY</code> 等的话，模型已经就位。</li>
     <li>没有 key 也能进界面。输入 <code>/login</code>，选 provider，粘贴 key——自动保存并切到默认模型。</li>
     <li>直接说话。<code>/help</code> 看全部命令，<code>/model</code> 换模型，<code>ctrl+o</code> 看启动详情。</li>
   </ol>
@@ -220,17 +220,17 @@ Press ctrl+o to show full startup help and loaded resources.
 <section class="section docs">
   <h2>文档</h2>
   <ul>
-    <li><a href="https://github.com/pengkebao/zpi/blob/main/README.md">README</a>——完整特性、配置、快捷键、斜杠命令、架构</li>
-    <li><a href="https://github.com/pengkebao/zpi/blob/main/PLAN.md">PLAN.md</a>——与 pi 逐项对齐的实现状态和设计决策</li>
-    <li><a href="https://pi.dev">pi 文档</a>——配置格式、skills、主题、扩展机制（zpi 共用同一套）</li>
+    <li><a href="https://github.com/pengkebao/ycode/blob/main/README.md">README</a>——完整特性、配置、快捷键、斜杠命令、架构</li>
+    <li><a href="https://github.com/pengkebao/ycode/blob/main/PLAN.md">PLAN.md</a>——与 pi 逐项对齐的实现状态和设计决策</li>
+    <li><a href="https://pi.dev">pi 文档</a>——配置格式、skills、主题、扩展机制（ycode 共用同一套）</li>
   </ul>
 </section>
 
 </main>
 
 <footer>
-  <p>zpi 以 <a href="https://github.com/pengkebao/zpi/blob/main/LICENSE">MIT</a> 发布。基于 <a href="https://pi.dev">pi</a> 的设计，与 pi 共用配置格式。</p>
-  <p><a href="https://github.com/pengkebao/zpi">GitHub</a> · <a href="http://git.yumakeji.cn/pengkebao/zpi">GitLab</a> · <a href="https://zpi.yumakeji.cn/dl/latest/SHA256SUMS">SHA256SUMS</a></p>
+  <p>ycode 以 <a href="https://github.com/pengkebao/ycode/blob/main/LICENSE">MIT</a> 发布。基于 <a href="https://pi.dev">pi</a> 的设计，与 pi 共用配置格式。</p>
+  <p><a href="https://github.com/pengkebao/ycode">GitHub</a> · <a href="http://git.yumakeji.cn/pengkebao/ycode">GitLab</a> · <a href="https://ycode.yumakeji.cn/dl/latest/SHA256SUMS">SHA256SUMS</a></p>
   <p class="company">© 2026 杭州御码网络科技有限公司 · <a href="https://yumakeji.cn">yumakeji.cn</a></p>
 </footer>
 

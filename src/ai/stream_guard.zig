@@ -2,7 +2,7 @@
 //!
 //! pi sets an HTTP idle timeout on its fetch dispatcher (core/http-dispatcher.js:
 //! bodyTimeout/headersTimeout = httpIdleTimeoutMs, default 300_000): if no bytes
-//! arrive for that long, the stream fails and the provider layer retries. zpi's
+//! arrive for that long, the stream fails and the provider layer retries. ycode's
 //! SSE read is a plain blocking `read(2)` on the main thread — with no timeout it
 //! blocks forever when a gateway stalls the stream (connected, then silence), and
 //! the abort flag is only checked between lines, so ESC cannot interrupt it either.
@@ -37,7 +37,7 @@ const ShutdownImpl = if (builtin.os.tag == .windows) struct {
 
 /// SSE idle timeout in ms (pi httpIdleTimeoutMs, default 300_000): no bytes for
 /// this long → the stream fails and the provider retry loop retries. 0 disables.
-/// main.zig reads $ZPI_HTTP_IDLE_TIMEOUT_MS into this (pi: the setting is
+/// main.zig reads $YCODE_HTTP_IDLE_TIMEOUT_MS into this (pi: the setting is
 /// user-configurable; we keep it env-driven for now).
 pub var idle_timeout_ms: i64 = 300_000;
 

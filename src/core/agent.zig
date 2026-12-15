@@ -2381,7 +2381,7 @@ pub const Session = struct {
 
     /// /rewind [n]: list checkpoints (no arg) or restore the Nth-most-recent
     /// (1 = last turn that edited files). Code-only restore (pi also offers
-    /// conversation modes; zpi keeps the session untouched).
+    /// conversation modes; ycode keeps the session untouched).
     pub const RewindResult = struct {
         note: []u8,
         restored: bool = false,
@@ -2574,7 +2574,7 @@ pub const Session = struct {
 
     pub fn runPrompt(self: *Session, prompt: []const u8) !void {
         // pi agent-session.prompt(): `if (!this.model) throw
-        // formatNoModelSelectedMessage()`. An empty model id is zpi's
+        // formatNoModelSelectedMessage()`. An empty model id is ycode's
         // "nothing selected" (fresh install, no provider configured yet).
         if (self.model.id.len == 0) return error.NoModelSelected;
         self.clearAbort();

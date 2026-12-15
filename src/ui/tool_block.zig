@@ -310,7 +310,7 @@ fn renderEdit(b: *Builder, view: ToolView, args: Args) !void {
     try b.blank();
     // Whole-line colors only: removed lines in red, added in green, context
     // muted (pi: parseDiffLine + diffStyle). pi additionally runs
-    // renderIntraLineDiff (jsdiff word-level inverse) for 1:1 hunks; zpi
+    // renderIntraLineDiff (jsdiff word-level inverse) for 1:1 hunks; ycode
     // skips it — with CJK table rows the scattered inverse fragments read
     // as noise, and plain row colors convey the same information.
     for (lines) |l| try b.text(diffStyle(l), l);

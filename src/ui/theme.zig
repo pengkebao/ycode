@@ -1,7 +1,7 @@
 //! Theme system for the TUI, aligned with pi 1.5.0's JSON themes.
 //!
 //! pi ships built-in themes as JSON (modes/interactive/theme/{dark,light}.json)
-//! and lets users drop custom themes in `~/.pi/agent/themes/*.json`. Each theme
+//! and lets users drop custom themes in `~/.ycode/themes/*.json`. Each theme
 //! names 53 color tokens whose values are one of:
 //!   - ""            terminal default
 //!   - "#RGB"/"#RRGGBB"   sRGB hex
@@ -925,7 +925,7 @@ pub fn bg(token: Token, buf: *[48]u8) []const u8 {
 }
 
 // ---------------------------------------------------------------------------
-// Custom theme discovery (~/.pi/agent/themes/*.json)
+// Custom theme discovery (~/.ycode/themes/*.json)
 // ---------------------------------------------------------------------------
 
 /// List custom theme names in `themes_dir` (files ending in ".json"). Returns

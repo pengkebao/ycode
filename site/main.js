@@ -1,4 +1,4 @@
-// zpi site — terminal demo playback + copy buttons + version badge.
+// ycode site — terminal demo playback + copy buttons + version badge.
 // No dependencies. The demo re-enacts a real session (frames captured from
 // the TUI with a pty) so the hero shows the product, not an illustration.
 
@@ -60,7 +60,7 @@
   // reply, status line, footer. Classes match style.css (.u .a .t .o .g .k).
   var COLS = 86;
   var script = [
-    { t: 0,    s: 'zpi  v0.2.0\n', c: 'g' },
+    { t: 0,    s: 'ycode  v0.2.0\n', c: 'g' },
     { t: 0,    s: 'esc interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more\n\n', c: 'k' },
 
     // pi's user block: no border — a blank row, the text rows, a blank

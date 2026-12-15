@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
-<title>zpi</title>
+<title>ycode</title>
 <link rel="stylesheet" href="/app.css">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%23a798d7'/%3E%3Cpath d='M7 8h10l-6.5 7.5H17V18H7l6.5-7.5H7z' fill='%230f1113'/%3E%3C/svg%3E">
 <link rel="apple-touch-icon" href="/icons/192.png">
@@ -34,7 +34,7 @@
   <aside class="side left" id="side-left">
     <div class="resize-handle left" id="resize-left" title="拖动调整宽度"></div>
     <header class="side-head">
-      <span class="brand"><span class="brand-logo" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16"><rect x="1" y="1" width="22" height="22" rx="6" style="fill: var(--accent)"/><path d="M7 8h10l-6.5 7.5H17V18H7l6.5-7.5H7z" fill="#0f1113"/></svg></span>zpi</span>
+      <span class="brand"><span class="brand-logo" aria-hidden="true"><svg viewBox="0 0 24 24" width="16" height="16"><rect x="1" y="1" width="22" height="22" rx="6" style="fill: var(--accent)"/><path d="M7 8h10l-6.5 7.5H17V18H7l6.5-7.5H7z" fill="#0f1113"/></svg></span>ycode</span>
       <button class="btn ghost" id="new-session" title="新会话">＋ 新会话</button>
     </header>
     <div class="new-session-menu" id="new-session-menu" hidden>
@@ -79,7 +79,7 @@
     <div class="transcript" id="transcript" aria-live="polite">
       <div class="welcome" id="welcome">
         <div class="welcome-logo" aria-hidden="true"><svg viewBox="0 0 24 24" width="48" height="48"><rect x="1" y="1" width="22" height="22" rx="6" style="fill: var(--accent)"/><path d="M7 8h10l-6.5 7.5H17V18H7l6.5-7.5H7z" fill="#0f1113"/></svg></div>
-        <h1>zpi</h1>
+        <h1>ycode</h1>
         <p>pi coding agent 的 Zig 实现。在下面输入，<kbd>@</kbd> 引用文件。</p>
       </div>
     </div>
@@ -105,7 +105,7 @@
            the composer's top border (fieldset-legend tag: `── ⠹ 工作中 12s ──`),
            replacing the old chat-header pill. -->
       <div class="composer" id="composer">
-        <div class="composer-status" id="composer-status" hidden><span class="spin zpi-spin f1" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></span><span class="txt">工作中</span><span class="t">0s</span></div>
+        <div class="composer-status" id="composer-status" hidden><span class="spin ycode-spin f1" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></span><span class="txt">工作中</span><span class="t">0s</span></div>
         <textarea id="input" rows="1" placeholder="输入消息…  @ 引用文件 · / 调用 skill · Shift+Enter 换行" autocomplete="off" spellcheck="false"></textarea>
         <button class="send" id="send" title="发送" aria-label="发送">➤</button>
       </div>
@@ -125,7 +125,7 @@
 <!-- Stale service-worker guard. This inline script is part of the network-first
      document, so it is ALWAYS the running binary's version — unlike app.js et
      al., which a still-controlling OLD worker serves from its cache. Chrome's
-     worker update check is lazy: after a zpi restart/upgrade, several ordinary
+     worker update check is lazy: after a ycode restart/upgrade, several ordinary
      reloads in a row kept showing the previous build's UI. So: ask the
      CONTROLLING worker which boot it belongs to; if it is not the server's
      current boot (GET /api/health "boot", compared with the boot id in the
@@ -133,14 +133,14 @@
 <script>
 (function () {
   if (!('serviceWorker' in navigator) || !window.isSecureContext) return;
-  if (sessionStorage.getItem('zpi.swGuard') === 'done') return;
-  sessionStorage.setItem('zpi.swGuard', 'done');
+  if (sessionStorage.getItem('ycode.swGuard') === 'done') return;
+  sessionStorage.setItem('ycode.swGuard', 'done');
   var ctrl = navigator.serviceWorker.controller;
   if (!ctrl) return;
   fetch('/api/health', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (h) {
     if (!h || !h.boot) return;
     return caches.keys().then(function (keys) {
-      // Cache names are "zpi-static-<version>-<boot_ms>" in every build since
+      // Cache names are "ycode-static-<version>-<boot_ms>" in every build since
       // the cache was introduced, so the boot the CONTROLLING worker belongs
       // to is readable from its cache — no cooperation from the worker needed
       // (a pre-guard worker simply never answers a message, which a
@@ -151,10 +151,10 @@
       var regs = navigator.serviceWorker.getRegistrations();
       return Promise.all([regs, keys.map(function (k) { return caches.delete(k); })]).then(function (res) {
         return Promise.all(res[0].map(function (r) { return r.unregister(); }));
-      }).then(function () { sessionStorage.removeItem('zpi.swGuard'); location.reload(); });
+      }).then(function () { sessionStorage.removeItem('ycode.swGuard'); location.reload(); });
     });
-  }).catch(function () { sessionStorage.removeItem('zpi.swGuard'); });
-  setTimeout(function () { sessionStorage.removeItem('zpi.swGuard'); }, 4000);
+  }).catch(function () { sessionStorage.removeItem('ycode.swGuard'); });
+  setTimeout(function () { sessionStorage.removeItem('ycode.swGuard'); }, 4000);
 })();
 </script>
 <script type="module" src="/app.js"></script>

@@ -241,7 +241,7 @@ fn execute(t: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionCon
     const defs = g_defs orelse
         return errResult(ctx.alloc, "subagent: no agent definitions installed");
     if (defs.len == 0)
-        return errResult(ctx.alloc, "subagent: no agents defined. Create ~/.pi/agent/agents/<name>.md with a frontmatter (name, description, tools, model, thinking) and a system prompt body.");
+        return errResult(ctx.alloc, "subagent: no agents defined. Create ~/.ycode/agents/<name>.md with a frontmatter (name, description, tools, model, thinking) and a system prompt body.");
 
     var parsed = tools.parseArgs(args_json, ctx.alloc) orelse
         return errResult(ctx.alloc, "error: invalid JSON");

@@ -7,8 +7,8 @@ const config = @import("src/core/config.zig");
 fn writeSettings(io: std.Io, body: []const u8) !std.testing.TmpDir {
     var tmp = std.testing.tmpDir(.{});
     errdefer tmp.cleanup();
-    try tmp.dir.createDirPath(io, ".pi");
-    try tmp.dir.writeFile(io, .{ .sub_path = ".pi/settings.json", .data = body });
+    try tmp.dir.createDirPath(io, ".ycode");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".ycode/settings.json", .data = body });
     return tmp;
 }
 

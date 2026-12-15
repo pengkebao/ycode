@@ -297,7 +297,7 @@ pub const TUI = struct {
     };
 
     /// pi settings-selector items (pi-tui SettingsList + settings-selector.js),
-    /// same ids/labels/descriptions/values. Items zpi cannot back yet render
+    /// same ids/labels/descriptions/values. Items ycode cannot back yet render
     /// their default and say so on Enter (settingsApply returns false).
     const SettingKind = enum {
         autocompact,
@@ -662,9 +662,9 @@ pub const TUI = struct {
     /// The bytes of the most recent frame write (tests assert on the tail
     /// clears; production ignores it). Guarded by render_mutex.
     last_frame_bytes: []const u8 = &[_]u8{},
-    /// One-shot: the ZPI_DEBUG_DUMP size header has been written.
+    /// One-shot: the YCODE_DEBUG_DUMP size header has been written.
     dump_size_done: bool = false,
-    /// ZPI_DEBUG_DUMP target (dupe'd once on the first frame; null = off).
+    /// YCODE_DEBUG_DUMP target (dupe'd once on the first frame; null = off).
     /// envGet returns a scratch buffer that later reads overwrite, so the
     /// path is copied before anything else touches envGet.
     dump_path: ?[]u8 = null,
@@ -1014,7 +1014,7 @@ pub const TUI = struct {
     /// /scoped-models: dirty flag (changes applied live; Ctrl+S persists).
     scoped_dirty: bool = false,
     // ---- /login + /logout (pi OAuthSelectorComponent + LoginDialogComponent,
-    // api_key paths only — zpi has no browser OAuth yet) ----
+    // api_key paths only — ycode has no browser OAuth yet) ----
     /// Rows of the login/logout provider selector: index into login_providers
     /// (login) or stored credential ids (logout). Static copies, like
     /// mcp_server_name.
@@ -2281,7 +2281,7 @@ pub const TUI = struct {
     }
 
     /// Build the /login provider list (pi getLoginProviderOptions: every
-    /// provider's login methods; zpi covers the api_key kind). When a
+    /// provider's login methods; ycode covers the api_key kind). When a
     /// providerRef was typed, only matching id/name entries (pi
     /// findLoginProviderOptions).
     pub fn openLoginSelector(self: *TUI, provider_ref: ?[]const u8) void {
@@ -2313,11 +2313,6 @@ pub const TUI = struct {
                     self.loginSetProvider(self.login_len, llama_id, llama_name, "LLAMA_BASE_URL");
                     self.login_len += 1;
                 }
-            }
-        } else {
-            if (self.login_len < LOGIN_MAX) {
-                self.loginSetProvider(self.login_len, llama_id, llama_name, "LLAMA_BASE_URL");
-                self.login_len += 1;
             }
         }
         for (all) |p| {
@@ -2391,7 +2386,7 @@ pub const TUI = struct {
     }
 
     /// pi OAuthSelector.filterProviders: fuzzy match over name + id
-    /// (+"authType method name" in pi; zpi has one method per provider).
+    /// (+"authType method name" in pi; ycode has one method per provider).
     fn loginRefilter(self: *TUI) void {
         const query_raw = self.editor.getText() catch "";
         defer self.alloc.free(query_raw);
@@ -2450,7 +2445,7 @@ pub const TUI = struct {
         self.login_key_provider_len = @min(provider_id.len, self.login_key_provider.len);
         @memcpy(self.login_key_provider[0..self.login_key_provider_len], provider_id[0..self.login_key_provider_len]);
         // pi showApiKeyLoginDialog keeps the previous model for the
-        // completion step; zpi records it as "provider/id".
+        // completion step; ycode records it as "provider/id".
         const prev = std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ self.session.model.provider, self.session.model.id }) catch "";
         defer if (prev.len > 0) self.alloc.free(prev);
         const n = @min(prev.len, self.login_prev_model.len);
@@ -2651,7 +2646,7 @@ pub const TUI = struct {
         const name = self.loginProviderDisplayName(pid);
         defer if (name.ptr != pid.ptr) self.alloc.free(name);
         if (stored) {
-            self.note("\x1b[90mSaved API key for {s}. Credentials saved to {s}/auth.json\x1b[0m", .{ name, if (self.cfg) |c| c.base_dir else "~/.pi/agent" });
+            self.note("\x1b[90mSaved API key for {s}. Credentials saved to {s}/auth.json\x1b[0m", .{ name, if (self.cfg) |c| c.base_dir else "~/.ycode" });
         } else {
             self.note("\x1b[90mSaved API key for {s}\x1b[0m", .{name});
         }
@@ -4511,7 +4506,7 @@ pub const TUI = struct {
         //   default      hide settings/bookkeeping entries
         //   no-tools     default minus tool results
         //   user-only    user messages only
-        //   labeled-only labelled entries only (zpi stores no labels)
+        //   labeled-only labelled entries only (ycode stores no labels)
         //   all          everything
         const filter: config.TreeFilterMode = if (self.cfg) |c| c.tree_filter else .default;
         for (chain[0..cnt]) |ci| {
@@ -4523,7 +4518,7 @@ pub const TUI = struct {
             const passes = switch (filter) {
                 .user_only => ci.kind == .message and ci.is_user_message,
                 .no_tools => !is_settings_entry and !(ci.kind == .message and ci.is_tool_result),
-                .labeled_only => false, // zpi has no entry labels yet
+                .labeled_only => false, // ycode has no entry labels yet
                 .all => true,
                 .default => !is_settings_entry,
             };
@@ -4793,7 +4788,7 @@ pub const TUI = struct {
             ss.writeMessageJson(&out, m) catch break;
             out.appendSlice("\n") catch break;
         }
-        const path = std.fmt.allocPrint(alloc, "/tmp/zpi-debug-{d}.log", .{ss.nowMs(self.io)}) catch return;
+        const path = std.fmt.allocPrint(alloc, "/tmp/ycode-debug-{d}.log", .{ss.nowMs(self.io)}) catch return;
         defer alloc.free(path);
         self.note("debug: writing {d} bytes to {s}", .{ out.items.len, path });
         std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = path, .data = out.items }) catch {
@@ -5056,7 +5051,7 @@ pub const TUI = struct {
     }
 
     // ---- /themes selector (pi ThemeSelector: list, filter, Enter applies;
-    // builtin dark/light + ~/.pi/agent/themes/*.json) ----
+    // builtin dark/light + ~/.ycode/themes/*.json) ----
 
     fn freeThemes(self: *TUI) void {
         if (self.th_names_buf) |b| self.alloc.free(b);
@@ -5692,7 +5687,7 @@ pub const TUI = struct {
             platform.envGet(self.environ, "VISUAL") orelse "vi";
 
         var path_buf: [64]u8 = undefined;
-        const path = std.fmt.bufPrint(&path_buf, "/tmp/zpi-prompt-{d}.md", .{platform.pid()}) catch return;
+        const path = std.fmt.bufPrint(&path_buf, "/tmp/ycode-prompt-{d}.md", .{platform.pid()}) catch return;
 
         // Write the current editor content to the temp file.
         const text = self.editor.getText() catch return;
@@ -6401,7 +6396,7 @@ pub const TUI = struct {
         }
         // `tuiMode = auto` (default) resolves here, from the terminal probe:
         // classic conhost without VT → regular (inline; transcript stays in
-        // the scrollback), anything else → fullscreen. ZPI_ALT_SCREEN=0|1
+        // the scrollback), anything else → fullscreen. YCODE_ALT_SCREEN=0|1
         // overrides both ways. Explicit regular/fullscreen is honoured as is.
         var resolved_regular = false;
         var auto_degraded = false; // auto → regular because the terminal can't alt-screen
@@ -6662,7 +6657,7 @@ pub const TUI = struct {
 
     fn restoreTerminal(self: *TUI) void {
         if (self.term_restored) return;
-        // Close the opt-in input log (ZPI_INPUT_LOG) if one is open.
+        // Close the opt-in input log (YCODE_INPUT_LOG) if one is open.
         keys_windows.dbgClose();
         // Drop any unread terminal replies (a DSR cursor report racing the
         // exit). Raw mode is still on: nothing echoes yet.
@@ -6801,15 +6796,15 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
     }
 
     /// Terminal window/tab title (pi interactive-mode.js: "π - <cwd>" /
-    /// "π - <session> - <cwd>" via OSC 0). zpi: "zpi - <dir>" so a tab
+    /// "π - <session> - <cwd>" via OSC 0). ycode: "ycode - <dir>" so a tab
     /// is identifiable by project; "/name" adds the session name.
     fn setTerminalTitle(self: *TUI) void {
         const base = std.fs.path.basename(self.cwd_abs);
         const name: ?[]const u8 = if (self.session.store) |st| st.sessionName() else null;
         const title: []const u8 = if (name) |n| blk: {
-            break :blk std.fmt.allocPrint(self.alloc, "zpi - {s} - {s}", .{ n, base }) catch return;
+            break :blk std.fmt.allocPrint(self.alloc, "ycode - {s} - {s}", .{ n, base }) catch return;
         } else blk: {
-            break :blk std.fmt.allocPrint(self.alloc, "zpi - {s}", .{base}) catch return;
+            break :blk std.fmt.allocPrint(self.alloc, "ycode - {s}", .{base}) catch return;
         };
         defer self.alloc.free(title);
         self.writeRaw("\x1b]0;");
@@ -9663,13 +9658,13 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
         self.debugDumpFrame(out.items);
     }
 
-    /// ZPI_DEBUG_DUMP=<path>: append every frame's raw bytes with a
+    /// YCODE_DEBUG_DUMP=<path>: append every frame's raw bytes with a
     /// separator (diagnosing conhost layout drift — what the terminal
     /// ACTUALLY received, verbatim).
     fn debugDumpFrame(self: *TUI, bytes: []const u8) void {
         if (!self.dump_checked) {
             self.dump_checked = true;
-            if (self.envGet("ZPI_DEBUG_DUMP")) |p| self.dump_path = self.alloc.dupe(u8, p) catch null;
+            if (self.envGet("YCODE_DEBUG_DUMP")) |p| self.dump_path = self.alloc.dupe(u8, p) catch null;
         }
         const path = self.dump_path orelse return;
         var f = std.Io.Dir.openFileAbsolute(self.io, path, .{ .mode = .read_write }) catch
@@ -10681,7 +10676,7 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
                 if (e.image_line != null and e.image_line_width == cap) return; // unchanged
                 const size = image.cellSize(d, cap, max_h, true);
                 // The kitty graphics protocol only defines f=0 (RGBA) and
-                // f=1 (PNG); the JPEG-payload shortcut (f=100) zpi used to
+                // f=1 (PNG); the JPEG-payload shortcut (f=100) ycode used to
                 // emit is a non-standard extension Ghostty rejects SILENTLY
                 // (q=2 swallows the error reply), so every read-of-JPEG
                 // rendered as blank rows. Re-encode JPEG payloads to PNG
@@ -10851,7 +10846,7 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
         const show_hints = expanded or quiet != .full;
         const show_details = expanded or quiet == .off;
         // Hint lines: compact one-liner or the full keybindings list
-        // (pi compactInstructions/expandedInstructions, trimmed to what zpi
+        // (pi compactInstructions/expandedInstructions, trimmed to what ycode
         // actually binds).
         if (show_hints and !expanded) {
             w.appendSlice(self.alloc, "\x1b[2mesc interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more\x1b[0m\n" ++
@@ -10886,7 +10881,7 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
         }
         if (!show_hints) return out.toOwnedSlice(self.alloc) catch null;
         // Onboarding line preceded by a blank row (pi BuiltInHeader layout).
-        w.appendSlice(self.alloc, "\n\x1b[2mzpi can explain its own features and look up its docs. Ask it how to use or extend zpi.\x1b[0m\n") catch return null;
+        w.appendSlice(self.alloc, "\n\x1b[2mycode can explain its own features and look up its docs. Ask it how to use or extend ycode.\x1b[0m\n") catch return null;
         // keybindings.json exists but is invalid: warn (pi getLoadError, 1.9.0
         // #12735). Defaults are in effect; the user should fix the file.
         if (self.keybindings_load_error) |err| {
@@ -11301,7 +11296,7 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
         // empty state. Keep the text dump for "no servers" only.
         const mgr = mcp.Manager.getGlobal();
         if (mgr == null or mgr.?.servers.items.len == 0) {
-            self.addMessage("No MCP servers configured.\nAdd entries to mcp.json under your agent dir or in .pi/mcp.json.");
+            self.addMessage("No MCP servers configured.\nAdd entries to mcp.json under your agent dir or in .ycode/mcp.json.");
             return;
         }
         self.openMcpManager();
@@ -11352,7 +11347,7 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
     fn mcpServerConfigPath(self: *TUI, srv: *mcp.Server) []u8 {
         const base = if (self.cfg) |c| c.base_dir else return self.alloc.dupe(u8, "mcp.json") catch unreachable;
         if (std.mem.eql(u8, srv.source, "project")) {
-            return std.fmt.allocPrint(self.alloc, "{s}/.pi/mcp.json", .{self.cwd_abs}) catch unreachable;
+            return std.fmt.allocPrint(self.alloc, "{s}/.ycode/mcp.json", .{self.cwd_abs}) catch unreachable;
         }
         return std.fmt.allocPrint(self.alloc, "{s}/mcp.json", .{base}) catch unreachable;
     }
@@ -12867,17 +12862,17 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
             return false;
         }
 
-        // /bug — report to the zpi repository.
+        // /bug — report to the ycode repository.
         if (std.mem.eql(u8, word, "/bug")) {
             const detail = if (arg.len > 0) arg else "(no description)";
-            self.addMessageFmt("bug tracker: https://git.yumakeji.cn/pengkebao/zpi/issues\nplease include: zpi v{s} ({s}), the command you ran, and this description:\n  {s}", .{ version_str, @tagName(builtin.os.tag), detail });
+            self.addMessageFmt("bug tracker: https://git.yumakeji.cn/pengkebao/ycode/issues\nplease include: ycode v{s} ({s}), the command you ran, and this description:\n  {s}", .{ version_str, @tagName(builtin.os.tag), detail });
             self.redraw();
             return false;
         }
 
-        // /changelog — zpi keeps no packaged changelog file yet; point at git.
+        // /changelog — ycode keeps no packaged changelog file yet; point at git.
         if (std.mem.eql(u8, word, "/changelog")) {
-            self.addMessageFmt("zpi v{s}\nchangelog: https://git.yumakeji.cn/pengkebao/zpi/-/commits/main", .{version_str});
+            self.addMessageFmt("ycode v{s}\nchangelog: https://git.yumakeji.cn/pengkebao/ycode/-/commits/main", .{version_str});
             self.redraw();
             return false;
         }
@@ -12992,7 +12987,7 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
                 return false;
             }
             // openTreeMenu applies the Settings "Tree filter mode"; an empty
-            // result (e.g. labeled-only, which zpi cannot show) says so
+            // result (e.g. labeled-only, which ycode cannot show) says so
             // instead of opening a blank picker.
             self.openTreeMenu();
             if (self.sel_len == 0) {
@@ -13301,7 +13296,7 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
     pub fn showAutoDegradeNotice(self: *TUI) void {
         if (!self.auto_degraded or self.auto_notice_shown) return;
         self.auto_notice_shown = true;
-        self.note("Terminal does not support the alternate screen; using inline mode (transcript stays in the scrollback). Set ZPI_ALT_SCREEN=1 to force fullscreen, or run `zpi gui` for the full interface.", .{});
+        self.note("Terminal does not support the alternate screen; using inline mode (transcript stays in the scrollback). Set YCODE_ALT_SCREEN=1 to force fullscreen, or run `ycode gui` for the full interface.", .{});
     }
 
     pub fn note(self: *TUI, comptime fmt: []const u8, args: anytype) void {

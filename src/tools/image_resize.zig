@@ -3,7 +3,7 @@
 //! Why: a `read` of a 4000x3000 screenshot sends ~3 MB of base64 to the
 //! provider, which bills images by pixel tiles and caps per-image size
 //! (Anthropic 5 MB, OpenAI 20 MB). pi resizes every image through Photon
-//! (Rust/WASM) before it enters the context. zpi is zero-dependency, so this
+//! (Rust/WASM) before it enters the context. ycode is zero-dependency, so this
 //! module does the same job with std only:
 //!
 //!   decode (PNG / JPEG)  →  Lanczos3 resize  →  encode (PNG or JPEG)

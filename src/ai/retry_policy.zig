@@ -48,7 +48,7 @@ const non_retryable = [_]Pat{
     // "reached your monthly allowance" / "reached today's limit"
     .{ .needle = "reached your monthly" },
     .{ .needle = "reached today's" },
-    // ---- zpi additions (CN providers, not in pi) ----
+    // ---- ycode additions (CN providers, not in pi) ----
     // Zhipu code 1310 + the CN "weekly/monthly cap" wording. Keep these:
     // they are a real production case (the 429 that reset on a date).
     .{ .needle = "\"code\":1310" },
@@ -66,7 +66,7 @@ const non_retryable = [_]Pat{
     // "exceeded your monthly quota" (OpenAI dashboard wording), "usage limit".
     .{ .needle = "exceeded your monthly quota" },
     .{ .needle = "usage limit" },
-    // Bare "insufficient" (credits / balance / quota): zpi's original
+    // Bare "insufficient" (credits / balance / quota): ycode's original
     // keyword; it is not a word a transient 5xx uses.
     .{ .needle = "insufficient" },
     // "QUOTA EXHAUSTED FOR THIS SUBSCRIPTION PERIOD" / "quota exhausted".
@@ -159,7 +159,7 @@ const retryable = [_]Pat{
     .{ .needle = "timed out" },
     .{ .needle = "timeout" },
     .{ .needle = "terminated" },
-    // zpi watchdog verdicts (undici would say "body timeout"; these are ours).
+    // ycode watchdog verdicts (undici would say "body timeout"; these are ours).
     .{ .needle = "stream stalled" },
     .{ .needle = "stream idle" },
     .{ .needle = "no data for" },

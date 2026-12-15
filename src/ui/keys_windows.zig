@@ -85,7 +85,7 @@ extern "kernel32" fn CloseHandle(hObject: windows.HANDLE) callconv(.winapi) c_in
 extern "kernel32" fn GetEnvironmentVariableA(lpEnvName: [*:0]const u8, lpEnvBuffer: ?*u8, nSize: u32) callconv(.winapi) u32;
 extern "kernel32" fn GetTempPathA(nBufferLength: u32, lpBuffer: [*]u8) callconv(.winapi) u32;
 
-// ---- debug input log (ZPI_INPUT_LOG=<path>) ----
+// ---- debug input log (YCODE_INPUT_LOG=<path>) ----
 // Appends every console INPUT_RECORD (plus the bytes it produced) so a
 // doubling/dropping terminal or IME can be diagnosed from the log. Opened
 // once, truncated per run; raw Win32 so no Io handle is needed.
@@ -111,11 +111,11 @@ fn dbgOpenPath(path: []const u8) void {
 }
 
 fn dbgOpen() void {
-    // Off unless ZPI_INPUT_LOG=<path> is set (diagnosing console/IME input
+    // Off unless YCODE_INPUT_LOG=<path> is set (diagnosing console/IME input
     // quirks); the per-keystroke WriteFile is not something to pay in normal
     // use.
     var pbuf: [512]u8 = undefined;
-    const size = GetEnvironmentVariableA("ZPI_INPUT_LOG", &pbuf[0], pbuf.len);
+    const size = GetEnvironmentVariableA("YCODE_INPUT_LOG", &pbuf[0], pbuf.len);
     if (size == 0 or size >= pbuf.len) return;
     dbgOpenPath(pbuf[0..size]);
 }
@@ -493,7 +493,7 @@ fn utf8Encode(cp: u21, buf: *[4]u8) usize {
 
 /// Wait for console input, never blocking longer than `poll_ms`; convert to
 /// terminal bytes in `buf`. Returns bytes read (0 = timeout/no data). `tag`
-/// labels the reader in the ZPI_INPUT_LOG log ('f' fill/main loop, 'p'
+/// labels the reader in the YCODE_INPUT_LOG log ('f' fill/main loop, 'p'
 /// pollInput, 'w' watcher, 'd' drain).
 pub fn readInputBytes(buf: []u8, poll_ms: u32, tag: u8) usize {
     const h = GetStdHandle(STD_INPUT_HANDLE);
@@ -882,7 +882,7 @@ test "dbg log opens and writes a line" {
         pbuf[base] = 0x5C;
         base += 1;
     }
-    const suffix: []const u8 = "zpi-test-in.log";
+    const suffix: []const u8 = "ycode-test-in.log";
     @memcpy(pbuf[base..][0..suffix.len], suffix);
     dbg_opened.store(false, .release);
     dbgOpenPath(pbuf[0..base + suffix.len]);

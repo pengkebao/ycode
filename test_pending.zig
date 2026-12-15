@@ -96,16 +96,20 @@ test "transportRetryDelayMs is exponential 2s,4s,8s (pi baseDelayMs=2000)" {
 }
 
 test "isRetryableTransportError allowlists transient failures only" {
-    // transport-level failures get the second (agent-layer) retry budget
-    try std.testing.expect(agent.Session.isRetryableTransportError(error.HttpError));
-    try std.testing.expect(agent.Session.isRetryableTransportError(error.ConnectionRefused));
-    try std.testing.expect(agent.Session.isRetryableTransportError(error.ConnectionResetByPeer));
-    try std.testing.expect(agent.Session.isRetryableTransportError(error.EndOfStream));
-    try std.testing.expect(agent.Session.isRetryableTransportError(error.TimedOut));
+    // transport-level failures get the second (agent-layer) retry budget.
+    // HttpError is judged by the message text (retry_policy): a 5xx /
+    // overload body retries, a quota body does not.
+    try std.testing.expect(agent.Session.isRetryableTransportError(error.HttpError, "500 Internal Server Error"));
+    try std.testing.expect(agent.Session.isRetryableTransportError(error.HttpError, "503 service overloaded"));
+    try std.testing.expect(!agent.Session.isRetryableTransportError(error.HttpError, "429 quota exceeded, plan limit reached"));
+    try std.testing.expect(agent.Session.isRetryableTransportError(error.ConnectionRefused, ""));
+    try std.testing.expect(agent.Session.isRetryableTransportError(error.ConnectionResetByPeer, ""));
+    try std.testing.expect(agent.Session.isRetryableTransportError(error.EndOfStream, ""));
+    try std.testing.expect(agent.Session.isRetryableTransportError(error.TimedOut, ""));
     // deterministic / user-caused errors fail fast (no retry)
-    try std.testing.expect(!agent.Session.isRetryableTransportError(error.Aborted));
-    try std.testing.expect(!agent.Session.isRetryableTransportError(error.OutOfMemory));
-    try std.testing.expect(!agent.Session.isRetryableTransportError(error.EmptyResponse));
+    try std.testing.expect(!agent.Session.isRetryableTransportError(error.Aborted, ""));
+    try std.testing.expect(!agent.Session.isRetryableTransportError(error.OutOfMemory, ""));
+    try std.testing.expect(!agent.Session.isRetryableTransportError(error.EmptyResponse, ""));
 }
 
 test "blocksAreAllThinking detects thinking-only rounds" {

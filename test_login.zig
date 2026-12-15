@@ -11,11 +11,13 @@ const tools = @import("src/tools/registry.zig");
 fn makeCfg(alloc: std.mem.Allocator, io: std.Io) !*config.Config {
     const cfg = try alloc.create(config.Config);
     cfg.* = .{
-        .base_dir = try alloc.dupe(u8, "/tmp/zpi-login-test"),
+        .base_dir = try alloc.dupe(u8, "/tmp/ycode-login-test"),
         .models = std.array_list.Managed(config.Config.Model).init(alloc),
+        .special_models = std.array_list.Managed(config.Config.Model).init(alloc),
+        .permission = config.permissions.Config.init(alloc),
     };
     var dir: std.Io.Dir = .cwd();
-    dir.createDirPath(io, "/tmp/zpi-login-test") catch {};
+    dir.createDirPath(io, "/tmp/ycode-login-test") catch {};
     return cfg;
 }
 

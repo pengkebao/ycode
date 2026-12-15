@@ -19,7 +19,7 @@ const wmod = @import("width.zig");
 
 pub const EditorAction = enum { none, submit };
 
-// ---- debug insertion log (ZPI_EDITOR_LOG=<path>, Windows) ----
+// ---- debug insertion log (YCODE_EDITOR_LOG=<path>, Windows) ----
 // Records every insertChar/insertBytes/pasteText so "the console delivered
 // the key twice" can be told apart from "the editor inserted it twice".
 //
@@ -50,11 +50,11 @@ const edbg = if (builtin.os.tag == .windows) struct {
 
     fn open() void {
         if (builtin.os.tag != .windows) return;
-        // Off unless ZPI_EDITOR_LOG=<path> is set (diagnosing input-path
+        // Off unless YCODE_EDITOR_LOG=<path> is set (diagnosing input-path
         // bugs); the per-insert WriteFile is not something to pay in normal
         // use.
         var pbuf: [512]u8 = undefined;
-        const size = GetEnvironmentVariableA("ZPI_EDITOR_LOG", &pbuf[0], pbuf.len);
+        const size = GetEnvironmentVariableA("YCODE_EDITOR_LOG", &pbuf[0], pbuf.len);
         if (size == 0 or size >= pbuf.len) return;
         openPath(pbuf[0..size]);
     }

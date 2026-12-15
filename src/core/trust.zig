@@ -1,10 +1,10 @@
 //! Project trust store — a port of pi's `core/trust-manager.js`.
 //!
-//! `~/.pi/agent/trust.json` maps canonical absolute paths to trust
+//! `~/.ycode/trust.json` maps canonical absolute paths to trust
 //! decisions (`true`/`false`/`null` = remove). Reading a decision walks UP
 //! from the cwd to the nearest ancestor with an entry, so trusting a parent
 //! covers all nested projects (pi findNearestTrustEntry). Entries are
-//! written sorted with a trailing newline (pi writeTrustFile); zpi is
+//! written sorted with a trailing newline (pi writeTrustFile); ycode is
 //! single-process so the lockfile step is omitted.
 
 const std = @import("std");
@@ -20,7 +20,7 @@ fn processCwd(alloc: std.mem.Allocator) ![]u8 {
     return platform.getCwdAlloc(alloc);
 }
 
-/// Canonical absolute path (pi normalizeCwd). pi uses realpath; zpi uses a
+/// Canonical absolute path (pi normalizeCwd). pi uses realpath; ycode uses a
 /// hand-rolled lexical normalization — std.fs.path.resolve's ArrayList
 /// shrink trips the SafeAllocator's remap tracking (double free), and
 /// symlink-resolving realpath is unavailable in Zig 0.17 std anyway. Trust
@@ -97,7 +97,7 @@ pub const Store = struct {
             const decision: ?bool = switch (v) {
                 .bool => |b| b,
                 .null => null,
-                else => continue, // pi throws on invalid values; zpi skips
+                else => continue, // pi throws on invalid values; ycode skips
             };
             const key = try self.alloc.dupe(u8, k);
             try map.put(self.alloc, key, decision orelse false);
@@ -381,7 +381,7 @@ test "hasTrustRequiringResources walks ancestors without aliasing" {
     const home_c = std.c.getenv("HOME") orelse "/nonexistent";
     const home = std.mem.span(home_c);
     try testing.expectEqual(false, hasTrustRequiringResources(alloc, io, root, home));
-    // .pi/skills at an ANCESTOR of the cwd gates it (project .agents/skills
+    // .ycode/skills at an ANCESTOR of the cwd gates it (project .agents/skills
     // and cwd/.pi are the same check family — exercise the ancestor walk).
     const nested = try std.fmt.allocPrint(alloc, "{s}/a/b/c", .{root});
     std.Io.Dir.cwd().createDirPath(io, nested) catch {};
