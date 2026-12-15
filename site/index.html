@@ -101,6 +101,22 @@ Press ctrl+o to show full startup help and loaded resources.
       <h3>扩展生态</h3>
       <p>MCP 客户端（stdio + HTTP + OAuth）、pi 同款 Skills 与 SKILL.md、提示模板、hooks.json 事件钩子。</p>
     </div>
+    <div class="feat">
+      <h3>记忆与子代理</h3>
+      <p><code>memory</code> 跨会话记忆（纯 markdown，说"记住 XX"即可）；<code>subagent</code> 子代理——定义一个 agent md，即可前台委派、<strong>最多 4 个并行</strong>或后台挂起稍后收报告。</p>
+    </div>
+    <div class="feat">
+      <h3>目标循环与回滚</h3>
+      <p><code>/goal 所有测试通过</code>——模型持续朝目标工作，每轮自动评估、未达成自动续跑。<code>/rewind</code> 每轮自动快照改动文件（shadow git，不动项目仓库），一键回滚代码。</p>
+    </div>
+    <div class="feat">
+      <h3>联网与权限</h3>
+      <p><code>web_search</code> / <code>fetch_content</code> 联网查文档（Tavily/Brave/博查，/settings 里开关与钉选引擎）；权限引擎按工具与 bash 模式配 allow/ask/deny，/settings 三档切换。</p>
+    </div>
+    <div class="feat">
+      <h3>规划模式</h3>
+      <p><code>/plan</code> 只读探索：禁写入、bash 白名单、标题徽标提示；终端与 Web 双端一致，续接会话自动恢复状态。</p>
+    </div>
   </div>
 </section>
 
