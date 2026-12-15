@@ -3,8 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/png" href="/icons/192.png">
 <title>ycode — YCODE coding agent，纯 Zig 实现</title>
-<meta name="description" content="ycode 是 pi coding agent 的行为级重实现：单二进制、零依赖、和 pi 共用配置与会话。macOS / Linux / Windows。">
+<meta name="description" content="ycode 是 YCODE（御码网络）自研的终端编程智能体：单二进制、零依赖、跨会话记忆与子代理。macOS / Linux / Windows。">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#0f1113">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%23a798d7'/%3E%3Cpath d='M7 8h10l-6.5 7.5H17V18H7l6.5-7.5H7z' fill='%230f1113'/%3E%3C/svg%3E">
@@ -28,7 +29,7 @@
 
 <section class="hero">
   <h1>终端里的编码智能体，<br>一个文件，零依赖。</h1>
-  <p class="lede">ycode 是 <a href="https://pi.dev">pi coding agent</a> 的 Zig 重实现。和 pi 共用配置、会话、快捷键与扩展——换一个可执行文件，其余不变。</p>
+  <p class="lede">ycode 是 YCODE（御码网络）自研的终端编程智能体，纯 Zig 从零实现——单二进制、零依赖、配置在 <code>~/.ycode</code>。</p>
 
   <div class="install-cmd" x-data>
     <code>curl -fsSL https://ycode.yumakeji.cn/install.sh | sh</code>
@@ -68,7 +69,7 @@ Press ctrl+o to show full startup help and loaded resources.
     </div>
     <div>
       <h3>和 pi 一模一样</h3>
-      <p>读同一个 <code>~/.ycode/</code>：模型配置、API key、会话记录、主题、skills、MCP 服务器全部共用。pi 和 ycode 可以在同一台机器上交替使用。</p>
+      <p>读同一个 <code>~/.ycode/</code>：模型配置、API key、会话记录、主题、skills、MCP 服务器全部共用。浏览器和终端可以同时操作同一个会话（pid 级锁防双写）。</p>
     </div>
   </div>
   <p class="why-note">不是为了替代 pi，是为了给你多一个选择：当你不想装 Node，或者想要一个能塞进 Docker 镜像的 agent，ycode 在那里。</p>
@@ -162,12 +163,12 @@ Press ctrl+o to show full startup help and loaded resources.
   <table class="compat">
     <thead><tr><th>层面</th><th>状态</th><th>说明</th></tr></thead>
     <tbody>
-      <tr><td>配置目录</td><td class="ok">共用</td><td><code>~/.ycode/</code>：models.json、auth.json、settings.json、skills、themes、sessions</td></tr>
+      <tr><td>配置目录</td><td class="ok">自管</td><td><code>~/.ycode/</code>：models.json、auth.json、settings.json、skills、themes、sessions、memory、agents</td></tr>
       <tr><td>命令行参数</td><td class="ok">一致</td><td><code>-p</code> <code>-c</code> <code>-r</code> <code>-m</code> <code>--thinking</code> <code>--mode json|rpc</code> <code>--no-tools</code> …</td></tr>
       <tr><td>斜杠命令</td><td class="ok">一致</td><td><code>/login</code> <code>/model</code> <code>/compact</code> <code>/resume</code> <code>/fork</code> <code>/export</code> <code>/settings</code> <code>/themes</code> …</td></tr>
       <tr><td>快捷键</td><td class="ok">一致</td><td>ctrl+c / ctrl+d / esc / alt+enter / ctrl+o / ctrl+v …</td></tr>
-      <tr><td>会话格式</td><td class="ok">共用</td><td>jsonl，pi 能读 ycode 的会话，ycode 能读 pi 的</td></tr>
-      <tr><td>主题 / Skills</td><td class="ok">共用</td><td>同一套 JSON 主题引擎、同一套 SKILL.md 发现机制</td></tr>
+      <tr><td>会话格式</td><td class="ok">jsonl</td><td><code>ycode -c</code> 继续会话，模型上下文与界面双恢复</td></tr>
+      <tr><td>主题 / Skills</td><td class="ok">内置</td><td>同一套 JSON 主题引擎、同一套 SKILL.md 发现机制</td></tr>
     </tbody>
   </table>
 </section>
@@ -222,14 +223,14 @@ Press ctrl+o to show full startup help and loaded resources.
   <ul>
     <li><a href="https://github.com/pengkebao/ycode/blob/main/README.md">README</a>——完整特性、配置、快捷键、斜杠命令、架构</li>
     <li><a href="https://github.com/pengkebao/ycode/blob/main/PLAN.md">PLAN.md</a>——与 pi 逐项对齐的实现状态和设计决策</li>
-    <li><a href="https://pi.dev">pi 文档</a>——配置格式、skills、主题、扩展机制（ycode 共用同一套）</li>
+    <li>ycode 起源于 pi 的行为级对齐，自 v0.3.0 起独立品牌化——感谢 pi 项目的先行探索</li>
   </ul>
 </section>
 
 </main>
 
 <footer>
-  <p>ycode 以 <a href="https://github.com/pengkebao/ycode/blob/main/LICENSE">MIT</a> 发布。基于 <a href="https://pi.dev">pi</a> 的设计，与 pi 共用配置格式。</p>
+  <p>ycode 以 <a href="https://github.com/pengkebao/ycode/blob/main/LICENSE">MIT</a> 发布。© 杭州御码网络科技有限公司</p>
   <p><a href="https://github.com/pengkebao/ycode">GitHub</a> · <a href="http://git.yumakeji.cn/pengkebao/ycode">GitLab</a> · <a href="https://ycode.yumakeji.cn/dl/latest/SHA256SUMS">SHA256SUMS</a></p>
   <p class="company">© 2026 杭州御码网络科技有限公司 · <a href="https://yumakeji.cn">yumakeji.cn</a></p>
 </footer>

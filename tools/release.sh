@@ -121,8 +121,8 @@ for entry in "${TARGETS[@]}"; do
   printf '    %-18s ' "$platform"
   if ! zig build $(flags_for "$triple") -Dstrip=true \
         -Dversion="$VERSION" -Dcommit="$COMMIT" -Dbuild-date="$DATE" \
-        --prefix "$DIST/.build/$platform" >/tmp/zpi_build_$platform.log 2>&1; then
-    echo "FAIL (see /tmp/zpi_build_$platform.log)"; tail -5 "/tmp/zpi_build_$platform.log" | sed 's/^/        /'
+        --prefix "$DIST/.build/$platform" >/tmp/ycode_build_$platform.log 2>&1; then
+    echo "FAIL (see /tmp/ycode_build_$platform.log)"; tail -5 "/tmp/ycode_build_$platform.log" | sed 's/^/        /'
     fail=1; continue
   fi
   bin=$DIST/.build/$platform/bin/ycode

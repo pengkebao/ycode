@@ -9938,9 +9938,7 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
         self.addMessage(
             "No model selected.\n" ++
                 "\n" ++
-                "Use /login to log into a provider via API key, or add one to models.json. See:\n" ++
-                "  https://pi.dev/providers\n" ++
-                "  https://pi.dev/models\n" ++
+                "Use /login to log into a provider via API key, or add one to models.json in ~/.ycode.\n" ++
                 "\n" ++
                 "Then use /model to select a model.",
         );
@@ -10794,10 +10792,11 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
     /// themes (pi-logo.js: coral 228,138,122 / blue 79,142,179 /
     /// yellow 234,182,93). Apple Terminal draws gaps between rows, so it
     /// gets the text wordmark instead (pi supportsPiLogo).
-    const LOGO_CORAL = "\x1b[38;2;228;138;122m";
-    const LOGO_BLUE = "\x1b[38;2;79;142;179m";
-    const LOGO_BLUE_BG = "\x1b[48;2;79;142;179m";
-    const LOGO_YELLOW = "\x1b[38;2;234;182;93m";
+    // YCODE logo: violet Y (two arms joining into a stem) + gold accent.
+    const LOGO_CORAL = "\x1b[38;2;167;152;215m"; // violet (GUI accent)
+    const LOGO_BLUE = "\x1b[38;2;122;108;168m"; // violet dim (stem)
+    const LOGO_BLUE_BG = "\x1b[48;2;167;152;215m"; // violet bg
+    const LOGO_YELLOW = "\x1b[38;2;234;182;93m"; // gold accent
 
     fn buildWelcomeHeader(self: *TUI, expanded: bool) ?[]u8 {
         var out: std.ArrayListUnmanaged(u8) = .empty;
@@ -10813,7 +10812,7 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
         const version_line = std.fmt.allocPrint(self.alloc, "{s} v{s}\x1b[0m", .{ FG_MUTED(), version_str }) catch return null;
         defer self.alloc.free(version_line);
         if (wordmark) {
-            const wm = std.fmt.allocPrint(self.alloc, "{s}z\x1b[0m{s}pi\x1b[0m {s}", .{ LOGO_CORAL, LOGO_YELLOW, version_line }) catch return null;
+            const wm = std.fmt.allocPrint(self.alloc, "{s}y\x1b[0m{s}code\x1b[0m {s}", .{ LOGO_CORAL, LOGO_YELLOW, version_line }) catch return null;
             defer self.alloc.free(wm);
             w.appendSlice(self.alloc, wm) catch return null;
             w.appendSlice(self.alloc, "\n") catch return null;
@@ -10824,17 +10823,21 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
             // the background color and the empty upper half the foreground —
             // exactly ▀'s pixels. Plain ▄ swaps every cell's halves and the
             // logo is no longer pi's.
+            // Y in two rows (reverse-video ▄ for the ▀-less console font):
+            //   row1: coral █▀▀█      the two arms
+            //   row2:  dim  ▀██?  → keep it simple: " ▀█ " as the stem.
             const logo = std.fmt.allocPrint(self.alloc,
-                // top: [coral on blue]▀, coral ▀█, pad to the bottom row's width
-                "{s}{s}\x1b[7m\u{2584}\x1b[0m{s}\x1b[7m\u{2584}\x1b[0m{s}\u{2588}\x1b[0m {s}\n" ++
-                    // bottom: blue █▀, space, yellow █
-                    "{s}\u{2588}\x1b[0m{s}\x1b[7m\u{2584}\x1b[0m {s}\u{2588}\x1b[0m", .{ LOGO_CORAL, LOGO_BLUE_BG, LOGO_CORAL, LOGO_CORAL, version_line, LOGO_BLUE, LOGO_BLUE, LOGO_YELLOW }) catch return null;
+                "{s}\u{2588}\x1b[7m\u{2584}\u{2584}\x1b[0m{s}\u{2588}\x1b[0m {s}\n" ++
+                    "{s} \u{2584}\u{2588}\x1b[0m{s} \u{2588}\x1b[0m", .{ LOGO_CORAL, LOGO_CORAL, version_line, LOGO_BLUE, LOGO_BLUE }) catch return null;
             defer self.alloc.free(logo);
             w.appendSlice(self.alloc, logo) catch return null;
         } else {
+            // YCODE: a two-row Y —
+            //   row1: violet █▀▀█   (the arms, upper halves in reverse)
+            //   row2:  dim  ▀██     (arms meeting the gold stem)
             const logo = std.fmt.allocPrint(self.alloc,
-                "{s}{s}\u{2580}\x1b[0m{s}\u{2580}\u{2588}\x1b[0m {s}\n" ++
-                    "{s}\u{2588}\u{2580}\x1b[0m {s}\u{2588}\x1b[0m", .{ LOGO_CORAL, LOGO_BLUE_BG, LOGO_CORAL, version_line, LOGO_BLUE, LOGO_YELLOW }) catch return null;
+                "{s}\u{2588}\u{2580}\u{2580}\x1b[0m{s}\u{2588}\x1b[0m {s}\n" ++
+                    "{s}\u{2580}\u{2588}\u{2588}\x1b[0m{s} \u{2588}\x1b[0m", .{ LOGO_CORAL, LOGO_CORAL, version_line, LOGO_BLUE, LOGO_YELLOW }) catch return null;
             defer self.alloc.free(logo);
             w.appendSlice(self.alloc, logo) catch return null;
         }

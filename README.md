@@ -1,14 +1,16 @@
 # ycode
 
-> 一个用纯 Zig 写的终端编程智能体 —— [pi](https://pi.dev) 的行为级重实现（对齐 1.7.0）
+> 一个用纯 Zig 写的终端编程智能体 —— YCODE（御码网络）的自研 Agent
 
 ![Zig](https://img.shields.io/badge/zig-0.17.0-orange) ![License](https://img.shields.io/badge/license-MIT-blue) ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey) ![Tests](https://img.shields.io/badge/tests-1042-brightgreen)
 
-**零第三方依赖 · 单二进制 · 与 pi 配置/会话双向兼容**
+**零第三方依赖 · 单二进制 · 配置在 `~/.ycode`**
 
 *杭州御码网络科技有限公司*
 
-ycode 把 pi 的完整交互体验 —— 流式 Markdown、差分渲染 TUI、MCP 工具生态、技能与提示模板、会话树与压缩 —— 用 Zig 标准库从零实现。没有 Node，没有运行时，编译产物就是一个可以扔进 `$PATH` 的可执行文件。
+ycode 提供完整的终端智能体体验 —— 流式 Markdown、差分渲染 TUI、MCP 工具生态、技能与提示模板、会话树与压缩、跨会话记忆与子代理 —— 用 Zig 标准库从零实现。没有 Node，没有运行时，编译产物就是一个可以扔进 `$PATH` 的可执行文件。
+
+> v0.3.0 起品牌由 zpi 更名为 **ycode**，配置目录迁移到 `~/.ycode`，不再读取 pi 的 `~/.pi/agent`。
 
 ## 为什么是 Zig
 
