@@ -88,9 +88,11 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("main.zig"),
         .target = target,
         .optimize = .ReleaseFast,
-        // std.c (ioctl/poll/termios) needs libc on POSIX; the Windows
-        // console API has no libc.
-        .link_libc = !is_windows,
+        // std.c (ioctl/poll/termios) needs libc on POSIX. Windows links
+        // mingw-w64 ucrt (zig ships the stubs): the cache warmer and the
+        // clipboard helpers use std.heap.c_allocator, which is a
+        // compile error without libc.
+        .link_libc = true,
         .strip = strip,
     });
     root.addOptions("build_info", opts);
@@ -199,7 +201,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/test_cache_warmer.zig"),
         .target = target,
         .optimize = .ReleaseFast,
-        .link_libc = !is_windows,
+        .link_libc = true,
     });
     const cwr_tests = b.addTest(.{
         .name = "cache_warmer",
