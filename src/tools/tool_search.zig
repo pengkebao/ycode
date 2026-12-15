@@ -12,8 +12,9 @@
 //!     ties keep document order.
 //!
 //! pi activates `tool_search` when a server with `deferred` exposure connects
-//! (and `codemode` — the script runner — for `codemode` servers). zpi has no
-//! codemode yet, so it auto-activates `tool_search` for BOTH `codemode` and
+//! (`codemode` exposure for MCP servers behaves the same as `deferred` —
+//! zpi has no QuickJS script runner, so a "codemode"-exposed MCP tool is
+//! simply loadable via tool_search). It auto-activates for BOTH `codemode` and
 //! `deferred` servers; without it those tools would be unreachable.
 
 const std = @import("std");

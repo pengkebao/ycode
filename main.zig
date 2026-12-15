@@ -33,7 +33,6 @@ const ptmod = @import("src/core/prompt_template.zig");
 const skills = @import("src/core/skills.zig");
 const mcp = @import("src/core/mcp.zig");
 const tool_search = @import("src/tools/tool_search.zig");
-const ext = @import("src/js/extension.zig");
 
 fn getCwdAlloc(alloc: std.mem.Allocator) ![]u8 {
     return platform.getCwdAlloc(alloc);
@@ -538,105 +537,8 @@ const TrustReloadCtx = struct {
     bus: *events.Bus,
 };
 
-/// /reload extension hot-reload hook (Q3C). The TUI calls this during
-/// reloadResources; it swaps the global extension state and returns the new
-/// tool count (or -1 when there is no extension state to reload).
-fn extReloadCb(ctx_ptr: *anyopaque, t: *tui.TUI) i64 {
-    _ = ctx_ptr;
-    _ = t;
-    return reloadExtensions();
-}
-
 /// Session-store handle for extension callbacks (set once in the TUI path
 /// before the extension callbacks are wired; read at call time).
-var ext_store_ptr: ?*ss.Store = null;
-/// Q3G: the live session for pi.setActiveTools / pi.getAllTools (set right
-/// after the session exists, like ext_store_ptr).
-var ext_session_ptr: ?*agent.Session = null;
-
-/// pi.setActiveTools(names|null): payload is a JSON array of names, or the
-/// literal "null" to reset to "all tools".
-fn extSetActiveToolsCb(udata: ?*anyopaque, json: [*:0]const u8) callconv(.c) void {
-    _ = udata;
-    const session = ext_session_ptr orelse return;
-    const slice = std.mem.span(json);
-    const alloc = std.heap.c_allocator;
-    if (std.mem.eql(u8, slice, "null")) {
-        session.setActiveToolOverride(null);
-        return;
-    }
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, slice, .{}) catch return;
-    defer parsed.deinit();
-    if (parsed.value != .array) return;
-    var names = std.array_list.Managed([]const u8).init(alloc);
-    defer names.deinit();
-    for (parsed.value.array.items) |it| {
-        if (it == .string) names.append(it.string) catch return;
-    }
-    session.setActiveToolOverride(names.items);
-}
-
-/// pi.getAllTools(): the session registry as [{name, description}] (C-allocated).
-fn extGetAllToolsCb(udata: ?*anyopaque, req: [*:0]const u8) callconv(.c) ?[*:0]u8 {
-    _ = udata; _ = req;
-    const session = ext_session_ptr orelse return null;
-    return session.allToolsJsonC();
-}
-
-/// pi.appendUsage(record) C callback (Q3C). `json` is the serialized
-/// UsageRecord: { kind, provider, model, usage, note? }. Writes a
-/// type:"usage" session entry (pi session-manager.appendUsage).
-fn extAppendUsageCb(udata: ?*anyopaque, json: [*:0]const u8) callconv(.c) void {
-    _ = udata;
-    const st = ext_store_ptr orelse return;
-    const slice = std.mem.span(json);
-    const parsed = std.json.parseFromSlice(std.json.Value, std.heap.c_allocator, slice, .{}) catch return;
-    defer parsed.deinit();
-    const o = switch (parsed.value) {
-        .object => |x| x,
-        else => return,
-    };
-    const kind = extJsonStrField(o, "kind");
-    const prov = extJsonStrField(o, "provider");
-    const mid = extJsonStrField(o, "model");
-    const note = extJsonStrField(o, "note");
-    const usage = switch (o.get("usage") orelse return) {
-        .object => |u| u,
-        else => return,
-    };
-    // Re-serialize the usage object (c_allocator-backed parse keeps it alive
-    // until deinit, which runs after this call).
-    var ub = std.ArrayListUnmanaged(u8).empty;
-    defer ub.deinit(std.heap.c_allocator);
-    appendJsonValue(&ub, std.heap.c_allocator, .{ .object = usage }) catch return;
-    st.recordUsage(kind orelse "extension", prov orelse "", mid orelse "", ub.items, note);
-}
-
-/// ctx.ui.notify(text) C callback (Q3C): renders a dim one-line note in the
-/// TUI scrollback (pi renders these as transient status text).
-fn extUiNotifyCb(udata: ?*anyopaque, text: [*:0]const u8) callconv(.c) void {
-    const t: *tui.TUI = @ptrCast(@alignCast(udata orelse return));
-    const slice = std.mem.span(text);
-    t.addMessage(slice);
-}
-
-// Q3D: interactive extension UI (ctx.ui.select/confirm/input/editor). Runs a
-// nested blocking modal on the calling thread (main or the turn watcher) and
-// returns a c-allocator JSON value (null|true|false|"string"); C frees it.
-fn extUiRequestCb(udata: ?*anyopaque, req_json: [*:0]const u8) callconv(.c) [*c]u8 {
-    const t: *tui.TUI = @ptrCast(@alignCast(udata orelse return null));
-    const r = t.uiRequest(std.mem.span(req_json)) orelse return null;
-    return @ptrCast(r);
-}
-
-// Q3E: non-blocking extension UI state setters (ctx.ui.setStatus/...).
-// The C trampoline hands a `{"op":..., ...}` JSON string; the TUI applies it
-// under the render mutex and redraws. Runs on the calling thread (main or
-// the turn watcher) — never blocks.
-fn extUiStateCb(udata: ?*anyopaque, json: [*:0]const u8) callconv(.c) void {
-    const t: *tui.TUI = @ptrCast(@alignCast(udata orelse return));
-    t.applyExtUiState(std.mem.span(json));
-}
 
 fn extJsonStrField(o: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     return switch (o.get(key) orelse return null) {
@@ -825,168 +727,6 @@ const HooksListener = struct {
     }
 };
 
-/// Events -> JS extension runtime (Q3 bridge). Maps the internal bus events
-/// to pi extension event names and dispatches them to the loaded extension
-/// handlers. `pre_tool_call` is a gate: a handler returning `{block:true}`
-/// blocks the call (its `reason` is fed back to the model), mirroring
-/// hooks.json's blocking flow.
-const ExtListener = struct {
-    cwd: []const u8,
-
-    fn onEvent(ctx: *anyopaque, event: events.Event, bus_alloc: std.mem.Allocator) ?[]const u8 {
-        _ = ctx;
-        const rt = ext.getGlobal() orelse return null;
-        switch (event) {
-            .pre_tool_call => |p| {
-                const name = jsonStr(bus_alloc, p.name) catch return null;
-                defer bus_alloc.free(name);
-                const ej = std.fmt.allocPrint(bus_alloc,
-                    "{{\"toolName\":{s},\"toolCallId\":\"\",\"input\":{s}}}",
-                    .{ name, p.args_json }) catch return null;
-                defer bus_alloc.free(ej);
-                if (rt.emit("tool_call", ej)) |ret| {
-                    defer bus_alloc.free(ret);
-                    // A returned object that blocks: {block:true, reason}.
-                    const parsed = tools.parseArgs(ret, bus_alloc) orelse return null;
-                    defer parsed.deinit();
-                    if (tools.getBool(parsed.value, "block") orelse false) {
-                        const reason = tools.getStr(parsed.value, "reason");
-                        return bus_alloc.dupe(u8, reason orelse "blocked by extension") catch null;
-                    }
-                }
-                return null;
-            },
-            .post_tool_call => |p| {
-                const name = jsonStr(bus_alloc, p.name) catch return null;
-                defer bus_alloc.free(name);
-                const result = jsonStr(bus_alloc, p.result) catch return null;
-                defer bus_alloc.free(result);
-                const is_err = if (p.is_error) "true" else "false";
-                const ej = std.fmt.allocPrint(bus_alloc,
-                    "{{\"toolName\":{s},\"toolCallId\":\"\",\"input\":{s},\"result\":{s},\"isError\":{s},\"durationMs\":{d}}}",
-                    .{ name, p.args_json, result, is_err, p.duration_ms }) catch return null;
-                defer bus_alloc.free(ej);
-                if (rt.emit("tool_result", ej)) |ret| bus_alloc.free(ret);
-                return null;
-            },
-            .input => |text| {
-                const t = jsonStr(bus_alloc, text) catch return null;
-                defer bus_alloc.free(t);
-                const ej = std.fmt.allocPrint(bus_alloc, "{{\"text\":{s}}}", .{t}) catch return null;
-                defer bus_alloc.free(ej);
-                if (rt.emit("input", ej)) |ret| bus_alloc.free(ret);
-                return null;
-            },
-            .session_start => {
-                if (rt.emit("session_start", "{\"reason\":\"startup\"}")) |ret| bus_alloc.free(ret);
-                return null;
-            },
-            .compaction => {
-                if (rt.emit("session_compact", "{}")) |ret| bus_alloc.free(ret);
-                return null;
-            },
-            // ---- Q3F: pi lifecycle events ----
-            .turn_start => |p| {
-                const ej = std.fmt.allocPrint(bus_alloc, "{{\"type\":\"turn_start\",\"turnIndex\":{d}}}", .{p.index}) catch return null;
-                defer bus_alloc.free(ej);
-                if (rt.emit("turn_start", ej)) |ret| bus_alloc.free(ret);
-                return null;
-            },
-            .turn_end => |p| {
-                const ej = std.fmt.allocPrint(bus_alloc, "{{\"type\":\"turn_end\",\"turnIndex\":{d},\"outcome\":\"{s}\"}}", .{ p.index, p.outcome }) catch return null;
-                defer bus_alloc.free(ej);
-                if (rt.emit("turn_end", ej)) |ret| bus_alloc.free(ret);
-                return null;
-            },
-            .agent_start => {
-                if (rt.emit("agent_start", "{}")) |ret| bus_alloc.free(ret);
-                return null;
-            },
-            .agent_end => |p| {
-                const ej = std.fmt.allocPrint(bus_alloc, "{{\"type\":\"agent_end\",\"outcome\":\"{s}\"}}", .{p.outcome}) catch return null;
-                defer bus_alloc.free(ej);
-                if (rt.emit("agent_end", ej)) |ret| bus_alloc.free(ret);
-                return null;
-            },
-            .message_start => |p| {
-                const ej = std.fmt.allocPrint(bus_alloc, "{{\"type\":\"message_start\",\"message\":{{\"role\":\"{s}\"}}}}", .{p.role}) catch return null;
-                defer bus_alloc.free(ej);
-                if (rt.emit("message_start", ej)) |ret| bus_alloc.free(ret);
-                return null;
-            },
-            .message_end => |p| {
-                const ej = std.fmt.allocPrint(bus_alloc, "{{\"type\":\"message_end\",\"message\":{{\"role\":\"{s}\"}}}}", .{p.role}) catch return null;
-                defer bus_alloc.free(ej);
-                if (rt.emit("message_end", ej)) |ret| bus_alloc.free(ret);
-                return null;
-            },
-            .before_agent_start => |p| {
-                // pi before_agent_start: handlers may return
-                // {"systemPrompt":"..."} which replaces the turn's system
-                // prompt (first handler wins — emitBlocking short-circuits).
-                const pr = jsonStr(bus_alloc, p.prompt) catch return null;
-                defer bus_alloc.free(pr);
-                const ej = std.fmt.allocPrint(bus_alloc,
-                    "{{\"type\":\"before_agent_start\",\"messageType\":\"user\",\"prompt\":{s}}}",
-                    .{pr}) catch return null;
-                defer bus_alloc.free(ej);
-                if (rt.emit("before_agent_start", ej)) |ret| {
-                    // A non-null non-empty return is the override JSON.
-                    if (ret.len > 0) return ret; // caller frees (bus_alloc)
-                    bus_alloc.free(ret);
-                }
-                return null;
-            },
-            .user_bash => |p| {
-                // pi user_bash: a {"block":true,"reason"} (or plain-text)
-                // return prevents the local execution.
-                const cmd = jsonStr(bus_alloc, p.command) catch return null;
-                defer bus_alloc.free(cmd);
-                const cwdj = jsonStr(bus_alloc, p.cwd) catch return null;
-                defer bus_alloc.free(cwdj);
-                const exc = if (p.exclude_from_context) "true" else "false";
-                const ej = std.fmt.allocPrint(bus_alloc,
-                    "{{\"type\":\"user_bash\",\"command\":{s},\"excludeFromContext\":{s},\"cwd\":{s}}}",
-                    .{ cmd, exc, cwdj }) catch return null;
-                defer bus_alloc.free(ej);
-                if (rt.emit("user_bash", ej)) |ret| {
-                    defer bus_alloc.free(ret);
-                    // JSON {block:true,reason} → reason; plain text → itself.
-                    if (tools.parseArgs(ret, bus_alloc)) |parsed| {
-                        var pd = parsed;
-                        defer pd.deinit();
-                        if (tools.getBool(pd.value, "block") orelse false) {
-                            const reason = tools.getStr(pd.value, "reason") orelse "blocked by extension";
-                            return bus_alloc.dupe(u8, reason) catch null;
-                        }
-                        return null;
-                    }
-                    // Not JSON: treat the whole text as the block reason when
-                    // non-empty (mirrors hooks exit-2 stderr semantics).
-                    if (ret.len > 0) return bus_alloc.dupe(u8, ret) catch null;
-                }
-                return null;
-            },
-            .before_compact => |p| {
-                // pi session_before_compact: {"cancel":true} cancels.
-                const ej = std.fmt.allocPrint(bus_alloc, "{{\"type\":\"session_before_compact\",\"reason\":\"{s}\"}}", .{p.reason}) catch return null;
-                defer bus_alloc.free(ej);
-                if (rt.emit("session_before_compact", ej)) |ret| {
-                    defer bus_alloc.free(ret);
-                    if (tools.parseArgs(ret, bus_alloc)) |parsed| {
-                        var pd = parsed;
-                        defer pd.deinit();
-                        if (tools.getBool(pd.value, "cancel") orelse false) {
-                            const reason = tools.getStr(pd.value, "reason") orelse "cancelled by extension";
-                            return bus_alloc.dupe(u8, reason) catch null;
-                        }
-                    }
-                }
-                return null;
-            },
-        }
-    }
-};
 
 /// Quote + escape `s` as a JSON string literal, allocating from `alloc`.
 /// Returns an owned slice (free with `alloc`); the caller frees it after the
@@ -1012,243 +752,7 @@ fn jsonStr(alloc: std.mem.Allocator, s: []const u8) ![]u8 {
     return try out.toOwnedSlice();
 }
 
-/// Discover and load JS extensions (pi alignment, Q3). Scans
-/// `$PI_CODING_AGENT_DIR/extensions/` (global) and `.pi/extensions/`
-/// (project-local, only when the project is trusted) for `.js` files, plus
-/// any explicit `-e`/`--extension` paths (which load even under
-/// `--no-extensions`), loads each into a single QuickJS runtime, registers
-/// their `registerTool` tools into `registry`, and adds an event listener
-/// that dispatches bus events to `pi.on` handlers.
-/// Non-fatal: a broken extension is reported and skipped.
-/// Returns the loaded runtime (owned by the caller, must `deinit` +
-/// `ext.setGlobal(null)`), or null if none loaded.
-fn loadExtensions(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, registry: *tools.Registry, bus: *events.Bus, config_dir: []const u8, explicit_paths: []const []const u8, no_extensions: bool, project_trusted: bool) !?*ExtState {
-    // Candidate directories: global then project (project-local entries load
-    // only after the project is trusted, pi docs/extensions.md).
-    const global_dir = std.fmt.allocPrint(alloc, "{s}/extensions", .{config_dir}) catch return null;
-    errdefer alloc.free(global_dir);
-    const proj_dir = std.fmt.allocPrint(alloc, "{s}/.pi/extensions", .{cwd}) catch return null;
-    errdefer alloc.free(proj_dir);
 
-    // Collect .js files: explicit -e paths first (always honored), then the
-    // discovered dirs (skipped entirely under --no-extensions).
-    var files = std.array_list.Managed([]const u8).init(alloc);
-    errdefer files.deinit();
-    for (explicit_paths) |p| {
-        const path = std.fs.path.join(alloc, &.{ p }) catch continue;
-        errdefer alloc.free(path);
-        try files.append(path);
-    }
-    if (!no_extensions) {
-        var seen_names = std.array_list.Managed([]const u8).init(alloc);
-        errdefer seen_names.deinit();
-        var dirs = std.array_list.Managed([]const u8).init(alloc);
-        errdefer dirs.deinit();
-        try dirs.append(global_dir);
-        if (project_trusted) try dirs.append(proj_dir);
-        for (dirs.items) |dir| {
-        var d = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch continue;
-        defer d.close(io);
-        var it = d.iterateAssumeFirstIteration();
-        while (it.next(io) catch null) |e| {
-            if (e.kind != .file) continue;
-            if (!std.mem.endsWith(u8, e.name, ".js")) continue;
-            // Skip if a file with the same basename was already added (global
-            // is scanned first; project second, so project wins by being added
-            // first into `seen` — we check seen before adding).
-            const dup = for (seen_names.items) |n| {
-                if (std.mem.eql(u8, n, e.name)) break true;
-            } else false;
-            if (dup) continue;
-            try seen_names.append(e.name);
-            const path = std.fs.path.join(alloc, &.{ dir, e.name }) catch continue;
-            errdefer alloc.free(path);
-            try files.append(path);
-        }
-    }}
-    if (files.items.len == 0) return null;
-
-    const rt_ptr = try alloc.create(ext.Runtime);
-    errdefer alloc.destroy(rt_ptr);
-    rt_ptr.* = ext.Runtime.init(alloc) catch {
-        alloc.destroy(rt_ptr);
-        return null;
-    };
-    const rt = rt_ptr;
-    errdefer rt.deinit();
-    const st = try alloc.create(ExtState);
-    errdefer alloc.destroy(st);
-    st.* = .{
-        .alloc = alloc,
-        .io = io,
-        .rt = rt,
-        .listener = undefined,
-        .registry = registry,
-        .cwd = cwd,
-        .config_dir = config_dir,
-        .explicit_paths = explicit_paths,
-        .no_extensions = no_extensions,
-        .project_trusted = project_trusted,
-    };
-    for (files.items) |path| {
-        const data = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 20)) catch {
-            std.debug.print("[ext] cannot read {s}\n", .{path});
-            continue;
-        };
-        rt.loadModule(data, path);
-        alloc.free(data);
-    }
-    for (rt.load_errors.items) |e| std.debug.print("[ext] {s}\n", .{e});
-
-    // Register extension tools into the registry.
-    var added: usize = 0;
-    for (rt.tools.items) |t| {
-        const tool = tools.Tool{ .name = t.name, .description = t.description, .parameters_json = t.parameters_json, .execute = executeExtTool };
-        registry.register(tool) catch continue;
-        added += 1;
-    }
-    if (added > 0) std.debug.print("[ext] loaded {d} tool(s) from {d} file(s)\n", .{ added, files.items.len });
-
-    // Dispatch bus events to extension handlers. The listener is heap-allocated
-    // so it outlives this function (the bus holds its pointer for the process);
-    // the caller must `alloc.destroy` it.
-    const ext_listener = alloc.create(ExtListener) catch {
-        rt.deinit();
-        alloc.destroy(rt);
-        alloc.destroy(st);
-        return null;
-    };
-    ext_listener.* = .{ .cwd = cwd };
-    st.listener = ext_listener;
-    bus.add(events.Listener{ .ctx = ext_listener, .onEvent = ExtListener.onEvent }) catch {
-        alloc.destroy(ext_listener);
-        rt.deinit();
-        alloc.destroy(rt);
-        alloc.destroy(st);
-        return null;
-    };
-
-    ext.setGlobal(rt);
-    return st;
-}
-
-/// Global extension state (single-process; mirrors mcp.Manager.setGlobal).
-/// `extStateGlobal` is the heap-allocated state or null; /reload swaps it.
-pub const ExtState = struct {
-    alloc: std.mem.Allocator,
-    io: std.Io,
-    rt: *ext.Runtime,
-    listener: *ExtListener,
-    registry: *tools.Registry,
-    cwd: []const u8,
-    config_dir: []const u8,
-    explicit_paths: []const []const u8,
-    no_extensions: bool,
-    project_trusted: bool,
-
-    pub fn deinit(self: *ExtState) void {
-        ext.setGlobal(null);
-        self.rt.deinit();
-        self.alloc.destroy(self.rt);
-        self.alloc.destroy(self.listener);
-    }
-};
-
-var extStateGlobal: ?*ExtState = null;
-
-pub fn extState() ?*ExtState {
-    return extStateGlobal;
-}
-
-/// /reload hot-reload (Q3C): drop the current runtime's tools + bus listener,
-/// re-scan the extension dirs, and re-register. Returns the number of tools
-/// now registered, or -1 if the reload failed (old state kept).
-fn reloadExtensions() i64 {
-    const st = extStateGlobal orelse return -1;
-    // Unload the old runtime: remove extension tools (identified by their
-    // executor fn) and the bus listener, then deinit.
-    for (st.registry.tools.items) |*t| {
-        if (t.execute == executeExtTool) _ = st.registry.remove(t.name);
-    }
-    if (events.getGlobal()) |bus| _ = bus.remove(@ptrCast(st.listener));
-    const trusted = st.project_trusted;
-    st.deinit();
-    const fresh = loadExtensions(st.alloc, st.io, st.cwd, st.registry, events.getGlobal() orelse return -1, st.config_dir, st.explicit_paths, st.no_extensions, trusted) catch return -1;
-    if (fresh) |f| {
-        extStateGlobal = f;
-        var n: i64 = 0;
-        for (f.registry.tools.items) |*t| {
-            if (t.execute == executeExtTool) n += 1;
-        }
-        return n;
-    }
-    return 0;
-}
-
-/// Registry Tool executor for extension tools (Q3). Looks up the global
-/// runtime, finds the tool by name, and runs it. The JS return value is JSON;
-/// if it is an object with a `content` array of text blocks (pi's shape) the
-/// texts are joined, otherwise the raw string is used.
-fn executeExtTool(tool: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionContext) tools.ToolResult {
-    const alloc = ctx.alloc;
-    const rt = ext.getGlobal() orelse
-        return .{ .content = alloc.dupe(u8, "error: extension runtime unavailable") catch "", .is_error = true };
-    var index: ?c_int = null;
-    for (rt.tools.items) |t| {
-        if (std.mem.eql(u8, t.name, tool.name)) {
-            index = t.index;
-            break;
-        }
-    }
-    const idx = index orelse
-        return .{ .content = alloc.dupe(u8, "error: unknown extension tool") catch "", .is_error = true };
-    const out = rt.runTool(idx, args_json) orelse
-        return .{ .content = alloc.dupe(u8, "error: extension tool failed") catch "", .is_error = true };
-    defer alloc.free(out);
-    // Unwrap pi's { content: [{type:"text",text}], isError } shape if present.
-    const trimmed = std.mem.trim(u8, out, " \t\r\n");
-    if (trimmed.len > 0 and trimmed[0] == '{') {
-        const parsed = tools.parseArgs(out, alloc) orelse return .{ .content = out, .is_error = false };
-        defer parsed.deinit();
-        const obj = parsed.value;
-        var is_error = false;
-        if (tools.getBool(obj, "isError") orelse false) is_error = true;
-        const text: []const u8 = out;
-        if (tools.getStr(obj, "content") != null) {
-            const o = switch (obj) {
-                .object => |o| o,
-                else => return .{ .content = out, .is_error = false },
-            };
-            const cv = o.get("content");
-            if (cv) |v| switch (v) {
-                .array => |a| {
-                    var joined = std.array_list.Managed(u8).init(alloc);
-                    errdefer joined.deinit();
-                    var first = true;
-                    for (a.items) |item| {
-                        if (item == .object) {
-                            const io = item.object.get("text");
-                            if (io) |tv| {
-                                if (tv == .string) {
-                                    if (!first) joined.append('\n') catch {};
-                                    joined.appendSlice(tv.string) catch {};
-                                    first = false;
-                                }
-                            }
-                        }
-                    }
-                    if (joined.items.len > 0) {
-                        const j = joined.toOwnedSlice() catch out;
-                        return .{ .content = j, .is_error = is_error };
-                    }
-                },
-                else => {},
-            };
-        }
-        return .{ .content = text, .is_error = is_error };
-    }
-    return .{ .content = out, .is_error = false };
-}
 
 /// `zpi --help` / `-h`. Mirrors pi's flag set; printed before any config
 /// load so it works on an unconfigured machine.
@@ -2562,17 +2066,6 @@ pub fn main(init: std.process.Init) !void {
     ev_bus.add(.{ .ctx = &hooks_listener, .onEvent = HooksListener.onEvent }) catch {};
     events.setGlobal(&ev_bus);
 
-    // ---- Q3: JS extensions (pi alignment) ----
-    // Load .js extensions from $PI_CODING_AGENT_DIR/extensions/ and
-    // .pi/extensions/ (trusted projects only) plus any -e paths, register
-    // their tools, and dispatch bus events to their handlers. Non-fatal.
-    // -ne/--no-extensions disables discovery (explicit -e paths still load).
-    extStateGlobal = loadExtensions(alloc, io, cwd_abs, &registry, &ev_bus, cfg.base_dir, extension_paths.items, no_extensions, project_trusted) catch null;
-    defer if (extStateGlobal) |st| {
-        st.deinit();
-        extStateGlobal = null;
-    };
-
     // Command tools (Phase I1): register each declared shell command.
     for (cfg.command_tools) |*ct| {
         registry.register(.{
@@ -2725,28 +2218,18 @@ pub fn main(init: std.process.Init) !void {
         try tool_snippets.append(.{ .name = t.name, .snippet = t.description });
     }
     const model_ref = sp.ModelRef{ .name = model.name, .id = model.id, .provider = model.provider };
-    var codemode_block: ?[]u8 = null;
-    defer {
-        if (codemode_block) |b| alloc.free(b);
-    }
-    codemode_block = try sp.buildCodemodeBlock(alloc, tool_snippets.items, cfg.special_models.items.len > 0);
     const system_prompt = try if (no_context_files)
-        sp.buildFromSnippetsNoContext(alloc, tool_snippets.items, cwd_abs, append_system_prompt, system_prompt_override, skills_block, model_ref, codemode_block)
+        sp.buildFromSnippetsNoContext(alloc, tool_snippets.items, cwd_abs, append_system_prompt, system_prompt_override, skills_block, model_ref)
     else
-        sp.buildFromSnippets(alloc, io, tool_snippets.items, cwd_abs, cfg.base_dir, append_system_prompt, system_prompt_override, skills_block, model_ref, codemode_block);
+        sp.buildFromSnippets(alloc, io, tool_snippets.items, cwd_abs, cfg.base_dir, append_system_prompt, system_prompt_override, skills_block, model_ref);
 
     // Create session
     const model_ptr = &model;
     agent.verbose = verbose_flag;
     var session = try agent.Session.init(alloc, io, model_ptr, &registry, provider, system_prompt);
     defer session.deinit();
-    // Wire the codemode store closures (read session.store at call time, so
-    // they track adoptStore() swaps and the no-store case alike).
-    session.wireCodemodeStore();
     // Web tools read provider keys from the environment (Q: web_search).
     session.exec_ctx.environ = init.minimal.environ;
-    session.wireModelsProvider(cfg.models.items, cfg.special_models.items);
-    session.setCodemodeMode(cfg.codemode_mode);
     // Cache warming (M4, pi cache-warmer): mode from settings.json
     // "cacheWarming" (off/streaming/idle, default idle).
     session.setCacheWarmMode(agent.cacheWarmFromConfig(cfg));
@@ -3073,19 +2556,7 @@ pub fn main(init: std.process.Init) !void {
             t.trust_reload_fn = &trustReloadCb;
             t.beginTrustPrompt(cwd_abs, trust_saved_decision, false);
         }
-        // Q3C: /reload re-runs the extension loader (pi /reload semantics).
-        t.ext_reload_ctx = null;
-        t.ext_reload_fn = &extReloadCb;
-        // Q3C: extension callbacks into the session store + TUI. The C
-        // strings are valid for the duration of the call; addMessage copies.
-        ext_store_ptr = session.store;
-        ext.setAppendUsageCallback(&extAppendUsageCb, null);
-        ext.setUiNotifyCallback(&extUiNotifyCb, @ptrCast(&t));
-        ext.setUiRequestCallback(&extUiRequestCb, @ptrCast(&t));
-        ext.setUiStateCallback(&extUiStateCb, @ptrCast(&t));
-        ext_session_ptr = &session;
-        ext.setActiveToolsCallback(&extSetActiveToolsCb, null);
-        ext.setGetAllToolsCallback(&extGetAllToolsCb, null);
+        // (extension hot-reload removed with the QuickJS extension system)
         // Persisted history → visible transcript (pi: renderInitialMessages
         // runs whenever the session has messages — continue/resume/--session).
         t.replaySession();

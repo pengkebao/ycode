@@ -792,18 +792,37 @@ pub const CompactionInfo = struct {
 /// marker, in the leaf path's conversation order (pi keeps the
 /// compaction markers inline in the transcript; they shape only the
 /// LLM context, never the view).
+/// {"type":"custom","customType":"plan-mode","data":{"active":true}} → the
+/// active bool. null when the shape doesn't match.
+pub fn parsePlanModeActive(alloc: std.mem.Allocator, line: []const u8) ?bool {
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, line, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const data = parsed.value.object.get("data") orelse return null;
+    if (data != .object) return null;
+    const active = data.object.get("active") orelse return null;
+    return switch (active) {
+        .bool => |b| b,
+        else => null,
+    };
+}
+
 pub const ReplayItem = union(enum) {
     message: msg.Message,
     compaction: CompactionInfo,
     /// Persisted turn-failure marker ("type":"custom", subtype error) —
     /// pi shows agent failures inline and they survive restarts.
     error_text: []u8,
+    /// Plan-mode toggle (native /plan): {"active":bool}. Replayed so the
+    /// mode survives resume, exactly like pi-code's plan-mode entry.
+    plan_mode: bool,
 
     pub fn deinit(self: ReplayItem, alloc: std.mem.Allocator) void {
         switch (self) {
             .message => |*m| m.deinit(),
             .compaction => {},
             .error_text => |t| alloc.free(t),
+            .plan_mode => {},
         }
     }
 };
@@ -1296,6 +1315,31 @@ pub const Store = struct {
         self.appendLine(id, self.leaf_id, .custom, line.items) catch {};
     }
 
+    /// Persist a generic custom entry (pi appendEntry): `data_json` is a
+    /// JSON object body written after `"data":`. Used by native plan-mode
+    /// state and any future session-scoped feature.
+    pub fn appendCustomEntry(self: *Store, custom_type: []const u8, data_json: []const u8) !void {
+        const id = genEntryId(self.alloc, self.io);
+        var ts_buf: [40]u8 = undefined;
+        const iso = formatIso(nowMs(self.io), &ts_buf);
+        var line = std.array_list.Managed(u8).init(self.alloc);
+        defer line.deinit();
+        appendFmt(&line, self.alloc, "{{\"type\":\"custom\",\"id\":\"{s}\",\"parentId\":", .{id}) catch return error.OutOfMemory;
+        if (self.leaf_id) |l| {
+            writeJsonStr(&line, l) catch return error.OutOfMemory;
+        } else {
+            line.appendSlice("null") catch return error.OutOfMemory;
+        }
+        line.appendSlice(",\"timestamp\":") catch return error.OutOfMemory;
+        writeJsonStr(&line, iso) catch return error.OutOfMemory;
+        line.appendSlice(",\"customType\":") catch return error.OutOfMemory;
+        writeJsonStr(&line, custom_type) catch return error.OutOfMemory;
+        line.appendSlice(",\"data\":") catch return error.OutOfMemory;
+        line.appendSlice(data_json) catch return error.OutOfMemory;
+        line.appendSlice("}\n") catch return error.OutOfMemory;
+        self.appendLine(id, self.leaf_id, .custom, line.items) catch {};
+    }
+
     /// Persist one codemode script's `store()` writes as a `codemode-store`
     /// custom entry (pi codemode-store: `{ set: {...}, delete: [...] }`).
     /// No-op when both are empty.
@@ -1352,7 +1396,8 @@ pub const Store = struct {
                 .object => |o| o,
                 else => continue,
             };
-            const is_store = switch (root_v.get("customType") orelse continue) {
+            const ct = root_v.get("customType") orelse continue;
+            const is_store = switch (ct) {
                 .string => |cs| std.mem.eql(u8, cs, "codemode-store"),
                 else => false,
             };
@@ -1959,6 +2004,16 @@ pub const Store = struct {
                         if (std.mem.eql(u8, sub, "error")) {
                             if (jsonStringField(alloc, e.line, "text")) |txt| {
                                 try out.append(.{ .error_text = txt });
+                            }
+                        }
+                    }
+                    // Native plan-mode toggle state (the LAST one on the
+                    // branch wins — replay applies them in order).
+                    if (jsonStringField(alloc, e.line, "customType")) |ct| {
+                        defer alloc.free(ct);
+                        if (std.mem.eql(u8, ct, "plan-mode")) {
+                            if (parsePlanModeActive(alloc, e.line)) |active| {
+                                try out.append(.{ .plan_mode = active });
                             }
                         }
                     }

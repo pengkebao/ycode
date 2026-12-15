@@ -30,7 +30,6 @@ const llama = @import("../ai/llama.zig");
 const skills = @import("../core/skills.zig");
 const sp = @import("../core/system_prompt.zig");
 const mcp = @import("../core/mcp.zig");
-const extmod = @import("../js/extension.zig");
 const ansi = @import("ansi.zig");
 const theme = @import("theme.zig");
 const spinner = @import("spinner.zig");
@@ -759,19 +758,6 @@ pub const TUI = struct {
     // sets it (release) before it starts mutating/rendering, and the spinner
     // + main loop load it (acquire) under render_mutex to skip rendering the
     // ext_ui state while the modal owns it. This closes the first-render race.
-    ext_ui_active: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    ext_ui_kind: enum { select, confirm, input, editor } = .select,
-    ext_ui_title: [256]u8 = undefined,
-    ext_ui_title_len: usize = 0,
-    ext_ui_max_opts: usize = 16,
-    ext_ui_options: [16][256]u8 = undefined,
-    ext_ui_opt_lens: [16]usize = undefined,
-    ext_ui_noptions: usize = 0,
-    ext_ui_sel: usize = 0,
-    ext_ui_input: [512]u8 = undefined,
-    ext_ui_input_len: usize = 0,
-    ext_ui_confirm_msg: [256]u8 = undefined,
-    ext_ui_confirm_len: usize = 0,
     // (llama_abort uses .store/.load — see llamaAbortSet/llamaAbortClear below)
     /// Stateful input reader (batch reassembly + kitty release filtering).
     key_reader: keys.KeyReader = .{},
@@ -1159,8 +1145,6 @@ pub const TUI = struct {
     /// main-provided extension hot-reload hook (/reload, Q3C). Returns the
     /// number of extension tools re-registered, or -1 if there is no
     /// extension state / the reload failed.
-    ext_reload_ctx: ?*anyopaque = null,
-    ext_reload_fn: ?*const fn (ctx: *anyopaque, t: *TUI) i64 = null,
     /// main-provided per-iteration tick (MCP background-connect completion:
     /// register the tools the moment the handshake thread finishes, without
     /// having blocked the first frame on it). Runs on the main thread, once
@@ -1211,22 +1195,6 @@ pub const TUI = struct {
                 self.alloc.free(name);
                 self.alloc.free(desc);
             };
-        }
-        // Q3C: extension-registered commands (pi registerCommand) appear in
-        // the `/` menu like built-ins.
-        if (extmod.getGlobal()) |rt| {
-            for (rt.commands.items) |c| {
-                const name = std.fmt.allocPrint(self.alloc, "/{s}", .{c.name}) catch continue;
-                const desc: []const u8 = if (c.description.len > 0) c.description else "extension command";
-                const desc_dup = self.alloc.dupe(u8, desc) catch {
-                    self.alloc.free(name);
-                    continue;
-                };
-                self.slash_extras.append(self.alloc, .{ .name = name, .desc = desc_dup }) catch {
-                    self.alloc.free(name);
-                    self.alloc.free(desc_dup);
-                };
-            }
         }
         var skills_result = skills.discover(self.alloc, self.io, agent_dir, self.cwd_abs, self.home_dir, self.project_trusted) catch return;
         defer skills_result.deinit(self.alloc);
@@ -3286,139 +3254,6 @@ pub const TUI = struct {
 
     // ---- Q3D: interactive extension UI (ctx.ui.select/confirm/input/editor) ----
     // The C trampoline (zpi_extension.c) hands a request JSON to the TUI; this
-    // runs a nested blocking modal on the calling thread (main or turn watcher —
-    // the only thread free while the JS eval is blocked) and returns a c-
-    // allocator-backed JSON value: null (cancelled) | true | false | "string".
-    pub fn uiRequest(self: *TUI, req_json: []const u8) ?*u8 {
-        const parsed = std.json.parseFromSlice(std.json.Value, self.alloc, req_json, .{}) catch return null;
-        defer parsed.deinit();
-        const v = parsed.value;
-
-        // Title.
-        if (extUiStrField(v, "title")) |t| {
-            const n = @min(t.len, self.ext_ui_title.len);
-            @memcpy(self.ext_ui_title[0..n], t[0..n]);
-            self.ext_ui_title_len = n;
-        } else self.ext_ui_title_len = 0;
-
-        // Kind.
-        const kind = extUiStrField(v, "kind") orelse "select";
-        if (std.mem.eql(u8, kind, "confirm")) {
-            self.ext_ui_kind = .confirm;
-        } else if (std.mem.eql(u8, kind, "input")) {
-            self.ext_ui_kind = .input;
-        } else if (std.mem.eql(u8, kind, "editor")) {
-            self.ext_ui_kind = .editor;
-        } else {
-            self.ext_ui_kind = .select;
-        }
-
-        // Options (select) — fixed-size buffer, no heap (avoids a race with
-        // the spinner thread reading the state under render_mutex).
-        self.ext_ui_noptions = 0;
-        if (v == .object) {
-            const obj = v.object;
-            if (obj.get("options")) |ov| {
-                if (ov == .array) {
-                    const arr = ov.array;
-                    for (arr.items) |item| {
-                        if (self.ext_ui_noptions >= self.ext_ui_max_opts) break;
-                        if (extUiStr(item)) |s| {
-                            const n = @min(s.len, self.ext_ui_options[self.ext_ui_noptions].len);
-                            @memcpy(self.ext_ui_options[self.ext_ui_noptions][0..n], s[0..n]);
-                            self.ext_ui_opt_lens[self.ext_ui_noptions] = n;
-                            self.ext_ui_noptions += 1;
-                        }
-                    }
-                }
-            }
-        }
-        self.ext_ui_sel = 0;
-
-        // Input prefill (editor) / confirm message.
-        self.ext_ui_input_len = 0;
-        if (self.ext_ui_kind == .editor) {
-            if (extUiStrField(v, "prefill")) |p| {
-                const n = @min(p.len, self.ext_ui_input.len);
-                @memcpy(self.ext_ui_input[0..n], p[0..n]);
-                self.ext_ui_input_len = n;
-            }
-        }
-        self.ext_ui_confirm_len = 0;
-        if (self.ext_ui_kind == .confirm) {
-            if (extUiStrField(v, "message")) |m| {
-                const n = @min(m.len, self.ext_ui_confirm_msg.len);
-                @memcpy(self.ext_ui_confirm_msg[0..n], m[0..n]);
-                self.ext_ui_confirm_len = n;
-            }
-        }
-
-        self.ext_ui_active.store(true, .release);
-        self.menu_mode = .ext_ui;
-        self.force_full_repaint = true;
-        self.redraw();
-        defer {
-            self.ext_ui_active.store(false, .release);
-            self.menu_mode = .hidden;
-            self.force_full_repaint = true;
-            self.redraw();
-            self.ext_ui_noptions = 0;
-        }
-
-        // Nested blocking modal loop: consumes key_reader directly. The main
-        // loop is parked in pollInput (or a watcher in watchRead) and does not
-        // touch key_reader while this runs.
-        while (true) {
-            const key = self.key_reader.nextKey() catch return null;
-            switch (self.ext_ui_kind) {
-                .select, .confirm => {
-                    const n = if (self.ext_ui_kind == .confirm) @as(usize, 2) else self.ext_ui_noptions;
-                    if (n == 0) return null;
-                    switch (key) {
-                        .up => self.ext_ui_sel = if (self.ext_ui_sel > 0) self.ext_ui_sel - 1 else n - 1,
-                        .down => self.ext_ui_sel = (self.ext_ui_sel + 1) % n,
-                        .enter => {
-                            if (self.ext_ui_kind == .confirm) {
-                                return cDup(if (self.ext_ui_sel == 0) "true" else "false") catch null;
-                            }
-                            const rv = self.cDupJsonStr(self.ext_ui_options[self.ext_ui_sel][0..self.ext_ui_opt_lens[self.ext_ui_sel]]) catch null;
-                            return rv;
-                        },
-                        .escape => return null,
-                        else => {},
-                    }
-                },
-                .input, .editor => {
-                    switch (key) {
-                        .enter => return self.cDupJsonStr(self.ext_ui_input[0..self.ext_ui_input_len]) catch null,
-                        .escape => return null,
-                        .backspace => {
-                            if (self.ext_ui_input_len > 0) self.ext_ui_input_len -= 1;
-                        },
-                        .char => |ch| {
-                            if (ch.ctrl) {
-                                if (ch.c == 'c') return null; // Ctrl-C cancels
-                            } else if (ch.c >= 0x20 and ch.c < 0x7f and self.ext_ui_input_len < self.ext_ui_input.len) {
-                                self.ext_ui_input[self.ext_ui_input_len] = ch.c;
-                                self.ext_ui_input_len += 1;
-                            }
-                        },
-                        .text => |t| {
-                            for (t.bytes) |b| {
-                                if (b >= 0x20 and b < 0x7f and self.ext_ui_input_len < self.ext_ui_input.len) {
-                                    self.ext_ui_input[self.ext_ui_input_len] = b;
-                                    self.ext_ui_input_len += 1;
-                                }
-                            }
-                        },
-                        else => {},
-                    }
-                },
-            }
-            self.redraw();
-        }
-        unreachable;
-    }
 
     // c-allocator dupe of a fixed string (C frees with free()).
     fn cDup(s: []const u8) !*u8 {
@@ -3711,65 +3546,6 @@ pub const TUI = struct {
         };
     }
 
-    // Q3D interactive extension UI modal height (pi ctx.ui.*).
-    fn extUiViewHeight(self: *TUI) usize {
-        return switch (self.ext_ui_kind) {
-            .select => 3 + @min(self.ext_ui_noptions, 10) + 2, // blank/title/rows/blank/hint
-            .confirm => 7, // blank/title/msg/blank/yes/no/hint
-            .input, .editor => 5, // blank/title/prompt/blank/hint
-        };
-    }
-
-    /// Render the Q3D interactive extension UI modal (pi ctx.ui.*).
-    fn renderExtUiView(self: *TUI, frame: *std.ArrayListUnmanaged([]u8)) void {
-        const muted = FG_MUTED();
-        const accent = "\x1b[38;2;167;152;215m";
-        const reset = ansi.RESET;
-        frame.append(self.alloc, "") catch return;
-        const title = self.ext_ui_title[0..self.ext_ui_title_len];
-        const kind_tag = switch (self.ext_ui_kind) {
-            .select => "SELECT",
-            .confirm => "CONFIRM",
-            .input => "INPUT",
-            .editor => "EDITOR",
-        };
-        const title_line = std.fmt.allocPrint(self.alloc, "{s}{s}{s}  {s}{s}{s}", .{ accent, kind_tag, reset, muted, title, reset }) catch return;
-        frame.append(self.alloc, title_line) catch return;
-        frame.append(self.alloc, "") catch return;
-        switch (self.ext_ui_kind) {
-            .select => {
-                for (0..self.ext_ui_noptions) |i| {
-                    const marker = if (i == self.ext_ui_sel) "▶ " else "  ";
-                    const col = if (i == self.ext_ui_sel) accent else muted;
-                    const row = std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{ marker, col, self.ext_ui_options[i][0..self.ext_ui_opt_lens[i]] }) catch return;
-                    frame.append(self.alloc, row) catch return;
-                }
-            },
-            .confirm => {
-                if (self.ext_ui_confirm_len > 0) {
-                    const msg = std.fmt.allocPrint(self.alloc, "{s}{s}", .{ muted, self.ext_ui_confirm_msg[0..self.ext_ui_confirm_len] }) catch return;
-                    frame.append(self.alloc, msg) catch return;
-                    frame.append(self.alloc, "") catch return;
-                }
-                const yes = std.fmt.allocPrint(self.alloc, "{s}  Yes", .{ if (self.ext_ui_sel == 0) accent else muted }) catch return;
-                frame.append(self.alloc, yes) catch return;
-                const no = std.fmt.allocPrint(self.alloc, "{s}  No", .{ if (self.ext_ui_sel == 1) accent else muted }) catch return;
-                frame.append(self.alloc, no) catch return;
-            },
-            .input, .editor => {
-                const cur = self.ext_ui_input[0..self.ext_ui_input_len];
-                const prompt = std.fmt.allocPrint(self.alloc, "{s}{s}", .{ accent, cur }) catch return;
-                frame.append(self.alloc, prompt) catch return;
-            },
-        }
-        frame.append(self.alloc, "") catch return;
-        const hint = switch (self.ext_ui_kind) {
-            .select, .confirm => "↑/↓ move · Enter select · Esc cancel",
-            .input, .editor => "type · Enter submit · Esc cancel",
-        };
-        const hint_line = std.fmt.allocPrint(self.alloc, "{s}{s}", .{ muted, hint }) catch return;
-        frame.append(self.alloc, hint_line) catch return;
-    }
 
     /// Render the /llama modal into the frame (pi LlamaView.render).
     fn renderLlamaView(self: *TUI, frame: *std.ArrayListUnmanaged([]u8)) void {
@@ -7346,7 +7122,6 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
         const th_h: usize = if (self.menu_mode == .themes) self.themesViewHeight() else 0;
         const sc_h: usize = if (self.menu_mode == .scoped) self.scopedViewHeight() else 0;
         const llama_h: usize = if (self.menu_mode == .llama) self.llamaViewHeight() else 0;
-        const ext_ui_h: usize = if (self.menu_mode == .ext_ui) self.extUiViewHeight() else 0;
         // Login/logout selectors (pi OAuthSelectorComponent): title + search
         // line + list; the key dialog (LoginDialogComponent) shows title +
         // instructions instead.
@@ -7405,7 +7180,7 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
         // messages — “↳ alt+up to edit all queued messages”. Budgeted like
         // the queue rows so the frame never overruns the terminal.
         const q_hint_h: usize = if (live_q_h > 0) 1 else 0;
-        const fixed_bottom = editor_h + 4 + menu_h + count_line + trust_head + trust_foot + settings_h + ms_h + ts_h + th_h + sc_h + llama_h + mcp_h + compact_q_h + live_q_h + q_hint_h + login_h + ext_ui_h;
+        const fixed_bottom = editor_h + 4 + menu_h + count_line + trust_head + trust_foot + settings_h + ms_h + ts_h + th_h + sc_h + llama_h + mcp_h + compact_q_h + live_q_h + q_hint_h + login_h;
         const transcript_h = if (self.height > fixed_bottom) self.height - fixed_bottom else 1;
 
         var frame: std.ArrayListUnmanaged([]u8) = .empty;
@@ -7646,10 +7421,6 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
         // the busy progress bar / unload confirm / download input.
         if (llama_h > 0) {
             self.renderLlamaView(&frame);
-        }
-        // 3.82 Q3D interactive extension UI modal (pi ctx.ui.*).
-        if (ext_ui_h > 0) {
-            self.renderExtUiView(&frame);
         }
         // 3.9 Login/logout views (pi OAuthSelectorComponent +
         // LoginDialogComponent): title/search/list or the key-entry dialog.
@@ -11250,6 +11021,18 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
         }
         for (items) |it| {
             switch (it) {
+                .plan_mode => |on| {
+                    // Restore the mode silently (pi: plan-mode restored on
+                    // session_start); the entry history renders nothing.
+                    self.session.setPlanMode(on);
+                    if (on) {
+                        if (self.ext_status) |old| self.alloc.free(old);
+                        self.ext_status = alloc.dupe(u8, "planning") catch null;
+                    } else {
+                        if (self.ext_status) |old| self.alloc.free(old);
+                        self.ext_status = null;
+                    }
+                },
                 .compaction => |ci| self.addCompactionBlock(ci),
                 .error_text => |txt| {
                     // Persisted turn failure: render like a live error line.
@@ -11433,9 +11216,7 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
             try tool_snippets.append(.{ .name = t.name, .snippet = t.description });
         }
         const cur_model = self.session.modelSnapshot().model;
-        const cm_block = try sp.buildCodemodeBlock(self.alloc, tool_snippets.items, cfg.special_models.items.len > 0);
-        defer if (cm_block) |b| self.alloc.free(b);
-        const new_prompt = try sp.buildFromSnippets(self.alloc, self.io, tool_snippets.items, self.cwd_abs, cfg.base_dir, self.append_system_prompt, self.system_prompt_override, block, .{ .name = cur_model.name, .id = cur_model.id, .provider = cur_model.provider }, cm_block);
+        const new_prompt = try sp.buildFromSnippets(self.alloc, self.io, tool_snippets.items, self.cwd_abs, cfg.base_dir, self.append_system_prompt, self.system_prompt_override, block, .{ .name = cur_model.name, .id = cur_model.id, .provider = cur_model.provider } );
         try self.session.setSystemPrompt(new_prompt);
         self.alloc.free(new_prompt);
         var visible: usize = 0;
@@ -11445,12 +11226,6 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
         self.note("Reloaded resources: {d} skill(s) advertised in the system prompt.", .{visible});
         // Q3C: hot-reload JS extensions (pi /reload re-runs the extension
         // loader) when main wired the hook.
-        if (self.ext_reload_fn) |f| {
-            if (self.ext_reload_ctx) |ctx| {
-                const n = f(ctx, self);
-                if (n >= 0) self.note("Extensions reloaded: {d} tool(s) registered.", .{n});
-            }
-        }
         // Templates and skills may have changed on disk: refresh the dynamic
         // `/` menu entries (pi rebuilds the autocomplete provider).
         self.refreshSlashExtras();
@@ -11476,9 +11251,7 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
             if (!t.active) continue;
             tool_snippets.append(.{ .name = t.name, .snippet = t.description }) catch return;
         }
-        const cm_block2 = sp.buildCodemodeBlock(self.alloc, tool_snippets.items, cfg.special_models.items.len > 0) catch null;
-        const new_prompt = sp.buildFromSnippets(self.alloc, self.io, tool_snippets.items, self.cwd_abs, cfg.base_dir, self.append_system_prompt, self.system_prompt_override, block, .{ .name = m.name, .id = m.id, .provider = m.provider }, cm_block2) catch return;
-        if (cm_block2) |b| self.alloc.free(b);
+        const new_prompt = sp.buildFromSnippets(self.alloc, self.io, tool_snippets.items, self.cwd_abs, cfg.base_dir, self.append_system_prompt, self.system_prompt_override, block, .{ .name = m.name, .id = m.id, .provider = m.provider }) catch return;
         defer self.alloc.free(new_prompt);
         self.session.setSystemPrompt(new_prompt) catch {};
     }
@@ -13284,6 +13057,31 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
             return false;
         }
 
+        // Plan mode (native): toggle read-only exploration. Persisted as a
+        // session entry so resume restores it (pi-code plan-mode parity).
+        if (std.mem.eql(u8, word, "/plan")) {
+            const on = !self.session.plan_mode;
+            self.session.setPlanMode(on);
+            if (self.session.store) |plan_store| {
+                const data = std.fmt.allocPrint(self.alloc, "{{\"active\":{s}}}", .{if (on) "true" else "false"}) catch null;
+                if (data) |d| {
+                    defer self.alloc.free(d);
+                    plan_store.appendCustomEntry("plan-mode", d) catch {};
+                }
+            }
+            if (on) {
+                self.note("\u{2705} Plan mode enabled - writes blocked", .{});
+                if (self.ext_status) |old| self.alloc.free(old);
+                self.ext_status = self.alloc.dupe(u8, "planning") catch null;
+            } else {
+                self.note("\u{2705} Plan mode disabled - writes enabled", .{});
+                if (self.ext_status) |old| self.alloc.free(old);
+                self.ext_status = null;
+            }
+            self.redrawCached();
+            return false;
+        }
+
         // /compact [focus] — pi's manual compaction ("● Compacting…" →
         // "● ✂ Context compacted (N input, M output tokens).").
         if (std.mem.eql(u8, word, "/compact")) {
@@ -13328,34 +13126,6 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
             return false;
         }
 
-        // Q3C: extension-registered commands (pi registerCommand). The
-        // handler's return value is JSON; a string (or an object with a
-        // content array of text blocks, pi's tool shape) becomes a note.
-        if (extmod.getGlobal()) |rt| {
-            const bare = if (word[0] == '/') word[1..] else word;
-            for (rt.commands.items) |c| {
-                if (!std.mem.eql(u8, c.name, bare)) continue;
-                const args_json = std.fmt.allocPrint(self.alloc, "\"{s}\"", .{arg}) catch return false;
-                defer self.alloc.free(args_json);
-                const out = rt.runCommand(c.index, args_json) orelse {
-                    self.note("extension command /{s} failed", .{bare});
-                    self.redraw();
-                    return false;
-                };
-                defer self.alloc.free(out);
-                // pi: a handler may return undefined (plan-mode's toggle does).
-                // noteOwned FREES its argument, so a static fallback literal
-                // here was "free of a not-allocated pointer" — abort on the
-                // first undefined-returning extension command.
-                if (extCommandText(self.alloc, out)) |msg| {
-                    self.noteOwned(msg);
-                } else {
-                    self.note("extension command /{s} completed", .{bare});
-                }
-                self.redraw();
-                return false;
-            }
-        }
 
         // pi: an unrecognized slash command is sent as a normal message
         // (the clipboard paste flow inserts /tmp paths that start with "/").
@@ -13537,15 +13307,6 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
                 t.render_mutex.unlock(io);
                 break;
             }
-            // Q3D: the interactive extension UI modal owns rendering while it
-            // is open (it runs its own redraw loop on the thread blocked in the
-            // JS eval). The spinner must not also render the ext_ui state —
-            // that races with the modal mutating it. Just sleep and re-check.
-            if (t.ext_ui_active.load(.acquire)) {
-                t.render_mutex.unlock(io);
-                std.Io.sleep(io, std.Io.Duration.fromMilliseconds(22), .real) catch break;
-                continue;
-            }
             const now = ss.nowMs(io);
             if (now - last_glyph_advance >= 80) {
                 t.spinner_frame = (t.spinner_frame + 1) % t.spinner_frames.len;
@@ -13663,17 +13424,6 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
             // While compaction runs the main loop must keep waking to poll
             // compact_done (the worker sets it from its own thread).
             self.key_reader.paste_alloc = self.alloc;
-            // Q3D: an interactive extension UI modal is open on another thread
-            // (the one blocked in the JS eval). It owns key_reader for the
-            // duration — the main loop must not poll it (that would race on
-            // stdin). Just tick the redraw and loop; the modal's defer restores
-            // menu_mode and clears ext_ui_active.
-            if (self.ext_ui_active.load(.acquire)) {
-                // The modal thread renders + owns key_reader; just loop so we
-                // re-check promptly when it closes (its defer clears the flag).
-                std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(20), .real) catch {};
-                continue;
-            }
             // Also poll while a shell call is pending: the `Elapsed X.Xs` row
             // is redrawn from the tick below (pi: a 1 s setInterval calls
             // context.invalidate()). Without this the loop blocked on the

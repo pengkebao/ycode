@@ -94,26 +94,6 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
     });
     root.addOptions("build_info", opts);
-    // Q1 (Scheme A, PLAN.md): the ONLY vendored C — QuickJS (MIT) for
-    // codemode/extensions. Single runtime, no Node/Python at runtime.
-    root.addCSourceFiles(.{
-        .files = &.{
-            "src/js/vendor/quickjs/quickjs.c",
-            "src/js/vendor/quickjs/cutils.c",
-            "src/js/vendor/quickjs/libregexp.c",
-            "src/js/vendor/quickjs/libunicode.c",
-            "src/js/vendor/quickjs/dtoa.c",
-            "src/js/vendor/quickjs/zpi_shim.c",
-            "src/js/vendor/quickjs/zpi_codemode.c",
-            "src/js/vendor/quickjs/zpi_extension.c",
-        },
-        .flags = &.{ "-D_GNU_SOURCE", "-DCONFIG_VERSION=\"2026-06-04\"" },
-    });
-    root.addIncludePath(b.path("src/js/vendor/quickjs"));
-    if (!is_windows and target.result.os.tag != .macos) {
-        // glibc/musl keep libm separate; QuickJS uses sqrt/pow/etc.
-        root.linkSystemLibrary("m", .{});
-    }
     if (is_windows) {
         // Console API import library (kernel32). Zig auto-adds libs for
         // `extern "kernel32"`, but the screen-buffer / VT-processing functions
@@ -128,134 +108,6 @@ pub fn build(b: *std.Build) void {
     });
 
     b.installArtifact(exe);
-
-    // QuickJS wrapper tests (Q1). `zig test src/js/quickjs.zig` alone cannot
-    // link the vendored C, so the tests run through a module that carries the
-    // same C sources + include path as the app.
-    const js_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/js/quickjs.zig"),
-        .target = target,
-        .optimize = .ReleaseFast,
-        .link_libc = !is_windows,
-    });
-    js_test_mod.addCSourceFiles(.{
-        .files = &.{
-            "src/js/vendor/quickjs/quickjs.c",
-            "src/js/vendor/quickjs/cutils.c",
-            "src/js/vendor/quickjs/libregexp.c",
-            "src/js/vendor/quickjs/libunicode.c",
-            "src/js/vendor/quickjs/dtoa.c",
-            "src/js/vendor/quickjs/zpi_shim.c",
-        },
-        .flags = &.{ "-D_GNU_SOURCE", "-DCONFIG_VERSION=\"2026-06-04\"" },
-    });
-    js_test_mod.addIncludePath(b.path("src/js/vendor/quickjs"));
-    if (!is_windows and target.result.os.tag != .macos) {
-        js_test_mod.linkSystemLibrary("m", .{});
-    }
-    const js_tests = b.addTest(.{
-        .name = "js",
-        .root_module = js_test_mod,
-    });
-    const run_js_tests = b.addRunArtifact(js_tests);
-    const test_js_step = b.step("test:js", "Run the QuickJS wrapper tests");
-    test_js_step.dependOn(&run_js_tests.step);
-
-    // Codemode (Q2) runner tests: root is src/js/codemode.zig, linked against
-    // the same vendored C (plus zpi_codemode.c).
-    const cm_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/js/codemode.zig"),
-        .target = target,
-        .optimize = .ReleaseFast,
-        .link_libc = !is_windows,
-    });
-    cm_test_mod.addCSourceFiles(.{
-        .files = &.{
-            "src/js/vendor/quickjs/quickjs.c",
-            "src/js/vendor/quickjs/cutils.c",
-            "src/js/vendor/quickjs/libregexp.c",
-            "src/js/vendor/quickjs/libunicode.c",
-            "src/js/vendor/quickjs/dtoa.c",
-            "src/js/vendor/quickjs/zpi_shim.c",
-            "src/js/vendor/quickjs/zpi_codemode.c",
-        },
-        .flags = &.{ "-D_GNU_SOURCE", "-DCONFIG_VERSION=\"2026-06-04\"" },
-    });
-    cm_test_mod.addIncludePath(b.path("src/js/vendor/quickjs"));
-    if (!is_windows and target.result.os.tag != .macos) {
-        cm_test_mod.linkSystemLibrary("m", .{});
-    }
-    const cm_tests = b.addTest(.{
-        .name = "codemode",
-        .root_module = cm_test_mod,
-    });
-    const run_cm_tests = b.addRunArtifact(cm_tests);
-    const test_cm_step = b.step("test:codemode", "Run the codemode runner tests");
-    test_cm_step.dependOn(&run_cm_tests.step);
-
-    // Codemode tool tests (src/tools/codemode.zig): root is the tool; it imports
-    // ../js/codemode.zig so it links the same vendored C.
-    const cmt_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/test_codemode_tool.zig"),
-        .target = target,
-        .optimize = .ReleaseFast,
-        .link_libc = !is_windows,
-    });
-    cmt_test_mod.addCSourceFiles(.{
-        .files = &.{
-            "src/js/vendor/quickjs/quickjs.c",
-            "src/js/vendor/quickjs/cutils.c",
-            "src/js/vendor/quickjs/libregexp.c",
-            "src/js/vendor/quickjs/libunicode.c",
-            "src/js/vendor/quickjs/dtoa.c",
-            "src/js/vendor/quickjs/zpi_shim.c",
-            "src/js/vendor/quickjs/zpi_codemode.c",
-        },
-        .flags = &.{ "-D_GNU_SOURCE", "-DCONFIG_VERSION=\"2026-06-04\"" },
-    });
-    cmt_test_mod.addIncludePath(b.path("src/js/vendor/quickjs"));
-    if (!is_windows and target.result.os.tag != .macos) {
-        cmt_test_mod.linkSystemLibrary("m", .{});
-    }
-    const cmt_tests = b.addTest(.{
-        .name = "codemode_tool",
-        .root_module = cmt_test_mod,
-    });
-    const run_cmt_tests = b.addRunArtifact(cmt_tests);
-    const test_cmt_step = b.step("test:codemode-tool", "Run the codemode tool tests");
-    test_cmt_step.dependOn(&run_cmt_tests.step);
-
-    // Extension runtime (Q3) tests: root is src/js/extension.zig, linked
-    // against the vendored C plus zpi_extension.c.
-    const ext_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/js/extension.zig"),
-        .target = target,
-        .optimize = .ReleaseFast,
-        .link_libc = !is_windows,
-    });
-    ext_test_mod.addCSourceFiles(.{
-        .files = &.{
-            "src/js/vendor/quickjs/quickjs.c",
-            "src/js/vendor/quickjs/cutils.c",
-            "src/js/vendor/quickjs/libregexp.c",
-            "src/js/vendor/quickjs/libunicode.c",
-            "src/js/vendor/quickjs/dtoa.c",
-            "src/js/vendor/quickjs/zpi_shim.c",
-            "src/js/vendor/quickjs/zpi_extension.c",
-        },
-        .flags = &.{ "-D_GNU_SOURCE", "-DCONFIG_VERSION=\"2026-06-04\"" },
-    });
-    ext_test_mod.addIncludePath(b.path("src/js/vendor/quickjs"));
-    if (!is_windows and target.result.os.tag != .macos) {
-        ext_test_mod.linkSystemLibrary("m", .{});
-    }
-    const ext_tests = b.addTest(.{
-        .name = "extension",
-        .root_module = ext_test_mod,
-    });
-    const run_ext_tests = b.addRunArtifact(ext_tests);
-    const test_ext_step = b.step("test:extension", "Run the extension runtime tests");
-    test_ext_step.dependOn(&run_ext_tests.step);
 
     // Keybindings load/error tests (C5): pure Zig, no vendored C.
     const kb_test_mod = b.createModule(.{
@@ -343,30 +195,12 @@ pub fn build(b: *std.Build) void {
 
     // Cache-warmer scheduler (M4): the agent's background warmer no-op paths.
     // agent.zig transitively imports codemode + extension, so link the full
-    // vendored QuickJS set (same as the exe).
     const cwr_test_mod = b.createModule(.{
         .root_source_file = b.path("src/test_cache_warmer.zig"),
         .target = target,
         .optimize = .ReleaseFast,
         .link_libc = !is_windows,
     });
-    cwr_test_mod.addCSourceFiles(.{
-        .files = &.{
-            "src/js/vendor/quickjs/quickjs.c",
-            "src/js/vendor/quickjs/cutils.c",
-            "src/js/vendor/quickjs/libregexp.c",
-            "src/js/vendor/quickjs/libunicode.c",
-            "src/js/vendor/quickjs/dtoa.c",
-            "src/js/vendor/quickjs/zpi_shim.c",
-            "src/js/vendor/quickjs/zpi_codemode.c",
-            "src/js/vendor/quickjs/zpi_extension.c",
-        },
-        .flags = &.{ "-D_GNU_SOURCE", "-DCONFIG_VERSION=\"2026-06-04\"" },
-    });
-    cwr_test_mod.addIncludePath(b.path("src/js/vendor/quickjs"));
-    if (!is_windows and target.result.os.tag != .macos) {
-        cwr_test_mod.linkSystemLibrary("m", .{});
-    }
     const cwr_tests = b.addTest(.{
         .name = "cache_warmer",
         .root_module = cwr_test_mod,

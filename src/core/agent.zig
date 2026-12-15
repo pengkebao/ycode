@@ -8,7 +8,6 @@ const aiprovider = @import("../ai/provider.zig");
 const sse = @import("../ai/sse.zig");
 const events = @import("events.zig");
 const tools = @import("../tools/registry.zig");
-const codemode = @import("../tools/codemode.zig");
 const config = @import("config.zig");
 const ss = @import("session_store.zig");
 const compact = @import("compaction.zig");
@@ -712,10 +711,6 @@ pub const Session = struct {
     provider: aiprovider.AnyProvider,
     context: msg.Context,
     exec_ctx: tools.ExecutionContext,
-    /// How codemode presents tools (settings.json "codemode.mode", pi default
-    /// "on"). "only" hides active direct tools from the LLM request so the
-    /// `<codemode>` section is the only place they are named.
-    codemode_mode: config.CodemodeMode = .on,
     /// Cache-warming mode (settings.json "cacheWarming"); set after init from
     /// the loaded settings. Drives the background warmer thread.
     cache_warm_mode: CacheWarm = .idle,
@@ -804,6 +799,11 @@ pub const Session = struct {
     /// Max auto-retries per round (pi settings.retry.maxRetries default 3).
     /// Agent-layer retry policy (pi settings.retry). Defaults = pi's.
     retry_cfg: config.RetrySettings = .{},
+    /// Plan mode (Claude Code /plan): read-only exploration. Restricts the
+    /// wire tools to the read-only set, appends the planning directive to the
+    /// system prompt, and gates mutating tool calls. Persisted as a session
+    /// entry so it survives resume (pi-code plan-mode parity, native).
+    plan_mode: bool = false,
     /// pi setActiveTools: when set, ONLY these tools go out in the wire
     /// request AND execution of anything outside the list is rejected
     /// (pi ToolFilter semantics; plan-mode uses it to hide write/edit).
@@ -929,7 +929,7 @@ pub const Session = struct {
             .registry = registry,
             .provider = provider,
             .context = try msg.Context.init(alloc, system_prompt),
-            .exec_ctx = .{ .alloc = alloc, .io = io, .cwd = cwd, .abort_check = abortCheckCtx, .registry = registry, .pre_gate = nestedPreGate, .post_call = nestedPostCall },
+            .exec_ctx = .{ .alloc = alloc, .io = io, .cwd = cwd, .abort_check = abortCheckCtx, .registry = registry,  },
             .cwd_owned = false,
             .thinking_level = model.thinking_level,
         };
@@ -940,99 +940,8 @@ pub const Session = struct {
         return s;
     }
 
-    /// Pre-call gate for NESTED tool calls (the codemode sandbox): routes
-    /// through the same `pre_tool_call` hook flow as direct calls, so a
-    /// blocking hook (or the GUI approval gate) applies to script tool calls
-    /// too. `user` is unused (the bus is process-global); the reason is
-    /// allocated with the caller's alloc, owned by the caller.
-    fn nestedPreGate(user: ?*anyopaque, name: []const u8, args_json: []const u8, alloc: std.mem.Allocator) ?[]const u8 {
-        _ = user;
-        const bus = events.getGlobal() orelse return null;
-        if (bus.emitBlocking(.{ .pre_tool_call = .{ .name = name, .args_json = args_json } })) |reason| {
-            const blocked = std.fmt.allocPrint(alloc, "blocked by hook: {s}", .{reason}) catch {
-                bus.alloc.free(reason);
-                return "blocked by hook";
-            };
-            bus.alloc.free(reason);
-            return blocked;
-        }
-        return null;
-    }
 
-    /// Observe-only post-call hook for nested tool calls.
-    fn nestedPostCall(user: ?*anyopaque, name: []const u8, args_json: []const u8, result: []const u8, is_error: bool, duration_ms: u64) void {
-        _ = user;
-        const bus = events.getGlobal() orelse return;
-        bus.emit(.{ .post_tool_call = .{
-            .name = name,
-            .args_json = args_json,
-            .result = result,
-            .is_error = is_error,
-            .duration_ms = duration_ms,
-        } });
-    }
 
-    /// Load the codemode store along the current branch (pi readCodemodeStore).
-    /// `user` is the Session; returns an owned JSON object string (caller
-    /// frees) or null when there is no session store.
-    fn codemodeStoreLoad(user: ?*anyopaque, alloc: std.mem.Allocator) ?[]const u8 {
-        const self: *Session = @ptrCast(@alignCast(user.?));
-        const st = self.store orelse return null;
-        return st.readCodemodeStore(alloc);
-    }
-
-    /// Persist a codemode script's store writes as a `codemode-store` entry.
-    /// `user` is the Session; no-op when there is no session store.
-    fn codemodeStoreSave(user: ?*anyopaque, alloc: std.mem.Allocator, set_json: []const u8, deleted: []const []const u8) void {
-        _ = alloc;
-        const self: *Session = @ptrCast(@alignCast(user.?));
-        const st = self.store orelse return;
-        st.recordCodemodeStore(set_json, deleted);
-    }
-
-    /// Wire the codemode store load/save closures into exec_ctx. The closures
-    /// read self.store at call time, so they stay correct across store swaps.
-    /// Idempotent; call once after the Session is at its final address (any
-    /// time — a session without a store simply gets an empty codemode store).
-    pub fn wireCodemodeStore(self: *Session) void {
-        self.exec_ctx.store_load = codemodeStoreLoad;
-        self.exec_ctx.store_load_ctx = self;
-        self.exec_ctx.store_save = codemodeStoreSave;
-        self.exec_ctx.store_save_ctx = self;
-    }
-
-    /// Wire the codemode `models.*` provider (classifier + image models).
-    /// `chat`/`special` borrow the config's model rows (they must outlive the
-    /// session). When there are no special models the provider is left null and
-    /// the `models` global is absent from the sandbox (pi: models.* only when
-    /// classifier/image models are registered). No-op-safe to call after the
-    /// session is at its final address.
-    pub fn wireModelsProvider(self: *Session, chat: []const config.Config.Model, special: []const config.Config.Model) void {
-        if (special.len == 0) return;
-        const prov = self.alloc.create(codemode.ModelsProvider) catch return;
-        prov.* = .{
-            .chat = chat,
-            .special = special,
-            .io = self.io,
-            .record_usage = modelsRecordUsage,
-            .record_usage_ctx = self,
-        };
-        self.exec_ctx.models_provider = prov;
-    }
-
-    /// `recordUsage` target for classifier/image calls: forwards to the session
-    /// store (null-safe). `user` is the Session.
-    fn modelsRecordUsage(user: ?*anyopaque, kind: []const u8, provider: []const u8, model: []const u8, usage_json: []const u8) void {
-        const self: *Session = @ptrCast(@alignCast(user.?));
-        const st = self.store orelse return;
-        st.recordUsage(kind, provider, model, usage_json, null);
-    }
-
-    /// Set the codemode presentation mode (settings.json "codemode.mode").
-    /// Called from each entry point after Session.init.
-    pub fn setCodemodeMode(self: *Session, mode: config.CodemodeMode) void {
-        self.codemode_mode = mode;
-    }
 
     /// Set the cache-warming mode (settings.json "cacheWarming"). Called from
     /// each entry point after Session.init; a later change stops any running
@@ -1069,7 +978,6 @@ pub const Session = struct {
         for (self.followup_queue.items) |t| self.alloc.free(t);
         self.followup_queue.deinit(self.alloc);
         if (self.cwd_owned) self.alloc.free(self.exec_ctx.cwd);
-        if (self.exec_ctx.models_provider) |mp| self.alloc.destroy(@as(*codemode.ModelsProvider, @ptrFromInt(@intFromPtr(mp))));
         if (self.last_error_message) |m| self.alloc.free(m);
         if (self.compaction_error_message) |m| self.alloc.free(m);
         // Every provider the session was given is released here, exactly once.
@@ -1773,7 +1681,6 @@ pub const Session = struct {
         for (self.context.messages.items) |*m| m.deinit();
         self.context.messages.clearRetainingCapacity();
         self.store = st;
-        self.wireCodemodeStore();
         const branch = st.branchMessages(self.alloc) catch return;
         defer branch.deinit(self.alloc);
         for (branch.messages) |m| try self.context.append(m);
@@ -2089,6 +1996,61 @@ pub const Session = struct {
     /// and surfaces HttpError only after ITS budget is exhausted — retrying
     /// again here matches pi, where a failed response IS an error message
     /// re-judged by the same pattern list).
+    // ---- plan mode: read-only bash filtering (qmx/pi-plan-mode parity) ----
+    const SAFE_BASH = [_][]const u8{
+        "cat",  "ls", "grep", "find", "head", "tail", "wc", "pwd", "echo",
+        "printf", "file", "stat", "du", "df", "which", "type", "env",
+        "printenv", "uname", "whoami", "date",
+    };
+    const MUTATING_GIT = [_][]const u8{
+        "git commit", "git push", "git pull", "git merge", "git rebase",
+        "git reset", "git cherry-pick", "git branch -D", "git branch -d",
+        "git tag -d",
+    };
+
+    /// Is this bash command read-only enough for plan mode? Safe iff: no
+    /// `;&\`` or newline, no redirects, no unsafe pipe targets, and the
+    /// first word is a whitelisted read-only command (or `git <read-only
+    /// subcommand>`).
+    pub fn planModeBashAllowed(command: []const u8) bool {
+        const t = std.mem.trim(u8, command, " \t");
+        for (t) |c| {
+            if (c == ';' or c == '&' or c == '`' or c == '\n' or c == '>' or c == '<') return false;
+        }
+        // Unsafe pipe targets (| rm, | sudo, ...) — pipes are allowed for
+        // safe chaining, but not into mutating commands.
+        const unsafe_pipes = [_][]const u8{ "|rm", "| xargs", "|sudo", "|chmod", "|chown", "|mv", "|cp", "|wget", "|curl" };
+        if (std.mem.indexOf(u8, t, "|") != null) {
+            var pit = std.mem.splitScalar(u8, t, '|');
+            _ = pit.next(); // first segment is the whitelisted command
+            while (pit.next()) |seg| {
+                const seg_t = std.mem.trim(u8, seg, " \t");
+                if (seg_t.len == 0) return false;
+                for (unsafe_pipes) |bad| {
+                    if (std.mem.startsWith(u8, seg_t, std.mem.trim(u8, bad[1..], " "))) return false;
+                }
+                // Each pipe segment must itself start with a whitelisted word.
+                if (!startsWithWhitelisted(seg_t)) return false;
+            }
+        }
+        return startsWithWhitelisted(t);
+    }
+
+    fn startsWithWhitelisted(t: []const u8) bool {
+        inline for (SAFE_BASH) |cmd| {
+            if (t.len > cmd.len and t[cmd.len] == ' ' and std.mem.startsWith(u8, t, cmd)) return true;
+        }
+        // git read-only subcommands.
+        if (std.mem.startsWith(u8, t, "git ")) {
+            const readonly_git = [_][]const u8{ "status", "log", "diff", "show", "branch" };
+            const rest = std.mem.trim(u8, t[4..], " \t");
+            for (readonly_git) |sub| {
+                if (std.mem.eql(u8, rest, sub) or (rest.len > sub.len and rest[sub.len] == ' ' and std.mem.startsWith(u8, rest, sub))) return true;
+            }
+        }
+        return false;
+    }
+
     /// pi setActiveTools(names | null): replace the override (owns copies).
     /// Called from the extension callback; thread-safe enough for its use
     /// (extension commands run between rounds on the main/watcher threads).
@@ -2112,6 +2074,19 @@ pub const Session = struct {
             list.deinit(self.alloc);
         }
         self.active_tool_override = null;
+    }
+
+    /// Toggle plan mode: sets/clears the read-only tool override and the
+    /// flag. The caller persists a session entry (plan-mode entry type) and
+    /// renders the UI state.
+    pub fn setPlanMode(self: *Session, on: bool) void {
+        self.plan_mode = on;
+        if (on) {
+            const readonly = [_][]const u8{ "read", "bash", "grep", "find", "ls", "fetch_content", "web_search" };
+            self.setActiveToolOverride(&readonly);
+        } else {
+            self.setActiveToolOverride(null);
+        }
     }
 
     /// Is `name` allowed by the override (true when no override is set)?
@@ -2343,12 +2318,9 @@ pub const Session = struct {
             defer wire_msgs.deinit();
             try self.buildWireMessages(&wire_msgs);
 
-            // Build tools. In codemode mode "only", the active direct tools are
-            // left out of the request (the `<codemode>` section names them); only
-            // the codemode tool itself is declared.
-            const tools_json = if (self.codemode_mode == .only)
-                try self.registry.toolSchemasJsonFiltered(self.alloc, &hideDirectInOnlyMode)
-            else if (self.active_tool_override) |ov|
+            // Build tools: the override list (plan mode / setActiveTools)
+            // wins; otherwise every active tool is declared.
+            const tools_json = if (self.active_tool_override) |ov|
                 try self.registry.toolSchemasJsonAllow(self.alloc, ov.items)
             else
                 try self.registry.toolSchemasJson(self.alloc);
@@ -2906,8 +2878,16 @@ pub const Session = struct {
         return result;
     }
 
+    const plan_mode_directive = "[PLAN MODE ACTIVE]\n\nYou are in plan mode. This is a PLANNING PHASE only.\n\nAvailable tools:\n- read: Read files to understand the codebase\n- bash: Run commands for exploration (safe read-only commands only)\n- web_search / fetch_content: Look up documentation and references\n\nNote: write and edit tools are disabled in plan mode.\n\nHelp the user plan what needs to be done:\n- Explore the codebase\n- Discuss the approach\n- Identify files that need changes\n- When ready, remind the user to run /plan to exit plan mode";
+
     fn buildWireMessages(self: *Session, out: *std.array_list.Managed(ai.OpenAiProvider.ChatMessage)) !void {
         try out.append(.{ .role = .system, .blocks = &self.system_blocks });
+        // Plan mode directive (pi-plan-mode: appended to the system prompt).
+        if (self.plan_mode) {
+            var plan_blocks = std.array_list.Managed(msg.ContentBlock).init(self.alloc);
+            plan_blocks.append(.{ .text = plan_mode_directive }) catch {};
+            try out.append(.{ .role = .system, .blocks = plan_blocks.toOwnedSlice() catch &.{} });
+        }
         for (self.context.messages.items) |*m| {
             if (m.role == .bash_execution) {
                 // pi convertToLlm: `!!` executions stay out of the context;
@@ -2975,6 +2955,33 @@ pub const Session = struct {
         // hidden from the request — a hallucinated call is rejected too.
         if (!self.toolAllowedByOverride(name)) {
             return .{ .content = std.fmt.allocPrint(self.alloc, "tool \"{s}\" is not active (setActiveTools override)", .{name}) catch "tool not active", .is_error = true };
+        }
+        // Plan mode: mutating tools are rejected outright; bash is filtered
+        // down to read-only commands (pi-plan-mode semantics, native).
+        if (self.plan_mode) {
+            if (std.mem.eql(u8, name, "write") or std.mem.eql(u8, name, "edit") or std.mem.eql(u8, name, "powershell")) {
+                return .{ .content = "Plan mode active. Use /plan to enable write tools.", .is_error = true };
+            }
+            if (std.mem.eql(u8, name, "bash")) {
+                // Extract the command from args for the filter.
+                const parsed = tools.parseArgs(args_json, self.alloc) orelse null;
+                if (parsed) |*p| {
+                    defer p.deinit();
+                    if (tools.getStr(p.value, "command")) |cmd| {
+                        // Mutating git subcommands first (they pass the
+                        // whitelist's "git status" prefix check otherwise).
+                        const mutating = [_][]const u8{ "git commit", "git push", "git pull", "git merge", "git rebase", "git reset", "git cherry-pick", "git branch -D", "git branch -d", "git tag -d" };
+                        for (mutating) |mg| {
+                            if (std.mem.indexOf(u8, cmd, mg) != null) {
+                                return .{ .content = "Plan mode: mutating git commands are not allowed. Use /plan to exit plan mode.", .is_error = true };
+                            }
+                        }
+                        if (!planModeBashAllowed(cmd)) {
+                            return .{ .content = "Plan mode: not a known-safe read-only command. Use /plan to exit plan mode.", .is_error = true };
+                        }
+                    }
+                }
+            }
         }
         // Per-call context: the shared exec_ctx is borrowed by the tools,
         // but the live-output callback must be armed per slot. A stack copy

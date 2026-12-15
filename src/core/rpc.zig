@@ -2055,9 +2055,7 @@ pub const Rpc = struct {
             if (!t.active) continue;
             tool_snippets.append(.{ .name = t.name, .snippet = t.description }) catch return;
         }
-        const cm_block = sp.buildCodemodeBlock(self.alloc, tool_snippets.items, self.cfg.special_models.items.len > 0) catch null;
-        const new_prompt = sp.buildFromSnippets(self.alloc, self.io, tool_snippets.items, cwd, self.cfg.base_dir, self.append_system_prompt, self.system_prompt_override, block, .{ .name = m.name, .id = m.id, .provider = m.provider }, cm_block) catch return;
-        if (cm_block) |b| self.alloc.free(b);
+        const new_prompt = sp.buildFromSnippets(self.alloc, self.io, tool_snippets.items, cwd, self.cfg.base_dir, self.append_system_prompt, self.system_prompt_override, block, .{ .name = m.name, .id = m.id, .provider = m.provider }) catch return;
         defer self.alloc.free(new_prompt);
         self.session.setSystemPrompt(new_prompt) catch {};
     }

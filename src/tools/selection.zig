@@ -13,7 +13,7 @@
 const std = @import("std");
 const match = @import("match.zig");
 
-pub const DEFAULT_TOOL_NAMES = [_][]const u8{ "read", "bash", "edit", "write", "codemode", "web_search", "fetch_content" };
+pub const DEFAULT_TOOL_NAMES = [_][]const u8{ "read", "bash", "edit", "write", "web_search", "fetch_content" };
 
 pub const Error = error{OutOfMemory};
 
@@ -174,7 +174,7 @@ test "applyToolModifiers add and remove" {
     try std.testing.expect(nameIndex(out, "edit") != null);
     try std.testing.expect(nameIndex(out, "write") == null);
     try std.testing.expect(nameIndex(out, "grep") != null);
-    try std.testing.expect(nameIndex(out, "codemode") != null);
+    try std.testing.expect(nameIndex(out, "web_search") != null);
     // +read (already present) does not duplicate.
     const dup = [_][]const u8{ "+read" };
     const out2 = applyToolModifiers(gpa, base, &dup) catch return;
@@ -233,7 +233,7 @@ test "select exclude exact" {
     defer gpa.free(out);
     try std.testing.expect(nameIndex(out, "bash") == null);
     try std.testing.expect(nameIndex(out, "read") != null);
-    try std.testing.expect(nameIndex(out, "codemode") != null);
+    try std.testing.expect(nameIndex(out, "web_search") != null);
     try std.testing.expectEqual(@as(usize, 4), out.len);
 }
 

@@ -134,15 +134,9 @@ pub const ScrollbarMode = enum { auto, always, hidden };
 /// exit and cannot be scrolled back), everything else → fullscreen.
 pub const TuiMode = enum { auto, regular, fullscreen };
 
-/// How codemode presents tools (settings.json "codemode.mode", pi default
-/// "on"). "on" keeps direct tools declared and annotates tools callable from
-/// scripts; the `<codemode>` section lists only tools without direct exposure.
-/// "only" lists every script-callable tool in codemode and does not declare
-/// active direct tools (requests leave them out).
-pub const CodemodeMode = enum { on, only };
-
 /// pi-ai model `type`. Chat models drive the agent loop; classifier and image
-/// models are reachable only from codemode scripts via `models.*` (pi 1.9.1).
+/// models live in cfg.special_models (native `classify`/`generate_image`
+/// tools, formerly codemode `models.*`).
 pub const ModelType = enum { chat, classifier, image };
 
 /// Parse a pi model-type string ("chat" | "classifier" | "image").
@@ -185,7 +179,7 @@ pub fn httpIdleLabel(ms: u32) []const u8 {
 pub const Config = struct {
     base_dir: []u8,
     models: std.array_list.Managed(Model),
-    /// Non-chat models (classifier + image) for the codemode `models.*` API.
+    /// Non-chat models (classifier + image): native classify/generate_image tools.
     /// Kept separate from `models` so the /model chat selector never lists
     /// them (pi model-registry: chat models are the selectable set).
     special_models: std.array_list.Managed(Model),
@@ -206,14 +200,6 @@ pub const Config = struct {
     /// settings.json "tuiMode" (pi): "fullscreen" (default, alt-screen) or
     /// "regular" (native main screen + terminal scrollback).
     tui_mode: TuiMode = .auto,
-    /// settings.json "codemode.mode" (pi default "on"): "on" keeps direct tools
-    /// declared and annotates tools callable from scripts; the `<codemode>`
-    /// section lists only tools without direct exposure. "only" lists every
-    /// script-callable tool in codemode and does not declare active direct tools.
-    codemode_mode: CodemodeMode = .on,
-    /// settings.json "codemode.inlineBudget" (pi default 0): estimated-token
-    /// budget for inlining tool parameter schemas in the `<codemode>` section.
-    codemode_inline_budget: u32 = 0,
     /// settings.json "defaultProjectTrust" (pi): "ask" (default) | "always" |
     /// "never" — what to do when a project has trust-gated resources and no
     /// saved decision.
@@ -618,18 +604,8 @@ pub const Config = struct {
             if (std.mem.eql(u8, m, "fullscreen")) self.tui_mode = .fullscreen;
             if (std.mem.eql(u8, m, "auto")) self.tui_mode = .auto;
         }
-        // codemode: { "mode": "on"|"only", "inlineBudget": number }.
-        if (root.get("codemode")) |cmv| {
-            if (cmv == .object) {
-                if (strIn(cmv.object, "mode")) |m| {
-                    if (std.mem.eql(u8, m, "only")) self.codemode_mode = .only;
-                    if (std.mem.eql(u8, m, "on")) self.codemode_mode = .on;
-                }
-                if (numIn(cmv.object, "inlineBudget")) |n| {
-                    self.codemode_inline_budget = @intCast(@min(@max(n, 0), 100_000));
-                }
-            }
-        }
+        // (settings.json "codemode" is no longer read: the QuickJS codemode
+        // engine is removed. Unknown-key preservation keeps old files intact.)
         // defaultProjectTrust: "ask" (default) | "always" | "never".
         if (strIn(root, "defaultProjectTrust")) |t| {
             if (std.mem.eql(u8, t, "always")) self.default_project_trust = .always;
@@ -1921,7 +1897,7 @@ fn appendCatalogModels(alloc: std.mem.Allocator, cfg: *Config, po: std.json.Obje
         },
         else => {},
     }
-    // Non-chat models (classifier + image) for the codemode `models.*` API.
+    // Non-chat models (classifier + image): native classify/generate_image tools.
     switch (po.get("special") orelse .null) {
         .array => |a| for (a.items) |mi| switch (mi) {
             .object => |o| {
@@ -1935,7 +1911,7 @@ fn appendCatalogModels(alloc: std.mem.Allocator, cfg: *Config, po: std.json.Obje
 }
 
 /// Append one catalog classifier/image model to cfg.special_models (the
-/// codemode `models.*` registry); false when the object has no id/baseUrl.
+/// native classify/generate_image registry); false when the object has no id/baseUrl.
 fn appendSpecialModel(alloc: std.mem.Allocator, cfg: *Config, mo: std.json.ObjectMap, pid: []const u8, prov_base: []const u8, key: []const u8) !bool {
     const mid = Catalog.str(mo, "id") orelse return false;
     const m_api = Catalog.str(mo, "api") orelse "";

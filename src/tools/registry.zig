@@ -16,7 +16,6 @@ const web = @import("web.zig");
 const truncate = @import("truncate.zig");
 const match = @import("match.zig");
 const edit_diff = @import("edit_diff.zig");
-const codemode_tool = @import("codemode.zig");
 
 pub const ToolResult = struct {
     content: []const u8,
@@ -94,32 +93,6 @@ pub const ExecutionContext = struct {
     /// The session's tool registry. Lets the `codemode` tool enumerate and
     /// invoke the other tools. Null for callers that don't need it.
     registry: ?*Registry = null,
-    /// Pre-call gate for NESTED tool calls (the codemode sandbox): mirrors
-    /// the session's `pre_tool_call` hook flow. Return a reason (allocated
-    /// with `alloc`) to block the call, null to allow. Null when the caller
-    /// has no hook pipeline.
-    pre_gate: ?*const fn (user: ?*anyopaque, name: []const u8, args_json: []const u8, alloc: std.mem.Allocator) ?[]const u8 = null,
-    pre_gate_ctx: ?*anyopaque = null,
-    /// Observe-only post-call hook for nested tool calls (`post_tool_call`).
-    post_call: ?*const fn (user: ?*anyopaque, name: []const u8, args_json: []const u8, result: []const u8, is_error: bool, duration_ms: u64) void = null,
-    post_call_ctx: ?*anyopaque = null,
-    /// Load the codemode store along the current branch, as a JSON object
-    /// string (owned by `alloc`; caller frees). Null when the caller has no
-    /// session store (the sandbox then starts from an empty store).
-    store_load: ?*const fn (user: ?*anyopaque, alloc: std.mem.Allocator) ?[]const u8 = null,
-    store_load_ctx: ?*anyopaque = null,
-    /// Persist a codemode script's store writes (the delta from the loaded
-    /// store) as a `codemode-store` session entry. `set_json` is a JSON object
-    /// string of the keys written; `deleted` is the list of keys removed.
-    /// Null when the caller has no session store.
-    store_save: ?*const fn (user: ?*anyopaque, alloc: std.mem.Allocator, set_json: []const u8, deleted: []const []const u8) void = null,
-    store_save_ctx: ?*anyopaque = null,
-    /// The codemode `models.*` provider (a `*codemode.ModelsProvider`:
-    /// classifier + image model catalog + io + optional usage hook). The
-    /// codemode tool installs it into the C global (`zpi_cm_models_provider`)
-    /// for the duration of a run so the `models.*` trampoline can reach it;
-    /// null disables the `models` global.
-    models_provider: ?*anyopaque = null,
 };
 
 pub const Registry = struct {
@@ -1458,6 +1431,8 @@ pub fn registerAll(registry: *Registry) !void {
     // (GET + HTML→text). Always registered; web_search explains the key
     // setup in its error when no provider is configured.
     try web.registerAll(registry);
+    // (codemode removed with the QuickJS engine — orchestration is bash + a
+    // batch-friendly system prompt now.)
     // E6: a dedicated `powershell` tool, Windows only (pi's powershell.js).
     // On other hosts the `bash` tool already falls back to PowerShell on
     // Windows, and pi itself refuses to expose `powershell` off-Windows.
@@ -1468,5 +1443,4 @@ pub fn registerAll(registry: *Registry) !void {
     try registerGrep(registry);
     try registerFind(registry);
     try registerLs(registry);
-    try codemode_tool.registerCodemode(registry);
 }
