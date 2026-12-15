@@ -237,6 +237,11 @@ fn buildRulesSection(alloc: std.mem.Allocator, tools: []const ToolSnippet) ![]u8
     }
     addRuleUnique(alloc, &seen, &rules, "Be concise in your responses");
     addRuleUnique(alloc, &seen, &rules, "Show file paths clearly when working with files");
+    // Batch orchestration (replaces the codemode sandbox): one shell loop is
+    // one tool round-trip and keeps intermediate output out of the context.
+    if (hasBash) {
+        addRuleUnique(alloc, &seen, &rules, "For multi-file or multi-step operations, write ONE bash script (loops, pipes, grep/rg chains) instead of calling tools per file - a script is one round-trip and keeps intermediate output out of the conversation. Use jq/python3 when available for structured data.");
+    }
 
     var out = std.array_list.Managed(u8).init(alloc);
     errdefer out.deinit();

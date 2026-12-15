@@ -8,6 +8,7 @@ const aiprovider = @import("../ai/provider.zig");
 const sse = @import("../ai/sse.zig");
 const events = @import("events.zig");
 const tools = @import("../tools/registry.zig");
+const todo_tool = @import("../tools/todo.zig");
 const config = @import("config.zig");
 const ss = @import("session_store.zig");
 const compact = @import("compaction.zig");
@@ -2634,6 +2635,13 @@ pub const Session = struct {
             const results = try self.alloc.alloc(tools.ToolResult, n_tool_calls);
             defer self.alloc.free(results);
             try self.executeToolsParallel(&assistant_msg, results);
+
+            // Todo persistence (pi-code parity): a todo tool call may have
+            // mutated the list; flush the snapshot as one session entry.
+            if (todo_tool.persistIfDirty(self.alloc, self.store)) |json| {
+                if (self.store) |st| st.appendCustomEntry("todo", json) catch {};
+                self.alloc.free(json);
+            }
 
             // Record results in tool-call order
             var res_idx: usize = 0;

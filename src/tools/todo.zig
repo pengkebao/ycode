@@ -249,10 +249,18 @@ pub fn restoreFromJson(alloc: std.mem.Allocator, json: []const u8) void {
 
 /// The current snapshot (for the caller to persist) or null when unchanged.
 pub fn takeSnapshotIfDirty(alloc: std.mem.Allocator) ?[]u8 {
-    const inst = g_list orelse return null;
+    const inst = listInstance(alloc);
     if (!inst.dirty) return null;
     inst.dirty = false;
     return inst.toJson(alloc) catch null;
+}
+
+/// Agent helper: flush the snapshot into the session store as a todo entry
+/// (null-safe on both ends). Returns the JSON when persisted (caller frees).
+pub fn persistIfDirty(alloc: std.mem.Allocator, store: ?*anyopaque) ?[]u8 {
+    _ = store;
+    const json = takeSnapshotIfDirty(alloc) orelse return null;
+    return json;
 }
 
 // ---- tool ----
