@@ -8,6 +8,8 @@ pub const build_info = @import("build_info");
 const platform = @import("src/platform.zig");
 const config = @import("src/core/config.zig");
 const agent = @import("src/core/agent.zig");
+const subagents_mod = @import("src/core/subagents.zig");
+const subagent_tool = @import("src/tools/subagent.zig");
 const ai = @import("src/ai/openai.zig");
 const aiprovider = @import("src/ai/provider.zig");
 const llama = @import("src/ai/llama.zig");
@@ -2253,6 +2255,15 @@ pub fn main(init: std.process.Init) !void {
     // default (non-strict) ask passes through when nothing listens.
     session.permission = &cfg.permission;
     session.permission_strict_ask = strict_permissions;
+
+    // Native subagents (pi-subagents foreground subset): discover agent
+    // definitions and install the host wiring (parent session + config for
+    // model overrides). The subagent tool is registered unconditionally;
+    // with no definitions it explains how to add ~/.pi/agent/agents/*.md.
+    {
+        const subagent_defs = subagents_mod.discover(alloc, io, cfg.base_dir, cwd_abs);
+        subagent_tool.install(&session, subagent_defs, &cfg);
+    }
 
     // Session store (B)
     var sessions_dir_alloc: ?[]u8 = null;

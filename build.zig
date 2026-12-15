@@ -226,6 +226,14 @@ pub fn build(b: *std.Build) void {
     const test_perm_step = b.step("test:permissions", "Run the permission engine tests");
     test_perm_step.dependOn(&b.addRunArtifact(perm_tests).step);
 
+    // subagent definitions: agents/*.md frontmatter parser.
+    const subagent_tests = b.addTest(.{
+        .name = "subagents",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/core/subagents.zig"), .target = target }),
+    });
+    const test_subagent_step = b.step("test:subagents", "Run the subagent definition tests");
+    test_subagent_step.dependOn(&b.addRunArtifact(subagent_tests).step);
+
     const sse_tests = b.addTest(.{
         .name = "sse",
         .root_module = b.createModule(.{ .root_source_file = b.path("src/ai/sse.zig"), .target = target }),
