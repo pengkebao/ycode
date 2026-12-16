@@ -170,7 +170,25 @@ Windows：`ycode.exe` 在 conhost（需 VT 模式，程序自动开启）和 Win
 
 `theme` 取值 `dark` / `light` / 自定义主题名（`~/.ycode/themes/<name>.json` 的文件名，不含 `.json`）；缺省为 `dark`，也可在运行时用 `/themes` 切换（自动写回该字段）。
 
+自定义主题也可以**按项目放**：`<项目>/.ycode/themes/*.json`（受项目信任门控），同名主题项目级优先（shadow 全局）。
+
 apiKey 支持 字面量 / `$ENV_VAR` / `!command` 三种写法；凭据回退顺序：models.json apiKey → auth.json → 内置环境变量。内置提供方（zai-coding-cn 等）定价内置于 catalog。
+
+### 项目级资源（`<项目>/.ycode/`）
+
+受信任项目可以放一组项目级资源（未信任项目一律跳过）：
+
+| 文件/目录 | 作用 |
+|---|---|
+| `settings.json` | 项目设置，覆盖全局同名键（`permission`/`commandTools` 追加合并） |
+| `mcp.json` | 项目 MCP 服务器 |
+| `skills/`、`prompts/`、`agents/` | 项目技能 / prompt 模板 / 子代理定义（同名 shadow 用户级） |
+| `SYSTEM.md` | **整替换**内置系统提示词（项目优先，全局 `~/.ycode/SYSTEM.md` 兜底） |
+| `APPEND_SYSTEM.md` | 在系统提示词后追加一段（同上优先级；CLI 旗标优先于两者） |
+| `themes/*.json` | 项目主题（同名 shadow 全局） |
+| `memory/`（需 `"memory": {"scope": "project"}`） | 项目记忆库 |
+
+项目根（及祖先目录）的 `AGENTS.override.md` / `AGENTS.md` / `CLAUDE.md` 自动注入为 `<project_instructions>`；settings 设 `"contextFiles": false` 或 CLI `--no-context-files` 可关闭。
 
 ## 快捷键
 
