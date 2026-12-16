@@ -2051,34 +2051,44 @@ pub const TUI = struct {
     /// pi wrapTextWithAnsi (plain text here): word wrap to width.
     fn wrapDescLines(text: []const u8, width: usize) []const []const u8 {
         // Static output buffer (renderSettingsView consumes immediately).
+        // Slots are BYTE-sized (max_w bytes each) and the wrap decision is
+        // byte-based: the old version compared VISUAL widths against a
+        // byte-sliced buffer, so CJK text (2 columns per 3 bytes) both
+        // over-copied its slot and could run past text_buf entirely —
+        // corrupting adjacent static memory (observed as a hung /project-
+        // settings menu).
         const S = struct {
             var lines_buf: [8][]const u8 = undefined;
-            var text_buf: [512]u8 = undefined;
+            var text_buf: [2048]u8 = undefined;
         };
-        const max_w = @max(1, width -| 6);
+        const max_w = @max(1, @min(width -| 6, S.text_buf.len / S.lines_buf.len));
         var n: usize = 0;
-        var used: usize = 0;
+        var used: usize = 0; // BYTES in the current slot
         var it = std.mem.tokenizeAny(u8, text, " ");
         while (it.next()) |word| {
-            const wl = wmod.visualWidth(word);
-            if (used > 0 and used + 1 + wl > max_w) {
+            const wb = word.len; // bytes, matches what we memcpy
+            if (used == 0) {
+                if (n >= S.lines_buf.len) break;
+                const take = @min(wb, max_w);
+                @memcpy(S.text_buf[n * max_w ..][0..take], word[0..take]);
+                S.lines_buf[n] = S.text_buf[n * max_w ..][0..take];
+                used = take;
+            } else if (used + 1 + wb <= max_w) {
+                S.text_buf[n * max_w + used] = ' ';
+                @memcpy(S.text_buf[n * max_w + used + 1 ..][0..wb], word);
+                used += 1 + wb;
+                S.lines_buf[n] = S.text_buf[n * max_w ..][0..used];
+            } else {
                 n += 1;
                 if (n >= S.lines_buf.len) break;
                 used = 0;
-            }
-            if (used == 0) {
-                @memcpy(S.text_buf[n * max_w ..][0..wl], word);
-                S.lines_buf[n] = S.text_buf[n * max_w ..][0..wl];
-                used = wl;
-            } else {
-                if (used + 1 + wl > max_w) continue;
-                S.text_buf[n * max_w + used] = ' ';
-                @memcpy(S.text_buf[n * max_w + used + 1 ..][0..wl], word);
-                S.lines_buf[n] = S.text_buf[n * max_w ..][0 .. used + 1 + wl];
-                used += 1 + wl;
+                const take = @min(wb, max_w);
+                @memcpy(S.text_buf[n * max_w ..][0..take], word[0..take]);
+                S.lines_buf[n] = S.text_buf[n * max_w ..][0..take];
+                used = take;
             }
         }
-        if (used > 0 and (n == 0 or S.lines_buf[n].len > 0)) n += 1;
+        if (n < S.lines_buf.len and used > 0 and S.lines_buf[n].len > 0) n += 1;
         return S.lines_buf[0..n];
     }
 
