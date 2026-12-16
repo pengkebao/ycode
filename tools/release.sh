@@ -42,7 +42,8 @@ if [ "$MODE" = "--install-local" ]; then
   # PREVIOUS configure result and bakes a stale sha into the binary.
   # Same derivation build.zig uses: exactly on a release tag with a clean
   # tree → the release itself; otherwise <next>-dev.<n>+<sha>.
-  next_ver=$(sed -n 's/.*ycode  v\([0-9.]*\).*/\1/p' site/index.html | head -1)
+  # Banner reads "YCODE  v…" (all-caps brand); match either case.
+  next_ver=$(sed -n 's/.*[Yy][Cc][Oo][Dd][Ee]  v\([0-9.]*\).*/\1/p' site/index.html | head -1)
   ahead=$(git describe --tags --long 2>/dev/null || echo "")
   desc_n=$(echo "$ahead" | cut -d- -f2)
   dirty=$(git status --porcelain 2>/dev/null | head -1)
