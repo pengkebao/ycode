@@ -1994,6 +1994,28 @@ pub fn load(io: std.Io, alloc: std.mem.Allocator, environ: std.process.Environ) 
                 const mid = strIn(mo, "id") orelse continue;
                 const m_base = strIn(mo, "baseUrl") orelse p_base;
                 if (m_base.len == 0) continue; // no endpoint → unusable
+                // pi models.json `input: ["text","image"]` gates image
+                // content blocks. The field was never read here, so every
+                // custom model defaulted to supports_images=true — a
+                // text-only model (input:["text"]) then received image_url
+                // parts and GLM answered 400 1210 "messages.content.type
+                // 参数非法，取值范围 ['text']". Absent field = unknown →
+                // keep the permissive default (pi behavior).
+                const m_supports_images = blk_msi: {
+                    const iv = mo.get("input") orelse break :blk_msi true;
+                    switch (iv) {
+                        .array => |inputs| {
+                            for (inputs.items) |v| {
+                                switch (v) {
+                                    .string => |s| if (std.mem.eql(u8, s, "image")) break :blk_msi true,
+                                    else => {},
+                                }
+                            }
+                            break :blk_msi false;
+                        },
+                        else => break :blk_msi true,
+                    }
+                };
                 try cfg.models.append(.{
                     .provider = try alloc.dupe(u8, pid),
                     .id = try alloc.dupe(u8, mid),
@@ -2023,6 +2045,7 @@ pub fn load(io: std.Io, alloc: std.mem.Allocator, environ: std.process.Environ) 
                         if (std.mem.eql(u8, tf, "qwen-chat-template")) break :blk_tf .qwen_chat_template;
                         break :blk_tf .default;
                     },
+                    .supports_images = m_supports_images,
                     .supports_reasoning_effort = triBoolIn(mo, "supportsReasoningEffort"),
                     .thinking_level_map = blk_tm: {
                         var map = [6]?[]u8{null, null, null, null, null, null};

@@ -423,7 +423,7 @@ test "parseSettings validates names and fills defaults" {
 }
 
 test "shellQuote escapes embedded quotes" {
-    const arena = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const q = try shellQuote(arena.allocator(), "it's a \"test\"");
     // 'it'\''s a "test"'
