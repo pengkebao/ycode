@@ -262,7 +262,7 @@ function showApprovalFallbackBanner(toolName) {
   approvalBannerShown = true;
   const el = document.getElementById('approval-banner');
   if (!el) return;
-  el.textContent = 'ycode 等待审批：' + toolName;
+  el.textContent = 'YCODE 等待审批：' + toolName;
   el.hidden = false;
 }
 function hideApprovalFallbackBanner() {
@@ -281,7 +281,7 @@ function onEvent(ev) {
       if (turnNotified) return;
       if (userWatching()) return; // visible + focused → user sees it live
       turnNotified = true;
-      fireNotification('ycode 回合完成', lastAssistantText());
+      fireNotification('YCODE 回合完成', lastAssistantText());
       return;
     }
     case 'approval_required': {
@@ -289,7 +289,7 @@ function onEvent(ev) {
       if (approvalNotified.has(callId)) return;
       if (userWatching()) return; // visible + focused → the inline prompt shows
       approvalNotified.add(callId);
-      const fired = fireNotification('ycode 等待审批：' + (ev.name || '工具'), '');
+      const fired = fireNotification('YCODE 等待审批：' + (ev.name || '工具'), '');
       if (!fired) showApprovalFallbackBanner(ev.name || '工具');
       return;
     }
@@ -1296,14 +1296,14 @@ r.transcript = function () {
     w.innerHTML = `
       <div class="onboarding">
         <h1>还没有配置模型</h1>
-        <p>ycode 和 pi 共用配置。在终端里运行 <code>ycode</code> 然后 <code>/login &lt;provider&gt;</code>，或在
+        <p>在终端里运行 <code>ycode</code> 然后 <code>/login &lt;provider&gt;</code>，或在
         <code>~/.pi/agent/models.json</code> 里添加一个供应商。</p>
         <p>配置好后刷新这个页面。文档：<a href="https://pi.dev/providers" target="_blank" rel="noopener">pi.dev/providers</a></p>
       </div>`;
     w.classList.add('onboard');
   } else if (w.classList.contains('onboard')) {
     w.classList.remove('onboard');
-    w.innerHTML = `<div class="welcome-logo" aria-hidden="true"><svg viewBox="0 0 24 24" width="48" height="48"><rect x="1" y="1" width="22" height="22" rx="6" style="fill: var(--accent)"/><path d="M7 8h10l-6.5 7.5H17V18H7l6.5-7.5H7z" fill="#0f1113"/></svg></div><h1>ycode</h1><p>pi coding agent 的 Zig 实现。在下面输入，<kbd>@</kbd> 引用文件。</p>`;
+    w.innerHTML = `<div class="welcome-logo" aria-hidden="true"><img src="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 512 512%22%3E%3Crect width=%22512%22 height=%22512%22 rx=%22112%22 fill=%22%230b2a5b%22/%3E%3Cg transform=%22translate(58.0,60.2) scale(1.0939)%22%3E%3Cg transform=%22translate(0.000000,358.000000) scale(0.100000,-0.100000)%22 fill=%22%23fff%22 stroke=%22none%22%3E%3Cpath d=%22M1612 3548 c-8 -8 -12 -67 -12 -200 l0 -188 63 0 c134 0 380 -52 522 -109 441 -179 788 -547 929 -986 41 -126 43 -136 55 -205 27 -164 31 -223 31 -429 l0 -221 200 0 200 0 0 261 c0 276 -9 371 -52 559 -33 145 -118 368 -180 473 -15 26 -28 50 -28 53 0 15 -142 217 -206 293 -132 159 -316 317 -494 427 -74 45 -272 144 -289 144 -6 0 -19 4 -29 9 -37 19 -91 39 -137 51 -16 5 -55 15 -85 23 -30 8 -86 20 -125 27 -38 7 -92 16 -118 21 -71 13 -231 11 -245 -3z M1192 2832 c-14 -14 -22 -39 -27 -79 -38 -344 -242 -627 -558 -772 -77 -36 -105 -45 -219 -70 -26 -6 -109 -11 -185 -11 -109 0 -143 -3 -161 -16 -22 -15 -22 -15 -22 -345 l0 -329 200 0 200 0 0 145 0 144 37 10 c21 6 46 11 55 11 9 0 27 4 40 9 13 5 57 19 98 32 247 77 514 274 672 495 58 81 145 246 169 319 24 73 33 76 149 51 291 -62 526 -238 663 -497 80 -151 98 -234 106 -494 l6 -220 200 0 200 0 3 165 c8 416 -99 732 -343 1011 -171 197 -453 367 -690 418 -27 6 -72 15 -100 21 -27 6 -144 14 -261 17 -204 6 -212 5 -232 -15z M20 788 c0 -101 4 -188 8 -194 21 -32 53 -34 519 -34 345 0 477 -4 503 -13 89 -31 167 -104 206 -194 21 -47 24 -69 24 -174 0 -96 4 -127 17 -150 l17 -29 189 0 190 0 -6 183 c-7 206 -16 252 -77 373 -77 152 -181 257 -334 334 -151 76 -170 78 -758 79 l-498 1 0 -182z M2417 964 c-4 -4 -7 -223 -7 -486 l0 -478 205 0 205 0 -2 482 -3 483 -196 3 c-107 1 -198 -1 -202 -4z M3200 485 l0 -485 183 0 c165 0 186 2 200 18 15 17 17 65 17 485 l0 467 -200 0 -200 0 0 -485z%22/%3E%3C/g%3E%3C/g%3E%3C/svg%3E" width="64" height="64" alt="" style="display:block;border-radius:14px"></div><h1>YCODE</h1><p>御码自研 · 纯 Zig 终端编码智能体。在下面输入，<kbd>@</kbd> 引用文件。</p>`;
   }
 };
 

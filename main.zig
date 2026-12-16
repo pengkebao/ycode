@@ -886,7 +886,7 @@ fn runGui(
     var base_buf: [128]u8 = undefined;
     const url = server.urlWith(display_host, &url_buf); // carries ?token= once; the server trades it for a cookie
     const base = server.baseUrlWith(display_host, &base_buf);
-    std.debug.print("ycode gui · {s}\n", .{base});
+    std.debug.print("YCODE gui · {s}\n", .{base});
     if (!std.mem.eql(u8, display_host, opts.host)) {
         std.debug.print("  (bound to {s}; from another device use this machine's LAN IP with port {d})\n", .{ opts.host, server.bound_port });
     }
@@ -1044,7 +1044,7 @@ fn printDoctor(io: std.Io, r: *const terminal_probe.Report, tui_mode_name: []con
 
 fn printUsage() void {
     std.debug.print(
-        \\ycode — YCODE coding agent, in Zig
+        \\YCODE — coding agent, in Zig
         \\
         \\Usage: ycode [options] [prompt] [@file...]
         \\

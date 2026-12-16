@@ -8,8 +8,8 @@
   --text: #dee0e1;
   --muted: #9da5a9;
   --dim: #7e888e;
-  --accent: #a798d7;
-  --accent-dim: #5a4e7a;
+  --accent: #7fa3d8;
+  --accent-dim: #0b2a5b;
   --border: #5fa8cc;
   --ok: #68b78d;
   --err: #ea7f81;
@@ -57,8 +57,7 @@ a:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outlin
 }
 .brand { color: var(--text); font-size: 1rem; letter-spacing: 0.02em; display: inline-flex; align-items: center; gap: 0.45rem; }
 .brand:hover { text-decoration: none; }
-.brand-logo { display: inline-flex; line-height: 0; }
-.brand-logo svg { display: block; }
+.brand-logo-img { display: block; }
 .top nav { display: flex; gap: 1.4rem; font-family: var(--mono); font-size: 0.85rem; }
 .top nav a { color: var(--muted); }
 .top nav a:hover { color: var(--text); text-decoration: none; }

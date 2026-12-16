@@ -3,18 +3,18 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="/icons/favicon.svg">
 <link rel="icon" type="image/png" href="/icons/192.png">
-<title>ycode — YCODE coding agent，纯 Zig 实现</title>
-<meta name="description" content="ycode 是 YCODE（御码网络）自研的终端编程智能体：单二进制、零依赖、跨会话记忆与子代理。macOS / Linux / Windows。">
+<title>YCODE — 终端编码智能体，纯 Zig 实现</title>
+<meta name="description" content="YCODE 是御码网络自研的终端编程智能体：单二进制、零依赖、跨会话记忆与子代理。macOS / Linux / Windows。">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#0f1113">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%23a798d7'/%3E%3Cpath d='M6 5.5 L12 12.5 L18 5.5 M12 12.5 V19' stroke='%23e8c268' stroke-width='2.6' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 
 <header class="top">
-  <a class="brand" href="#"><span class="brand-logo" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20"><rect x="1" y="1" width="22" height="22" rx="6" fill="#a798d7"/><path d="M6 5.5 L12 12.5 L18 5.5 M12 12.5 V19" stroke="#e8c268" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>ycode</span></a>
+  <a class="brand" href="#"><img class="brand-logo-img" src="/logo-icon.png" alt="" width="28" height="28" style="border-radius:7px;vertical-align:middle"> <span style="font-weight:700;letter-spacing:0.04em">YCODE</span></a>
   <nav>
     <a href="#install">安装</a>
     <a href="#why">为什么</a>
@@ -29,7 +29,7 @@
 
 <section class="hero">
   <h1>终端里的编码智能体，<br>一个文件，零依赖。</h1>
-  <p class="lede">ycode 是 YCODE（御码网络）自研的终端编程智能体，纯 Zig 从零实现——单二进制、零依赖、配置在 <code>~/.ycode</code>。</p>
+  <p class="lede">YCODE 是御码网络自研的终端编程智能体，纯 Zig 从零实现——单二进制、零依赖、配置在 <code>~/.ycode</code>。</p>
 
   <div class="install-cmd" x-data>
     <code>curl -fsSL https://ycode.yumakeji.cn/install.sh | sh</code>
@@ -39,10 +39,10 @@
     <button class="copy copy-inline" data-copy="irm https://ycode.yumakeji.cn/install.ps1 | iex">复制</button>
     <span class="sep">·</span><a href="#download">手动下载</a></p>
 
-  <div class="term" id="demo" aria-label="ycode 会话演示">
-    <div class="term-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="term-title">ycode — ~/Projects/rpi-zig</span></div>
+  <div class="term" id="demo" aria-label="YCODE 会话演示">
+    <div class="term-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="term-title">YCODE — ~/Projects/rpi-zig</span></div>
     <pre class="term-body" id="demo-body"></pre>
-    <noscript><pre class="term-body">ycode  v0.4.1
+    <noscript><pre class="term-body">YCODE  v0.4.1
 Press ctrl+o to show full startup help and loaded resources.
 
   看看这个项目有几个 .zig 文件，一句话总结
@@ -72,7 +72,7 @@ Press ctrl+o to show full startup help and loaded resources.
       <p>读同一个 <code>~/.ycode/</code>：模型配置、API key、会话记录、主题、skills、MCP 服务器全部共用。浏览器和终端可以同时操作同一个会话（pid 级锁防双写）。</p>
     </div>
   </div>
-  <p class="why-note">不是为了替代 pi，是为了给你多一个选择：当你不想装 Node，或者想要一个能塞进 Docker 镜像的 agent，ycode 在那里。</p>
+  <p class="why-note">不是为了替代 pi，是为了给你多一个选择：当你不想装 Node，或者想要一个能塞进 Docker 镜像的 agent，YCODE 在那里。</p>
 </section>
 
 <section id="features" class="section">
@@ -159,7 +159,7 @@ Press ctrl+o to show full startup help and loaded resources.
 
 <section id="pi" class="section">
   <h2>与 pi 的兼容性</h2>
-  <p>ycode 以 pi 1.7.0 为基准做行为级对齐——不是“兼容”，是“一样”。下表是实测结果。</p>
+  <p>YCODE 以 pi 1.7.0 为基准做行为级对齐——不是“兼容”，是“一样”。下表是实测结果。</p>
   <table class="compat">
     <thead><tr><th>层面</th><th>状态</th><th>说明</th></tr></thead>
     <tbody>
@@ -223,7 +223,7 @@ Press ctrl+o to show full startup help and loaded resources.
   <ul>
     <li><a href="https://github.com/pengkebao/ycode/blob/main/README.md">README</a>——完整特性、配置、快捷键、斜杠命令、架构</li>
     <li><a href="https://github.com/pengkebao/ycode/blob/main/PLAN.md">PLAN.md</a>——与 pi 逐项对齐的实现状态和设计决策</li>
-    <li>ycode 起源于 pi 的行为级对齐，自 v0.3.0 起独立品牌化——感谢 pi 项目的先行探索</li>
+    <li>YCODE 起源于 pi 的行为级对齐，自 v0.3.0 起独立品牌化——感谢 pi 项目的先行探索</li>
   </ul>
 </section>
 

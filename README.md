@@ -1,4 +1,8 @@
-# ycode
+<div align="center">
+  <img src="assets/logo/ycode-horse-256x254.png" width="120" alt="YCODE logo"><br>
+  <h1>YCODE</h1>
+  <p><em>CODING AGENT · 终端里的编码智能体</em></p>
+</div>
 
 > 一个用纯 Zig 写的终端编程智能体 —— YCODE（御码网络）的自研 Agent
 
@@ -8,9 +12,9 @@
 
 *杭州御码网络科技有限公司*
 
-ycode 提供完整的终端智能体体验 —— 流式 Markdown、差分渲染 TUI、MCP 工具生态、技能与提示模板、会话树与压缩、跨会话记忆与子代理 —— 用 Zig 标准库从零实现。没有 Node，没有运行时，编译产物就是一个可以扔进 `$PATH` 的可执行文件。
+YCODE 提供完整的终端智能体体验 —— 流式 Markdown、差分渲染 TUI、MCP 工具生态、技能与提示模板、会话树与压缩、跨会话记忆与子代理 —— 用 Zig 标准库从零实现。没有 Node，没有运行时，编译产物就是一个可以扔进 `$PATH` 的可执行文件。
 
-> v0.3.0 起品牌由 zpi 更名为 **ycode**，配置目录迁移到 `~/.ycode`，不再读取 pi 的 `~/.pi/agent`。
+> v0.3.0 起品牌由 zpi 更名为 **YCODE**，配置目录迁移到 `~/.ycode`，不再读取 pi 的 `~/.pi/agent`。
 
 ## 为什么是 Zig
 

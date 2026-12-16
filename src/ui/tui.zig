@@ -6796,15 +6796,15 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
     }
 
     /// Terminal window/tab title (pi interactive-mode.js: "π - <cwd>" /
-    /// "π - <session> - <cwd>" via OSC 0). ycode: "ycode - <dir>" so a tab
+    /// "π - <session> - <cwd>" via OSC 0). YCODE: "YCODE - <dir>" so a tab
     /// is identifiable by project; "/name" adds the session name.
     fn setTerminalTitle(self: *TUI) void {
         const base = std.fs.path.basename(self.cwd_abs);
         const name: ?[]const u8 = if (self.session.store) |st| st.sessionName() else null;
         const title: []const u8 = if (name) |n| blk: {
-            break :blk std.fmt.allocPrint(self.alloc, "ycode - {s} - {s}", .{ n, base }) catch return;
+            break :blk std.fmt.allocPrint(self.alloc, "YCODE - {s} - {s}", .{ n, base }) catch return;
         } else blk: {
-            break :blk std.fmt.allocPrint(self.alloc, "ycode - {s}", .{base}) catch return;
+            break :blk std.fmt.allocPrint(self.alloc, "YCODE - {s}", .{base}) catch return;
         };
         defer self.alloc.free(title);
         self.writeRaw("\x1b]0;");
@@ -10793,10 +10793,18 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
     /// yellow 234,182,93). Apple Terminal draws gaps between rows, so it
     /// gets the text wordmark instead (pi supportsPiLogo).
     // YCODE logo: violet Y (two arms joining into a stem) + gold accent.
-    const LOGO_CORAL = "\x1b[38;2;167;152;215m"; // violet (GUI accent)
-    const LOGO_BLUE = "\x1b[38;2;122;108;168m"; // violet dim (stem)
-    const LOGO_BLUE_BG = "\x1b[48;2;167;152;215m"; // violet bg
-    const LOGO_YELLOW = "\x1b[38;2;234;182;93m"; // gold accent
+    const LOGO_CORAL = "\x1b[38;2;127;163;216m"; // navy bright (#7fa3d8, GUI accent) — horse head main
+    const LOGO_BLUE = "\x1b[38;2;74;111;181m"; // navy mid (#4a6fb5) — horse head secondary
+    const LOGO_BLUE_BG = "\x1b[48;2;127;163;216m"; // navy bright bg
+    const LOGO_YELLOW = "\x1b[38;2;127;163;216m"; // navy bright (was gold; brand is now all-navy)
+    // The YUMA horse head as block art (rows 2-6 of the startup logo; row 1
+    // carries the version line, see buildWelcomeHeader).
+    const HORSE_HEAD_ART =
+        LOGO_CORAL ++ "     ██▄▄▄ ▀█▄\x1b[0m\n" ++
+        LOGO_CORAL ++ "  ▄▄█▀  ▀██  ██\x1b[0m\n" ++
+        LOGO_CORAL ++ "██▀▀      ██ ██\x1b[0m\n" ++
+        LOGO_BLUE ++ "▄▄▄▄▄▄    ▄▄ ▄▄\x1b[0m\n" ++
+        LOGO_BLUE ++ "     ██   ██ ██\x1b[0m\n";
 
     fn buildWelcomeHeader(self: *TUI, expanded: bool) ?[]u8 {
         var out: std.ArrayListUnmanaged(u8) = .empty;
@@ -10812,34 +10820,27 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
         const version_line = std.fmt.allocPrint(self.alloc, "{s} v{s}\x1b[0m", .{ FG_MUTED(), version_str }) catch return null;
         defer self.alloc.free(version_line);
         if (wordmark) {
-            const wm = std.fmt.allocPrint(self.alloc, "{s}y\x1b[0m{s}code\x1b[0m {s}", .{ LOGO_CORAL, LOGO_YELLOW, version_line }) catch return null;
+            // Apple Terminal: brand line first (YCODE wordmark + version),
+            // then the horse-head mark.
+            const wm = std.fmt.allocPrint(self.alloc, "{s}YCODE\x1b[0m {s}\n", .{ LOGO_CORAL, version_line }) catch return null;
             defer self.alloc.free(wm);
             w.appendSlice(self.alloc, wm) catch return null;
-            w.appendSlice(self.alloc, "\n") catch return null;
-        } else if (builtin.os.tag == .windows) {
-            // Windows: the CJK console font (NSimSun, conhost's zh-CN default)
-            // lacks ▀ (U+2580) but has ▄ (U+2584), so every ▀ is drawn as ▄ in
-            // REVERSE VIDEO (SGR 7): the block's ink (lower half) then takes
-            // the background color and the empty upper half the foreground —
-            // exactly ▀'s pixels. Plain ▄ swaps every cell's halves and the
-            // logo is no longer pi's.
-            // Y in two rows (reverse-video ▄ for the ▀-less console font):
-            //   row1: coral █▀▀█      the two arms
-            //   row2:  dim  ▀██?  → keep it simple: " ▀█ " as the stem.
-            const logo = std.fmt.allocPrint(self.alloc,
-                "{s}\u{2588}\x1b[7m\u{2584}\u{2584}\x1b[0m{s}\u{2588}\x1b[0m {s}\n" ++
-                    "{s} \u{2584}\u{2588}\x1b[0m{s} \u{2588}\x1b[0m", .{ LOGO_CORAL, LOGO_CORAL, version_line, LOGO_BLUE, LOGO_BLUE }) catch return null;
-            defer self.alloc.free(logo);
-            w.appendSlice(self.alloc, logo) catch return null;
+            w.appendSlice(self.alloc, HORSE_HEAD_ART) catch return null;
         } else {
-            // YCODE: a two-row Y —
-            //   row1: violet █▀▀█   (the arms, upper halves in reverse)
-            //   row2:  dim  ▀██     (arms meeting the gold stem)
-            const logo = std.fmt.allocPrint(self.alloc,
-                "{s}\u{2588}\u{2580}\u{2580}\x1b[0m{s}\u{2588}\x1b[0m {s}\n" ++
-                    "{s}\u{2580}\u{2588}\u{2588}\x1b[0m{s} \u{2588}\x1b[0m", .{ LOGO_CORAL, LOGO_CORAL, version_line, LOGO_BLUE, LOGO_YELLOW }) catch return null;
-            defer self.alloc.free(logo);
-            w.appendSlice(self.alloc, logo) catch return null;
+            // The YUMA horse head (brand mark, traced from logo-navy.png) in
+            // six block rows; the version rides on the first row's right.
+            // Windows Terminal renders ▀▄█ fine; legacy conhost degrades ▀ to
+            // a plain block — still readable as the mark.
+            const first = std.fmt.allocPrint(self.alloc,
+                "{s}       ███▄▄\x1b[0m {s}\n", .{ LOGO_CORAL, version_line }) catch return null;
+            defer self.alloc.free(first);
+            w.appendSlice(self.alloc, first) catch return null;
+            w.appendSlice(self.alloc,
+                LOGO_CORAL ++ "     ██▄▄▄ ▀█▄\x1b[0m\n" ++
+                    LOGO_CORAL ++ "  ▄▄█▀  ▀██  ██\x1b[0m\n" ++
+                    LOGO_CORAL ++ "██▀▀      ██ ██\x1b[0m\n" ++
+                    LOGO_BLUE ++ "▄▄▄▄▄▄    ▄▄ ▄▄\x1b[0m\n" ++
+                    LOGO_BLUE ++ "     ██   ██ ██\x1b[0m\n") catch return null;
         }
         // pi quietStartup (Settings "Quiet startup"): true hides the hint
         // lines AND the Model scope / resource lists (logo only); "header"
@@ -10884,7 +10885,7 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
         }
         if (!show_hints) return out.toOwnedSlice(self.alloc) catch null;
         // Onboarding line preceded by a blank row (pi BuiltInHeader layout).
-        w.appendSlice(self.alloc, "\n\x1b[2mycode can explain its own features and look up its docs. Ask it how to use or extend ycode.\x1b[0m\n") catch return null;
+        w.appendSlice(self.alloc, "\n\x1b[2mYCODE can explain its own features and look up its docs. Ask it how to use or extend YCODE.\x1b[0m\n") catch return null;
         // keybindings.json exists but is invalid: warn (pi getLoadError, 1.9.0
         // #12735). Defaults are in effect; the user should fix the file.
         if (self.keybindings_load_error) |err| {
