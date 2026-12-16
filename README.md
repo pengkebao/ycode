@@ -45,7 +45,7 @@ YCODE 提供完整的终端智能体体验 —— 流式 Markdown、差分渲染
 - **失败可见性**（不再静默死回合）：重试 / 自动压缩等恢复提示同时写入转写（灰色 `·` 行，不再 1.5 秒闪没）；回合失败时错误行自动滚入视口（钉底跟随），并持久化为会话条目——重启后红色内联重放，事后可追溯
 - MCP 客户端：stdio + HTTP 传输、OAuth 登录、工具注册与热重载、`ycode mcp add/remove/list` 全套管理
 - **MCP 工具按需加载**（上下文优化）：服务器默认 `exposure: codemode`/`deferred` 时工具**不进请求**，`tool_search`（BM25，自动激活）按需搜出并加载——实测 40 个 MCP 工具的 schema 从每请求 ~11.6K token 降到 ~0.9K；加载后的声明用 **summary 模式**（描述只留首句、参数注释截到 120 字符，结构原样），每个工具再省 ~40%；`toolExposure` 支持按工具名/`*` 模式单独覆盖（常用工具设 `direct` 走完整声明，其余走搜索）
-- **跨会话记忆**（`memory` 工具）：`MEMORY.md`（长期事实，每会话自动注入上下文）+ `SCRATCHPAD.md`（待办清单）+ `daily/`（日志），全部是 `~/.ycode/memory/` 下可手改的纯 markdown。对模型说"记住：我们公司是 XX"即可写入；`forget` 删除并回显被删行。长记忆写入后系统提示块原地刷新（KV-cache 单次边界）。支持两个作用域：全局（默认）与项目级（settings.json 设 `"memory": {"scope": "project"}`，存到 `<项目>/.ycode/memory/`，只在该项目生效）；`"memory": {"enabled": false}` 可整体关闭（工具拒答且不注入上下文块）
+- **跨会话记忆**（`memory` 工具）：`MEMORY.md`（长期事实，每会话自动注入上下文）+ `SCRATCHPAD.md`（待办清单）+ `daily/`（日志），全部是 `~/.ycode/memory/` 下可手改的纯 markdown。对模型说"记住：我们公司是 XX"即可写入；`forget` 删除并回显被删行。长记忆写入后系统提示块原地刷新（KV-cache 单次边界）。两个独立开关任意组合：`"memory": {"useGlobal": true, "useProject": true}`（全局+项目双库：A 项目只要全局就只留 useGlobal，B 项目只要项目就 useGlobal=false + useProject=true，C 两个都要全 true，D `"enabled": false` 全关）；`<项目>/.ycode/settings.json` 里设这些键只影响该项目（继承语义：不写的键跟全局走）；旧 `"scope"` 键仍兼容
 - **子代理**（`subagent` 工具）：在 `~/.ycode/agents/<名字>.md` 定义（frontmatter：name / description / tools 白名单 / model / thinking，正文 = 系统提示词），然后对模型说"用 reviewer 审这个 diff"。三种模式：前台单个；**parallel** 最多 4 个子代理线程并发（各自独立 provider/registry/上下文）；**background** 立即返回 job id、`bg_wait` 收报告。子代理的报告回传为主工具结果，不污染主会话上下文；禁止嵌套
 - **目标循环**（`/goal <条件>`，Claude Code /goal 原生实现）：设定完成条件后模型持续朝目标工作——每轮结束由评估器判定 met / not-met / impossible，未达成自动续跑（评估理由作为下一轮引导），达成自动清除；连续 4 轮无进展自动暂停防打转。目标持久化于会话，resume 恢复；`/goal clear` 提前停止
 - **代码检查点**（`/rewind`）：每轮 edit/write 后自动把改动文件快照进 per-session 的 shadow git 仓库（项目自身 git 完全不受影响）。`/rewind` 列出检查点、`/rewind <n>` 把**代码**回滚（会话历史不动）；快照跨 resume 持久
@@ -186,7 +186,7 @@ apiKey 支持 字面量 / `$ENV_VAR` / `!command` 三种写法；凭据回退顺
 | `SYSTEM.md` | **整替换**内置系统提示词（项目优先，全局 `~/.ycode/SYSTEM.md` 兜底） |
 | `APPEND_SYSTEM.md` | 在系统提示词后追加一段（同上优先级；CLI 旗标优先于两者） |
 | `themes/*.json` | 项目主题（同名 shadow 全局） |
-| `memory/`（需 `"memory": {"scope": "project"}`） | 项目记忆库 |
+| `memory/`（需 `"memory": {"useProject": true}`） | 项目记忆库 |
 
 项目根（及祖先目录）的 `AGENTS.override.md` / `AGENTS.md` / `CLAUDE.md` 自动注入为 `<project_instructions>`；settings 设 `"contextFiles": false` 或 CLI `--no-context-files` 可关闭。
 
@@ -292,7 +292,7 @@ zig run -lc bench_markdown.zig   # markdown 渲染器微基准
 | 配置 | `~/.ycode`（models.json / settings.json / auth.json），一个目录管全部 |
 | 会话 | jsonl 持久化，`ycode -c` 继续、`-r` 选择历史会话 |
 | 技能/模板 | SKILL.md 与提示模板，`skills/` `prompts/`，user + project 两级 |
-| MCP | `~/.ycode/mcp.json`，工具命名 `mcp__server__tool` |
+| MCP | `~/.ycode/mcp.json`（项目可用 `"mcp": {"useGlobal": false}` 关闭全局、只用 `<项目>/.ycode/mcp.json`），工具命名 `mcp__server__tool` |
 | 设置 | `/settings` 35 项（含 Web search / Permissions），读写 settings.json |
 | 交互 | 统一键位、斜杠命令、启动头、工具卡片（Elapsed/Took 格式） |
 
