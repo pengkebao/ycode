@@ -34,6 +34,27 @@ pub const ToolCallDelta = struct {
 
 pub const FinishReason = enum { stop, tool_calls, length, content_filter };
 
+/// Default cap on image blocks sent in ONE request (pi keeps every image;
+/// GLM/ZAI rejects a request with too many image parts with a misleading
+/// "图片输入格式/解析错误" 1210, and 30+ screenshots in a long session is
+/// 15 MB of base64 re-uploaded on every turn). Images beyond the newest K
+/// are replaced by a text placeholder so the model knows a picture was
+/// there. Providers on the ZAI endpoints get the tighter cap.
+pub const DEFAULT_MAX_IMAGES_PER_REQUEST: usize = 8;
+pub const ZAI_MAX_IMAGES_PER_REQUEST: usize = 4;
+
+/// Text standing in for an image dropped by the budget. Static buffer per
+/// call site is unsafe (two messages in one body); the string is short, so
+/// format into a thread-local static and copy out with the body allocator.
+fn imagePlaceholder(img: anytype, ordinal: usize, budget: OpenAiProvider.ImageBudget) []const u8 {
+    _ = ordinal;
+    const S = struct {
+        threadlocal var buf: [160]u8 = undefined;
+    };
+    const kb = img.data.len / 1024;
+    return std.fmt.bufPrint(&S.buf, "[image omitted: {s}, ~{d} KB — an earlier image, only the newest {d} of {d} images are sent per request]", .{ img.mime, kb, budget.total - budget.keep_from, budget.total }) catch "[image omitted]";
+}
+
 pub const OpenAiProvider = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -48,6 +69,31 @@ pub const OpenAiProvider = struct {
     pub fn lastErrorText(self: *const OpenAiProvider) []const u8 {
         return self.last_error_buf[0..self.last_error_len];
     }
+
+    /// Image budget for one request: only the newest K image blocks are
+    /// sent as image parts; older ones become a text placeholder.
+    pub const ImageBudget = struct {
+        total: usize = 0,
+        keep_from: usize = 0,
+
+        pub fn compute(messages: []const ChatMessage, max_images: usize) ImageBudget {
+            var total: usize = 0;
+            for (messages) |m| {
+                for (m.blocks) |b| {
+                    if (b == .image) total += 1;
+                }
+            }
+            return .{
+                .total = total,
+                .keep_from = if (total > max_images) total - max_images else 0,
+            };
+        }
+
+        /// True when the image at `ordinal` (0 = oldest) is within budget.
+        pub fn keeps(self: ImageBudget, ordinal: usize) bool {
+            return ordinal >= self.keep_from;
+        }
+    };
 
     /// Record a transport failure reason (connect/send/head error name) so
     /// the retry notice can show WHAT happened, not just that it failed.
@@ -464,6 +510,14 @@ pub const OpenAiProvider = struct {
         tinfo: ThinkingInfo,
         max_tokens: usize,
     ) !void {
+        // Image budget: only the newest K image blocks go out as image_url
+        // parts; older ones become a text placeholder (see ImageBudget).
+        const is_zai = std.mem.indexOf(u8, self.base_url, "api.z.ai") != null or
+            std.mem.indexOf(u8, self.base_url, "open.bigmodel.cn") != null;
+        const max_images: usize = if (is_zai) ZAI_MAX_IMAGES_PER_REQUEST else DEFAULT_MAX_IMAGES_PER_REQUEST;
+        const budget = OpenAiProvider.ImageBudget.compute(messages, max_images);
+        var img_ordinal: usize = 0;
+
         try body.appendSlice("{");
         const model_part = std.fmt.allocPrint(self.alloc, "\"model\":\"{s}\",", .{model}) catch return error.OutOfMemory;
         try body.appendSlice(model_part);
@@ -543,11 +597,19 @@ pub const OpenAiProvider = struct {
                                 .image => |img| {
                                     if (!first) try body.append(',');
                                     first = false;
-                                    try body.appendSlice("{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:");
-                                    try body.appendSlice(img.mime);
-                                    try body.appendSlice(";base64,");
-                                    try body.appendSlice(img.data);
-                                    try body.appendSlice("\"}}");
+                                    const ord = img_ordinal;
+                                    img_ordinal += 1;
+                                    if (budget.keeps(ord)) {
+                                        try body.appendSlice("{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:");
+                                        try body.appendSlice(img.mime);
+                                        try body.appendSlice(";base64,");
+                                        try body.appendSlice(img.data);
+                                        try body.appendSlice("\"}}");
+                                    } else {
+                                        try body.appendSlice("{\"type\":\"text\",\"text\":");
+                                        try writeJsonStr(body, imagePlaceholder(img, ord, budget));
+                                        try body.append('}');
+                                    }
                                 },
                                 else => {},
                             }
@@ -656,12 +718,21 @@ pub const OpenAiProvider = struct {
                     for (m.blocks) |b| {
                         switch (b) {
                             .image => |img| {
-                                try body.append(',');
-                                try body.appendSlice("{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:");
-                                try body.appendSlice(img.mime);
-                                try body.appendSlice(";base64,");
-                                try body.appendSlice(img.data);
-                                try body.appendSlice("\"}}");
+                                const ord = img_ordinal;
+                                img_ordinal += 1;
+                                if (budget.keeps(ord)) {
+                                    try body.append(',');
+                                    try body.appendSlice("{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:");
+                                    try body.appendSlice(img.mime);
+                                    try body.appendSlice(";base64,");
+                                    try body.appendSlice(img.data);
+                                    try body.appendSlice("\"}}");
+                                } else {
+                                    try body.append(',');
+                                    try body.appendSlice("{\"type\":\"text\",\"text\":");
+                                    try writeJsonStr(body, imagePlaceholder(img, ord, budget));
+                                    try body.append('}');
+                                }
                             },
                             else => {},
                         }
@@ -1193,4 +1264,58 @@ test "buildBody user image rides as multimodal content array" {
     try p.buildBody(&body2, "m", &msgs, "", false, .off, .{}, 1024);
     try std.testing.expect(std.mem.indexOf(u8, body2.items, "image_url") == null);
     try std.testing.expect(std.mem.indexOf(u8, body2.items, "看这张图") != null);
+}
+
+test "buildBody image budget keeps only the newest K images (zai cap 4)" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var p = try OpenAiProvider.init(alloc, io, "https://open.bigmodel.cn/api/paas/v4", "k");
+    defer p.deinit();
+    // 10 user messages, each one image + text — 10 images, cap 4 on a ZAI URL.
+    var msgs: [10]OpenAiProvider.ChatMessage = undefined;
+    var blocks: [10][2]msg.ContentBlock = undefined;
+    for (0..10) |i| {
+        blocks[i][0] = .{ .text = "see" };
+        blocks[i][1] = .{ .image = .{ .data = @constCast("aGk="), .mime = @constCast("image/png") } };
+        msgs[i] = .{ .role = .user, .blocks = &blocks[i] };
+    }
+    var body = std.array_list.Managed(u8).init(alloc);
+    defer body.deinit();
+    try p.buildBody(&body, "glm-5.4", &msgs, "", true, .off, .{}, 1024);
+    const s = body.items;
+    // exactly 4 image parts
+    var n_img: usize = 0;
+    var idx: usize = 0;
+    while (std.mem.indexOfPos(u8, s, idx, "\"type\":\"image_url\"")) |k| {
+        n_img += 1;
+        idx = k + 1;
+    }
+    try std.testing.expectEqual(@as(usize, 4), n_img);
+    // 6 placeholders
+    var n_ph: usize = 0;
+    idx = 0;
+    while (std.mem.indexOfPos(u8, s, idx, "[image omitted")) |k| {
+        n_ph += 1;
+        idx = k + 1;
+    }
+    try std.testing.expectEqual(@as(usize, 6), n_ph);
+    // the placeholders come FIRST (oldest dropped), images LAST
+    const first_ph = std.mem.indexOf(u8, s, "[image omitted").?;
+    const first_img = std.mem.indexOf(u8, s, "\"type\":\"image_url\"").?;
+    try std.testing.expect(first_ph < first_img);
+}
+
+test "ImageBudget.compute math" {
+    const B = OpenAiProvider.ImageBudget;
+    const alloc = std.testing.allocator;
+    _ = alloc;
+    // 3 images, cap 8 → all kept
+    var blocks = [_]msg.ContentBlock{ .{ .image = .{ .data = @constCast("x"), .mime = @constCast("image/png") } } };
+    const msgs = [_]OpenAiProvider.ChatMessage{.{ .role = .user, .blocks = &blocks }};
+    const b = B.compute(&msgs, 8);
+    try std.testing.expectEqual(@as(usize, 1), b.total);
+    try std.testing.expect(b.keeps(0));
+    // 1 image, cap 0 → dropped
+    const b0 = B.compute(&msgs, 0);
+    try std.testing.expect(!b0.keeps(0));
 }

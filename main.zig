@@ -408,6 +408,10 @@ const McpConnect = struct {
     thread: ?std.Thread = null,
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     registered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set when finish() gave up waiting and detached the handshake thread;
+    /// the owner must then skip tearing the manager down (see the defer in
+    /// main). Only ever set on the shutdown path.
+    detached: bool = false,
 
     /// Watchdog: a server that never answers `initialize` must not wedge
     /// shutdown forever. Each pending server is killed once its OWN deadline
@@ -462,8 +466,15 @@ const McpConnect = struct {
     fn tick(self: *McpConnect, t: *tui.TUI) void {
         if (!self.done.load(.acquire)) return;
         if (self.registered.load(.acquire)) return;
-        if (self.thread) |th| th.join();
-        self.thread = null;
+        // NEVER join here: the TUI main loop must not block on a handshake
+        // thread that may still be parking (watchdog join, a stuck server
+        // read). Register the tools as soon as `done` is set — connectAll
+        // has returned by then, so the manager state is complete — and let
+        // the thread finish on its own. The blocking join lives in
+        // `finish` (print mode / shutdown), where waiting is correct.
+        // (Observed: a Ghostty TUI froze on /project-settings Enter — the
+        // main thread sat in this join for 80 minutes while the handshake
+        // thread waited on its watchdog.)
         self.registerOnce();
         t.mcp_connect_pending = false;
         reportProblems(self.mgr, self.registry, t);
@@ -473,10 +484,43 @@ const McpConnect = struct {
     }
 
     /// Blocking variant: print mode and shutdown wait for the thread, then
-    /// register (idempotent with tick).
+    /// register (idempotent with tick). Bounded: if the handshake thread is
+    /// still running after `done` + a grace period (a server read that
+    /// never saw EOF), the children are killed to unblock the read, and if
+    /// it STILL does not exit the thread is detached rather than joined —
+    /// a shutdown must not hang forever on an MCP server. Detach is safe
+    /// only when the caller is about to tear the manager down anyway
+    /// (shutdown path); print mode never reaches the detach branch because
+    /// it waits for `done` first.
     fn finish(self: *McpConnect) void {
         if (self.thread) |th| {
-            th.join();
+            // Wait for `done` (bounded) so connectAll has returned and the
+            // manager is quiescent; then join (the thread only has the
+            // watchdog join + freeConfigs left, both fast).
+            var waited_ms: u64 = 0;
+            while (!self.done.load(.acquire) and waited_ms < CONNECT_TIMEOUT_MS + 5_000) : (waited_ms += 100) {
+                std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(100), .real) catch break;
+            }
+            if (!self.done.load(.acquire)) {
+                // Still connecting after the cap: kill the children so the
+                // blocking reads hit EOF, then a short grace for the thread.
+                self.mgr.killPendingChildren();
+                waited_ms = 0;
+                while (!self.done.load(.acquire) and waited_ms < 3_000) : (waited_ms += 100) {
+                    std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(100), .real) catch break;
+                }
+            }
+            if (self.done.load(.acquire)) {
+                th.join();
+            } else {
+                // Last resort: detach. The manager is about to be deinit'd
+                // by the caller; the thread only touches mgr.servers via
+                // the (already returned) connectAll and freeConfigs on its
+                // own cfgs, so a detached straggler is preferable to a
+                // process that never exits.
+                th.detach();
+                self.detached = true;
+            }
             self.thread = null;
         }
         self.registerOnce();
@@ -2064,10 +2108,20 @@ pub fn main(init: std.process.Init) !void {
     defer if (mcp_mgr) |m| {
         // Join the handshake thread BEFORE deinit (it touches the manager's
         // servers); finish() is idempotent with the tick-hook registration.
-        if (mcp_connect) |*mc| mc.finish();
+        // If finish() had to DETACH a straggler thread (a server read that
+        // never saw EOF), the manager is deliberately NOT torn down — the
+        // thread still references it and the process is exiting anyway; a
+        // small leak beats a use-after-free on the way out.
+        var straggler = false;
+        if (mcp_connect) |*mc| {
+            mc.finish();
+            straggler = mc.detached;
+        }
         mcp.Manager.setGlobal(null);
-        m.deinit();
-        alloc.destroy(m);
+        if (!straggler) {
+            m.deinit();
+            alloc.destroy(m);
+        }
     };
 
     // ---- Phase I: event bus + hooks.json + command tools ----
