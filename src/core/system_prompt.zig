@@ -106,7 +106,6 @@ pub fn buildSystemPrompt(alloc: std.mem.Allocator, opts: Options) ![]u8 {
         try sections.append(.{ .name = "rules", .content = rules_str.? });
     }
 
-
     if (opts.skills_block) |sb| {
         try sections.append(.{ .name = "skills", .content = sb });
     }
@@ -203,7 +202,6 @@ pub fn buildFromSnippetsNoContext(
     });
 }
 
-
 fn buildToolsSection(alloc: std.mem.Allocator, tools: []const ToolSnippet) ![]u8 {
     var out = std.array_list.Managed(u8).init(alloc);
     errdefer out.deinit();
@@ -242,6 +240,12 @@ fn buildRulesSection(alloc: std.mem.Allocator, tools: []const ToolSnippet) ![]u8
     if (hasBash) {
         addRuleUnique(alloc, &seen, &rules, "For multi-file or multi-step operations, write ONE bash script (loops, pipes, grep/rg chains) instead of calling tools per file - a script is one round-trip and keeps intermediate output out of the conversation. Use jq/python3 when available for structured data.");
     }
+    // commandTools discoverability: the binding is declarative (settings.json),
+    // so nothing in the tool list hints at it when zero tools are bound. This
+    // rule teaches the model the mechanism AND tells it to surface the
+    // suggestion when the user repeats a shell command — the main way users
+    // learn the feature exists at all.
+    addRuleUnique(alloc, &seen, &rules, "ycode can bind shell commands as callable tools: declare \"commandTools\" in .ycode/settings.json (project, trust-gated) or ~/.ycode/settings.json (global), e.g. {\"commandTools\":[{\"name\":\"deploy\",\"command\":\"bash scripts/deploy.sh ${target}\",\"argsStyle\":\"argv\",\"schema\":{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"}}}}]} (name: [A-Za-z0-9_]; without argsStyle the JSON args are piped to the command's stdin; optional timeoutSec, maxOutputBytes; env vars under \"env\"). When the user runs the same shell command repeatedly (build/test/deploy scripts), proactively suggest binding it as a commandTool and offer the snippet. Newly added entries load on restart or /reload.");
 
     var out = std.array_list.Managed(u8).init(alloc);
     errdefer out.deinit();
@@ -338,7 +342,10 @@ pub fn loadProjectContextFiles(alloc: std.mem.Allocator, io: std.Io, cwd: []cons
     var i: usize = 0;
     var j: usize = ancestors.items.len;
     if (j > 0) j -= 1;
-    while (i < j) : ({ i += 1; j -= 1; }) {
+    while (i < j) : ({
+        i += 1;
+        j -= 1;
+    }) {
         const tmp = ancestors.items[i];
         ancestors.items[i] = ancestors.items[j];
         ancestors.items[j] = tmp;
@@ -432,7 +439,6 @@ test "buildSystemPrompt model section (pi 1.9.1 renderModel)" {
     // The section sits between project_context (absent here) and cwd.
     try std.testing.expect(std.mem.indexOf(u8, sp, "</model>\n\n<cwd>") != null);
 }
-
 
 test "buildSystemPrompt basic" {
     const alloc = std.testing.allocator;

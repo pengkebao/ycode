@@ -50,6 +50,7 @@ YCODE 提供完整的终端智能体体验 —— 流式 Markdown、差分渲染
 - **目标循环**（`/goal <条件>`，Claude Code /goal 原生实现）：设定完成条件后模型持续朝目标工作——每轮结束由评估器判定 met / not-met / impossible，未达成自动续跑（评估理由作为下一轮引导），达成自动清除；连续 4 轮无进展自动暂停防打转。目标持久化于会话，resume 恢复；`/goal clear` 提前停止
 - **代码检查点**（`/rewind`）：每轮 edit/write 后自动把改动文件快照进 per-session 的 shadow git 仓库（项目自身 git 完全不受影响）。`/rewind` 列出检查点、`/rewind <n>` 把**代码**回滚（会话历史不动）；快照跨 resume 持久
 - **权限规则**（原生权限引擎）：settings.json `"permission"` 里按工具名和 bash 命令模式配 allow / ask / deny（`*` 通配、后规则覆盖前规则、项目级叠加全局）。TUI `/settings` → Permissions 三档（off / strict / custom）实时切换；GUI 走审批门
+- **CLI 工具绑定**（`commandTools`）：settings.json 里声明式地把 shell 命令注册成模型可调用的工具（构建/部署/测试脚本等），支持 argv 模板（`${key}` 占位 + schema 白名单防注入）与 stdin JSON 两种参数协议，可配超时/输出上限/环境变量；全局 + 项目叠加合并，详见下方[绑定 CLI 工具](#绑定-cli-工具commandtools)
 - **联网工具**（`web_search` / `fetch_content`）：搜索链 Tavily → Brave → 博查（env key 或 settings.json `webSearch.apiKey`），`/settings` → Web search 可开关并钉选引擎（off / auto / tavily / brave / bocha）；fetch_content 无需 key，网页转干净文本，SSRF 防护拒绝内网地址，自动走系统代理
 - 技能（Skills）与提示模板（Prompts）：SKILL.md 发现机制；`/skill:name` 调用时**完整技能体发给模型，但转写只占一行** `[skill] name (ctrl+o to expand)`——点击或 Ctrl+O 才展开正文（不再把整个 SKILL.md 刷屏）；**会话列表预览智能折叠**：`/skill:name` 提交后首条 user 消息是整块 `<skill>` XML，会话列表自动折叠为 `skill: <name>`（裸调用）或用户实际输入的参数（带 args），不再显示一大坨 SKILL.md 头
 - 事件总线 + hooks.json 钩子（session_start / pre_tool_call / post_tool_call / compaction）
@@ -180,7 +181,7 @@ apiKey 支持 字面量 / `$ENV_VAR` / `!command` 三种写法；凭据回退顺
 
 | 文件/目录 | 作用 |
 |---|---|
-| `settings.json` | 项目设置，覆盖全局同名键（`permission`/`commandTools` 追加合并） |
+| `settings.json` | 项目设置，覆盖全局同名键（`permission`/`commandTools` 追加合并）；含 [CLI 工具绑定](#绑定-cli-工具commandtools) |
 | `mcp.json` | 项目 MCP 服务器 |
 | `skills/`、`prompts/`、`agents/` | 项目技能 / prompt 模板 / 子代理定义（同名 shadow 用户级） |
 | `SYSTEM.md` | **整替换**内置系统提示词（项目优先，全局 `~/.ycode/SYSTEM.md` 兜底） |
@@ -189,6 +190,53 @@ apiKey 支持 字面量 / `$ENV_VAR` / `!command` 三种写法；凭据回退顺
 | `memory/`（需 `"memory": {"useProject": true}`） | 项目记忆库 |
 
 项目根（及祖先目录）的 `AGENTS.override.md` / `AGENTS.md` / `CLAUDE.md` 自动注入为 `<project_instructions>`；settings 设 `"contextFiles": false` 或 CLI `--no-context-files` 可关闭。
+
+### 绑定 CLI 工具（`commandTools`）
+
+把项目里的 shell 命令（构建/部署/测试脚本等）注册成模型可直接调用的工具，无需写代码——往 `settings.json`（项目级在 `<项目>/.ycode/settings.json`，需先 `/trust`；全局在 `~/.ycode/settings.json`）加一段：
+
+```json
+{
+  "commandTools": [
+    {
+      "name": "release",
+      "command": "bash tools/release.sh ${version}",
+      "description": "Build + sign a release. version: semver like 0.4.2",
+      "argsStyle": "argv",
+      "timeoutSec": 600,
+      "schema": {
+        "type": "object",
+        "properties": { "version": { "type": "string", "description": "semver, e.g. 0.4.2" } },
+        "required": ["version"]
+      }
+    },
+    {
+      "name": "deploy_site",
+      "command": "deploy/deploy.sh --dl",
+      "description": "Publish site + download tree (no args)"
+    }
+  ]
+}
+```
+
+保存后重启 ycode（或 `/reload`）即生效；`/settings` 里的 `Command tools / env` 行会显示已绑定的数量。
+
+| 字段 | 说明 |
+|---|---|
+| `name` | 工具名，仅 `[A-Za-z0-9_]`；同名条目后者覆盖前者 |
+| `command` | shell 命令，经 `/bin/sh -c` 执行，工作目录为当前项目 |
+| `description` | 给模型看的说明（建议写清参数含义） |
+| `argsStyle` | `argv`：`command` 是模板，`${key}` 替换为 shell-quoted 参数值，schema 未声明的 key 直接拒绝（防注入）；缺省 `stdin`：JSON 参数整体从 stdin 管入 |
+| `schema` | JSON Schema，声明模型可传的参数（`argv` 模式必须声明，`required` 可强制必填） |
+| `timeoutSec` | 单次超时，默认 120，上限 3600 |
+| `maxOutputBytes` | stdout 捕获上限，默认 4KiB，上限 8MiB |
+
+- **结果协议**：stdout 是结果文本；非零退出码 → 工具报错并附上 stderr。
+- **环境变量**：同文件 `"env": { "DEPLOY_HOST": "..." }`，值支持 字面量 / `$ENV_VAR` / `!command` 三种写法；全局 + 项目合并，项目同名覆盖。
+- **合并规则**：项目条目追加在全局条目之后，同名时项目覆盖全局；未信任项目不加载项目级条目。
+- **权限**：commandTools 与 bash 工具一样受 permission 规则约束（`permission.tools` 可按工具名放行或拦截）。
+
+需要流式输出、多轮交互或资源型工具时，改用 MCP（`mcp.json`，见 `/mcp`）。
 
 ## 快捷键
 
