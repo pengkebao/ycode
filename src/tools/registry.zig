@@ -209,6 +209,25 @@ pub const Registry = struct {
         }
     }
 
+    /// Remove every tool registered with `executor` (by callback pointer).
+    /// commandTools rows BORROW their name/description/schema strings from
+    /// cfg.command_tools, so a settings reload that frees the old defs must
+    /// sweep these rows first or the registry holds dangling slices. Same
+    /// in-place compaction as removeMatchingOn; frees nothing (the Tool
+    /// struct's strings are borrowed, not owned).
+    pub fn removeByExecutor(self: *Registry, executor: *const fn (tool: *const Tool, args_json: []const u8, ctx: *ExecutionContext) ToolResult) void {
+        var w: usize = 0;
+        for (self.tools.items) |t| {
+            if (t.execute != executor) {
+                self.tools.items[w] = t;
+                w += 1;
+            }
+        }
+        while (self.tools.items.len > w) {
+            _ = self.tools.pop();
+        }
+    }
+
     /// Return JSON array of function schemas.
     pub fn toolSchemasJson(self: *const Registry, alloc: std.mem.Allocator) ![]u8 {
         return self.toolSchemasJsonFiltered(alloc, null);
@@ -249,7 +268,7 @@ pub const Registry = struct {
     /// Like toolSchemasJson but skips tools for which `hidden` returns true
     /// (null = no filtering). Used for codemode mode "only", which leaves the
     /// active direct tools out of the request.
-    pub fn toolSchemasJsonFiltered(self: *const Registry, alloc: std.mem.Allocator, hidden: ?*const fn(name: []const u8) bool) ![]u8 {
+    pub fn toolSchemasJsonFiltered(self: *const Registry, alloc: std.mem.Allocator, hidden: ?*const fn (name: []const u8) bool) ![]u8 {
         var out = std.array_list.Managed(u8).init(alloc);
         defer out.deinit();
         try out.append('[');
@@ -273,7 +292,6 @@ pub const Registry = struct {
         return try out.toOwnedSlice();
     }
 };
-
 
 /// All ToolResult.content is heap-owned (or static "") and ownership
 /// transfers to the caller (the agent message). free("") is a safe no-op,
@@ -384,10 +402,7 @@ pub fn parseArgs(args_json: []const u8, alloc: std.mem.Allocator) ?std.json.Pars
 
 const bashParams = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to execute\"},\"timeout\":{\"type\":\"number\",\"description\":\"Timeout in seconds (optional, no default timeout)\"}},\"required\":[\"command\"]}";
 
-const bashDescription = std.fmt.comptimePrint(
-    "Execute a shell command in the current working directory. Returns stdout and stderr. Output is truncated to last {d} lines or {d}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.",
-    .{ truncate.DEFAULT_MAX_LINES, truncate.DEFAULT_MAX_BYTES / 1024 });
-
+const bashDescription = std.fmt.comptimePrint("Execute a shell command in the current working directory. Returns stdout and stderr. Output is truncated to last {d} lines or {d}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.", .{ truncate.DEFAULT_MAX_LINES, truncate.DEFAULT_MAX_BYTES / 1024 });
 
 /// Append `s` as a JSON string (with quotes), escaping control characters,
 /// quotes and backslashes (RFC 8259).
@@ -551,9 +566,7 @@ fn executeBash(_: *const Tool, args_json: []const u8, ctx: *ExecutionContext) To
 
 const powershellParams = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"PowerShell command to execute\"},\"timeout\":{\"type\":\"number\",\"description\":\"Timeout in seconds (optional, no default timeout)\"}},\"required\":[\"command\"]}";
 
-const powershellDescription = std.fmt.comptimePrint(
-    "Execute a PowerShell command in the current working directory. Returns stdout and stderr. Output is truncated to last {d} lines or {d}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.",
-    .{ truncate.DEFAULT_MAX_LINES, truncate.DEFAULT_MAX_BYTES / 1024 });
+const powershellDescription = std.fmt.comptimePrint("Execute a PowerShell command in the current working directory. Returns stdout and stderr. Output is truncated to last {d} lines or {d}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.", .{ truncate.DEFAULT_MAX_LINES, truncate.DEFAULT_MAX_BYTES / 1024 });
 
 pub fn registerPowerShell(registry: *Registry) !void {
     try registry.register(.{
@@ -982,9 +995,7 @@ pub fn executeEdit(_: *const Tool, args_json: []const u8, ctx: *ExecutionContext
 
 const grepParams = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Search pattern (basic regex or literal string)\"},\"path\":{\"type\":\"string\",\"description\":\"Directory or file to search (default: current directory)\"},\"glob\":{\"type\":\"string\",\"description\":\"Filter files by glob pattern, e.g. '*.ts'\"},\"ignore_case\":{\"type\":\"boolean\",\"description\":\"Case-insensitive search (default: false)\"},\"literal\":{\"type\":\"boolean\",\"description\":\"Treat pattern as literal string instead of regex (default: false)\"},\"limit\":{\"type\":\"number\",\"description\":\"Maximum number of matches to return (default: 100)\"}},\"required\":[\"pattern\"]}";
 
-const grepDescription = std.fmt.comptimePrint(
-    "Search file contents for a pattern (basic regex: . * + ? [...] ^ $, or literal). Returns matching lines as path:line: text. Skips node_modules/.git/etc. Truncated to {d} matches or {d}KB (whichever first); long lines cut to {d} chars.",
-    .{ 100, truncate.DEFAULT_MAX_BYTES / 1024, truncate.GREP_MAX_LINE_LENGTH });
+const grepDescription = std.fmt.comptimePrint("Search file contents for a pattern (basic regex: . * + ? [...] ^ $, or literal). Returns matching lines as path:line: text. Skips node_modules/.git/etc. Truncated to {d} matches or {d}KB (whichever first); long lines cut to {d} chars.", .{ 100, truncate.DEFAULT_MAX_BYTES / 1024, truncate.GREP_MAX_LINE_LENGTH });
 
 const GREP_DEFAULT_LIMIT = 100;
 
@@ -1058,8 +1069,7 @@ fn grepLines(
             hay_owned = lowerCopy(ctx.alloc, line) catch break;
             hay = hay_owned.?;
         }
-        const found = if (literal) std.mem.indexOf(u8, hay, pat) != null
-            else match.regexMatch(pat, hay);
+        const found = if (literal) std.mem.indexOf(u8, hay, pat) != null else match.regexMatch(pat, hay);
         if (!found) {
             if (hay_owned) |h| ctx.alloc.free(h);
             continue;
@@ -1309,9 +1319,7 @@ const LS_DEFAULT_LIMIT = 500;
 
 const lsParams = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Directory to list (default: current directory)\"},\"limit\":{\"type\":\"number\",\"description\":\"Maximum number of entries to return (default: 500)\"}},\"required\":[]}";
 
-const lsDescription = std.fmt.comptimePrint(
-    "List directory contents, sorted alphabetically (case-insensitive), with '/' suffix for directories. Includes dotfiles. Truncated to {d} entries or {d}KB (whichever first).",
-    .{ 500, truncate.DEFAULT_MAX_BYTES / 1024 });
+const lsDescription = std.fmt.comptimePrint("List directory contents, sorted alphabetically (case-insensitive), with '/' suffix for directories. Includes dotfiles. Truncated to {d} entries or {d}KB (whichever first).", .{ 500, truncate.DEFAULT_MAX_BYTES / 1024 });
 
 pub fn registerLs(registry: *Registry) !void {
     try registry.register(.{
@@ -1419,9 +1427,7 @@ fn executeLs(_: *const Tool, args_json: []const u8, ctx: *ExecutionContext) Tool
 
 const findParams = "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Glob pattern to match files, e.g. '*.ts', '**/*.json', or 'src/**/*.spec.ts'\"},\"path\":{\"type\":\"string\",\"description\":\"Directory to search in (default: current directory)\"},\"limit\":{\"type\":\"number\",\"description\":\"Maximum number of results (default: 1000)\"}},\"required\":[\"pattern\"]}";
 
-const findDescription = std.fmt.comptimePrint(
-    "Find files by glob pattern (*, **, ?, [...]). Returns matching file paths relative to the search directory (skips node_modules/.git/etc). Truncated to {d} results or {d}KB (whichever first).",
-    .{ 1000, truncate.DEFAULT_MAX_BYTES / 1024 });
+const findDescription = std.fmt.comptimePrint("Find files by glob pattern (*, **, ?, [...]). Returns matching file paths relative to the search directory (skips node_modules/.git/etc). Truncated to {d} results or {d}KB (whichever first).", .{ 1000, truncate.DEFAULT_MAX_BYTES / 1024 });
 
 pub fn registerFind(registry: *Registry) !void {
     try registry.register(.{

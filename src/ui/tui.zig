@@ -16,6 +16,10 @@ const ss = @import("../core/session_store.zig");
 const stream_guard = @import("../ai/stream_guard.zig");
 const shell = @import("../tools/shell.zig");
 const tools = @import("../tools/registry.zig");
+const command_tools = @import("../tools/command_tools.zig");
+const memory_tool = @import("../tools/memory_tool.zig");
+const memory_mod = @import("../core/memory.zig");
+const web_tools = @import("../tools/web.zig");
 const clipboard = @import("../core/clipboard.zig");
 const ptmod = @import("../core/prompt_template.zig");
 const trust = @import("../core/trust.zig");
@@ -11485,6 +11489,65 @@ pub const TUI = struct {
     /// the number of visible skills. Returns an error string on failure.
     fn reloadResources(self: *TUI) !void {
         const cfg = self.cfg orelse return;
+
+        // Settings hot-reload (commandTools / env / permission rules and the
+        // scalar keys): re-read global + project settings.json into cfg, then
+        // re-register the command tools and re-sync everything that borrows
+        // a cfg value at startup. Order matters: sweep the registry rows
+        // that BORROW cfg.command_tools strings BEFORE reloadSettings frees
+        // the old defs.
+        var ct_added: usize = 0;
+        var ct_removed: usize = 0;
+        {
+            // 1. Sweep the old commandTool rows (borrowed strings — see
+            // removeByExecutor). The executor pointer must match the one
+            // main.zig registers with.
+            self.session.registry.removeByExecutor(command_tools.execute);
+
+            // 2. Re-read settings into cfg (frees the old defs the rows
+            // just swept pointed into).
+            try cfg.reloadSettings(self.alloc, self.io, self.cwd_abs, self.project_trusted);
+
+            // 3. Re-register the fresh commandTools + rebuild the spawn env.
+            const before = self.session.registry.tools.items.len;
+            for (cfg.command_tools) |*ct| {
+                self.session.registry.register(.{
+                    .name = ct.name,
+                    .description = ct.description,
+                    .parameters_json = ct.schema_json,
+                    .execute = command_tools.execute,
+                    .exposure = "direct",
+                    .active = true,
+                }) catch continue;
+            }
+            ct_added = self.session.registry.tools.items.len - before;
+            ct_removed = before;
+            command_tools.setEnv(self.alloc, self.io, self.environ, cfg.command_env);
+
+            // 4. Re-sync the startup-time borrowers of cfg values.
+            // memory dual-scope snapshot (installSettings snapshots the
+            // effective values + project paths).
+            {
+                const proj_ycode: ?[]const u8 = if (cfg.memory_use_project and self.project_trusted)
+                    std.fmt.allocPrint(self.alloc, "{s}/.ycode", .{self.cwd_abs}) catch null
+                else
+                    null;
+                defer if (proj_ycode) |p| self.alloc.free(p);
+                memory_tool.installSettings(self.alloc, self.io, cfg.memory_enabled, cfg.memory_use_global, cfg.memory_use_project and self.project_trusted, proj_ycode);
+            }
+            // Session-level live values (same assignments the settings-menu
+            // cycle paths use).
+            self.session.retry_cfg = cfg.retry;
+            self.session.compaction.enabled = cfg.compaction.enabled;
+            self.session.permission = &cfg.permission;
+            self.session.permission_strict_ask = self.session.permission_strict_ask and cfg.permission_mode == .strict;
+            self.session.setCacheWarmMode(agent.cacheWarmFromConfig(cfg.*));
+            cfg.syncWebSettings();
+            web_tools.installWebSettings(&cfg.web_settings);
+            // Context-files toggle: re-run the context-file injection part
+            // of the prompt rebuild below (buildFromSnippets re-reads them).
+        }
+
         var list_result = try skills.discover(self.alloc, self.io, cfg.base_dir, self.cwd_abs, self.home_dir, self.project_trusted);
         defer list_result.deinit(self.alloc);
         const list = list_result.skills;
@@ -11507,7 +11570,14 @@ pub const TUI = struct {
         for (list) |s| {
             if (!s.disable_model_invocation) visible += 1;
         }
-        self.note("Reloaded resources: {d} skill(s) advertised in the system prompt.", .{visible});
+        // pi /reload reports what changed; commandTools get a count only
+        // when the settings sweep actually ran (the trust path calls this
+        // with the registry intentionally untouched).
+        if (ct_removed > 0 or ct_added > 0) {
+            self.note("Reloaded resources: {d} skill(s), {d} command tool(s) now registered.", .{ visible, ct_added });
+        } else {
+            self.note("Reloaded resources: {d} skill(s) advertised in the system prompt.", .{visible});
+        }
         // Q3C: hot-reload JS extensions (pi /reload re-runs the extension
         // loader) when main wired the hook.
         // Templates and skills may have changed on disk: refresh the dynamic

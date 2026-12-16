@@ -109,14 +109,40 @@ fn mcpAdd(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, ar
             name = a;
             continue;
         }
-        if (std.mem.eql(u8, a, "--")) { seen_ddash = true; continue; }
-        if (std.mem.eql(u8, a, "-l") or std.mem.eql(u8, a, "--local")) { local = true; continue; }
+        if (std.mem.eql(u8, a, "--")) {
+            seen_ddash = true;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "-l") or std.mem.eql(u8, a, "--local")) {
+            local = true;
+            continue;
+        }
         if (i + 1 >= argv.len) return error.MissingValue;
-        if (std.mem.eql(u8, a, "--url")) { url = argv[i + 1]; i += 1; continue; }
-        if (std.mem.eql(u8, a, "--env")) { try envs.append(argv[i + 1]); i += 1; continue; }
-        if (std.mem.eql(u8, a, "--cwd")) { cwd_opt = argv[i + 1]; i += 1; continue; }
-        if (std.mem.eql(u8, a, "--description")) { desc = argv[i + 1]; i += 1; continue; }
-        if (std.mem.eql(u8, a, "--exposure")) { exposure = argv[i + 1]; i += 1; continue; }
+        if (std.mem.eql(u8, a, "--url")) {
+            url = argv[i + 1];
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--env")) {
+            try envs.append(argv[i + 1]);
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--cwd")) {
+            cwd_opt = argv[i + 1];
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--description")) {
+            desc = argv[i + 1];
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--exposure")) {
+            exposure = argv[i + 1];
+            i += 1;
+            continue;
+        }
         return error.UnknownOption;
     }
 
@@ -202,7 +228,10 @@ fn mcpLogin(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, 
     while (i < argv.len) : (i += 1) {
         const a = argv[i];
         if (std.mem.eql(u8, a, "-l") or std.mem.eql(u8, a, "--local")) continue;
-        if (name == null) { name = a; continue; }
+        if (name == null) {
+            name = a;
+            continue;
+        }
         return error.ExtraArgs;
     }
     if (name == null) return error.MissingName;
@@ -239,7 +268,10 @@ fn mcpLogout(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ,
     while (i < argv.len) : (i += 1) {
         const a = argv[i];
         if (std.mem.eql(u8, a, "-l") or std.mem.eql(u8, a, "--local")) continue;
-        if (name == null) { name = a; continue; }
+        if (name == null) {
+            name = a;
+            continue;
+        }
         return error.ExtraArgs;
     }
     if (name == null) return error.MissingName;
@@ -262,8 +294,14 @@ fn mcpRemove(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ,
     var name: ?[]const u8 = null;
     while (i < argv.len) : (i += 1) {
         const a = argv[i];
-        if (std.mem.eql(u8, a, "-l") or std.mem.eql(u8, a, "--local")) { local = true; continue; }
-        if (name == null) { name = a; continue; }
+        if (std.mem.eql(u8, a, "-l") or std.mem.eql(u8, a, "--local")) {
+            local = true;
+            continue;
+        }
+        if (name == null) {
+            name = a;
+            continue;
+        }
         return error.ExtraArgs;
     }
     if (name == null) return error.MissingName;
@@ -359,7 +397,6 @@ fn installSignalHandlers() void {
     std.posix.sigaction(std.posix.SIG.INT, &act, null);
     std.posix.sigaction(std.posix.SIG.TERM, &act, null);
 }
-
 
 /// Re-apply the tool-selection filters to MCP tools. Shared by the startup
 /// background-connect completion, the trust reload, and print-mode join —
@@ -590,7 +627,6 @@ const TrustReloadCtx = struct {
 
 /// Session-store handle for extension callbacks (set once in the TUI path
 /// before the extension callbacks are wired; read at call time).
-
 fn extJsonStrField(o: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     return switch (o.get(key) orelse return null) {
         .string => |s| s,
@@ -736,9 +772,13 @@ fn trustReloadCb(ctx_ptr: *anyopaque, t: *tui.TUI, trusted: bool) void {
     _ = ctx.registry.setActive("tool_search", true);
 
     // Reload hooks (project hooks.json now included) and re-register the
-    // command tools (project settings may add more).
+    // command tools (project settings may add more). Sweep the old rows
+    // FIRST: they borrow their strings from cfg.command_tools, and the
+    // startup registration already put a row per def in the registry —
+    // re-appending without the sweep duplicated every tool.
     hooks.freeConfig(alloc, ctx.hooks_cfg);
     ctx.hooks_cfg.* = hooks.loadConfig(alloc, ctx.io, ctx.cfg.base_dir, ctx.cwd_abs, true) catch ctx.hooks_cfg.*;
+    ctx.registry.removeByExecutor(command_tools.execute);
     for (ctx.cfg.command_tools) |*ct| {
         ctx.registry.register(.{
             .name = ct.name,
@@ -779,7 +819,6 @@ const HooksListener = struct {
     }
 };
 
-
 /// Quote + escape `s` as a JSON string literal, allocating from `alloc`.
 /// Returns an owned slice (free with `alloc`); the caller frees it after the
 /// format call that consumes it.
@@ -803,8 +842,6 @@ fn jsonStr(alloc: std.mem.Allocator, s: []const u8) ![]u8 {
     try out.append('"');
     return try out.toOwnedSlice();
 }
-
-
 
 /// `ycode --help` / `-h`. Mirrors pi's flag set; printed before any config
 /// load so it works on an unconfigured machine.
@@ -941,13 +978,7 @@ fn runGui(
     if (remote) {
         // Fixed-width lines so the box lines up in any font.
         std.debug.print(
-            "\n"
-            ++ "  ┌─ WARNING ────────────────────────────────────────────────────────────┐\n"
-            ++ "  │ Listening on {s: <55} │\n"
-            ++ "  │ Without a TLS reverse proxy in front, EVERYTHING travels in          │\n"
-            ++ "  │ cleartext: the token, your prompts, the model's output, tool         │\n"
-            ++ "  │ results. Use only on a network you trust. See docs/remote.md.        │\n"
-            ++ "  └──────────────────────────────────────────────────────────────────────┘\n\n",
+            "\n" ++ "  ┌─ WARNING ────────────────────────────────────────────────────────────┐\n" ++ "  │ Listening on {s: <55} │\n" ++ "  │ Without a TLS reverse proxy in front, EVERYTHING travels in          │\n" ++ "  │ cleartext: the token, your prompts, the model's output, tool         │\n" ++ "  │ results. Use only on a network you trust. See docs/remote.md.        │\n" ++ "  └──────────────────────────────────────────────────────────────────────┘\n\n",
             .{opts.host},
         );
     }
@@ -1199,7 +1230,6 @@ pub fn main(init: std.process.Init) !void {
     // starts: config, MCP connect, TUI init, first frame).
     var startup = StartupTimer.init(io, init.minimal.environ);
     var st_t0: i64 = startup.nowMs();
-
 
     var argv = std.array_list.Managed([]const u8).init(alloc);
     var prompt_from_argv: ?usize = null; // positional prompt owns this slot
@@ -1729,8 +1759,7 @@ pub fn main(init: std.process.Init) !void {
             if (client) |*c| {
                 defer c.deinit();
                 defer alloc.free(s);
-                s:
-                {
+                s: {
                     const catalog = c.list() catch break :s;
                     defer llama.freeCatalog(catalog, alloc);
                     const autoload = blk: {
@@ -2274,8 +2303,6 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-
-
     // Build the sectioned system prompt (Phase D) + advertise skills (Phase H1).
     var skills_result = try skills.discover(alloc, io, cfg.base_dir, cwd_abs, home_dir, project_trusted);
     defer skills_result.deinit(alloc);
@@ -2366,7 +2393,7 @@ pub fn main(init: std.process.Init) !void {
     {
         memory_tool.install(cfg.base_dir, alloc, io, &session, struct {
             fn rebuild(session_ptr: *anyopaque, block: []const u8) void {
-                const s: *agent.Session = @alignCast(@ptrCast(session_ptr));
+                const s: *agent.Session = @ptrCast(@alignCast(session_ptr));
                 s.rebuildMemoryBlock(block);
             }
         }.rebuild);
@@ -2663,101 +2690,101 @@ pub fn main(init: std.process.Init) !void {
             // rpc.run() returned on stdin EOF; skip the one-shot prompt path
             // and fall through to shared cleanup.
         } else {
-        var run_failed = false;
-        if (prompt) |p| {
-            // Headless slash commands (pi: print mode supports them): /goal
-            // set/show/clear and /plan toggle are answered locally — they
-            // never reach the model. /goal set kicks off its kickoff turn.
-            var turn_text: ?[]const u8 = p;
-            var turn_owned: ?[]u8 = null;
-            defer if (turn_owned) |t| alloc.free(t);
-            const p_trim = std.mem.trim(u8, p, " \t");
-            if (std.mem.eql(u8, p_trim, "/plan")) {
-                const on = !session.plan_mode;
-                session.setPlanMode(on);
-                if (session.store) |st| {
-                    const d = std.fmt.allocPrint(alloc, "{{\"active\":{s}}}", .{if (on) "true" else "false"}) catch null;
-                    if (d) |dd| {
-                        defer alloc.free(dd);
-                        st.appendCustomEntry("plan-mode", dd) catch {};
+            var run_failed = false;
+            if (prompt) |p| {
+                // Headless slash commands (pi: print mode supports them): /goal
+                // set/show/clear and /plan toggle are answered locally — they
+                // never reach the model. /goal set kicks off its kickoff turn.
+                var turn_text: ?[]const u8 = p;
+                var turn_owned: ?[]u8 = null;
+                defer if (turn_owned) |t| alloc.free(t);
+                const p_trim = std.mem.trim(u8, p, " \t");
+                if (std.mem.eql(u8, p_trim, "/plan")) {
+                    const on = !session.plan_mode;
+                    session.setPlanMode(on);
+                    if (session.store) |st| {
+                        const d = std.fmt.allocPrint(alloc, "{{\"active\":{s}}}", .{if (on) "true" else "false"}) catch null;
+                        if (d) |dd| {
+                            defer alloc.free(dd);
+                            st.appendCustomEntry("plan-mode", dd) catch {};
+                        }
                     }
-                }
-                std.debug.print("[plan] {s}\n", .{if (on) "enabled - writes blocked" else "disabled - writes enabled"});
-                turn_text = null;
-            } else if (std.mem.eql(u8, p_trim, "/rewind") or std.mem.startsWith(u8, p_trim, "/rewind ")) {
-                const r_arg = if (p_trim.len > 7) std.mem.trim(u8, p_trim[7..], " \t") else "";
-                if (session.rewind(r_arg)) |res| {
-                    std.debug.print("{s}\n", .{res.note});
-                    alloc.free(res.note);
-                } else |_| std.debug.print("[rewind] out of memory\n", .{});
-                turn_text = null;
-            } else if (std.mem.eql(u8, p_trim, "/goal") or std.mem.startsWith(u8, p_trim, "/goal ")) {
-                const g_arg = if (p_trim.len > 5) std.mem.trim(u8, p_trim[5..], " \t") else "";
-                if (session.goalCommand(g_arg)) |res| {
-                    std.debug.print("[goal] {s}\n", .{res.note});
-                    alloc.free(res.note);
-                    turn_owned = res.kickoff;
-                    turn_text = res.kickoff;
-                } else |_| {
-                    std.debug.print("[goal] out of memory\n", .{});
+                    std.debug.print("[plan] {s}\n", .{if (on) "enabled - writes blocked" else "disabled - writes enabled"});
                     turn_text = null;
-                }
-            }
-            if (turn_text) |tp| {
-                session.runPromptWithImages(tp, image_attachments.items) catch |e| {
-                    run_failed = (e != error.Aborted);
-                    if (run_failed) std.debug.print("[error: {s}]\n", .{@errorName(e)});
-                };
-            }
-            // Goal loop (pi: headless holds the process open until the goal
-            // resolves or pauses): same driver as the RPC prompt path.
-            if (!run_failed) {
-                var goal_safety: u32 = 0;
-                while (session.goal != null and goal_safety < 16) : (goal_safety += 1) {
-                    const outcome = session.evaluateGoal();
-                    switch (outcome) {
-                        .keep => |note| {
-                            if (note.len > 0) std.debug.print("[goal] {s}\n", .{note});
-                            break;
-                        },
-                        .resolved => |note| {
-                            std.debug.print("[goal] {s}\n", .{note});
-                            break;
-                        },
-                        .continue_turn => |gp| {
-                            defer alloc.free(gp);
-                            session.runPrompt(gp) catch break;
-                        },
+                } else if (std.mem.eql(u8, p_trim, "/rewind") or std.mem.startsWith(u8, p_trim, "/rewind ")) {
+                    const r_arg = if (p_trim.len > 7) std.mem.trim(u8, p_trim[7..], " \t") else "";
+                    if (session.rewind(r_arg)) |res| {
+                        std.debug.print("{s}\n", .{res.note});
+                        alloc.free(res.note);
+                    } else |_| std.debug.print("[rewind] out of memory\n", .{});
+                    turn_text = null;
+                } else if (std.mem.eql(u8, p_trim, "/goal") or std.mem.startsWith(u8, p_trim, "/goal ")) {
+                    const g_arg = if (p_trim.len > 5) std.mem.trim(u8, p_trim[5..], " \t") else "";
+                    if (session.goalCommand(g_arg)) |res| {
+                        std.debug.print("[goal] {s}\n", .{res.note});
+                        alloc.free(res.note);
+                        turn_owned = res.kickoff;
+                        turn_text = res.kickoff;
+                    } else |_| {
+                        std.debug.print("[goal] out of memory\n", .{});
+                        turn_text = null;
                     }
                 }
-            }
-        }
-        if (mode_json) {
-            session.json_sink = null;
-        } else {
-            // Final text from the last assistant message (pi print-mode).
-            var last_text: ?[]u8 = null;
-            for (session.context.messages.items) |m| {
-                if (m.role == .assistant) {
-                    for (m.blocks.items) |b| switch (b) {
-                        .text => |t| last_text = @constCast(t),
-                        else => {},
+                if (turn_text) |tp| {
+                    session.runPromptWithImages(tp, image_attachments.items) catch |e| {
+                        run_failed = (e != error.Aborted);
+                        if (run_failed) std.debug.print("[error: {s}]\n", .{@errorName(e)});
                     };
                 }
+                // Goal loop (pi: headless holds the process open until the goal
+                // resolves or pauses): same driver as the RPC prompt path.
+                if (!run_failed) {
+                    var goal_safety: u32 = 0;
+                    while (session.goal != null and goal_safety < 16) : (goal_safety += 1) {
+                        const outcome = session.evaluateGoal();
+                        switch (outcome) {
+                            .keep => |note| {
+                                if (note.len > 0) std.debug.print("[goal] {s}\n", .{note});
+                                break;
+                            },
+                            .resolved => |note| {
+                                std.debug.print("[goal] {s}\n", .{note});
+                                break;
+                            },
+                            .continue_turn => |gp| {
+                                defer alloc.free(gp);
+                                session.runPrompt(gp) catch break;
+                            },
+                        }
+                    }
+                }
             }
-            if (last_text) |t| {
-                stdout.writeStreamingAll(io, t) catch {};
-                stdout.writeStreamingAll(io, "\n") catch {};
+            if (mode_json) {
+                session.json_sink = null;
+            } else {
+                // Final text from the last assistant message (pi print-mode).
+                var last_text: ?[]u8 = null;
+                for (session.context.messages.items) |m| {
+                    if (m.role == .assistant) {
+                        for (m.blocks.items) |b| switch (b) {
+                            .text => |t| last_text = @constCast(t),
+                            else => {},
+                        };
+                    }
+                }
+                if (last_text) |t| {
+                    stdout.writeStreamingAll(io, t) catch {};
+                    stdout.writeStreamingAll(io, "\n") catch {};
+                }
+                if (session.last_error_message) |em| {
+                    std.debug.print("{s}\n", .{em});
+                    run_failed = true;
+                }
             }
-            if (session.last_error_message) |em| {
-                std.debug.print("{s}\n", .{em});
-                run_failed = true;
+            if (run_failed) {
+                // pi print-mode: console.error + exit 1 (no error-return trace).
+                std.process.exit(1);
             }
-        }
-        if (run_failed) {
-            // pi print-mode: console.error + exit 1 (no error-return trace).
-            std.process.exit(1);
-        }
         }
     } else {
         // TUI mode. Refuse early on a console without VT rather than paint

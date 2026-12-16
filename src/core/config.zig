@@ -86,13 +86,7 @@ pub const ThinkingLevel = enum {
     }
 
     pub fn fromStr(s: []const u8) ?ThinkingLevel {
-        return if (std.mem.eql(u8, s, "off")) ThinkingLevel.off
-        else if (std.mem.eql(u8, s, "low")) .low
-        else if (std.mem.eql(u8, s, "medium")) .medium
-        else if (std.mem.eql(u8, s, "high")) .high
-        else if (std.mem.eql(u8, s, "xhigh")) .xhigh
-        else if (std.mem.eql(u8, s, "max")) .max
-        else null;
+        return if (std.mem.eql(u8, s, "off")) ThinkingLevel.off else if (std.mem.eql(u8, s, "low")) .low else if (std.mem.eql(u8, s, "medium")) .medium else if (std.mem.eql(u8, s, "high")) .high else if (std.mem.eql(u8, s, "xhigh")) .xhigh else if (std.mem.eql(u8, s, "max")) .max else null;
     }
 
     /// Default level for a model: explicit `thinkingLevel` field, else high for
@@ -428,7 +422,7 @@ pub const Config = struct {
         supports_reasoning_effort: ?bool = null,
         /// "thinkingLevelMap": maps a level name to a provider-specific
         /// effort string sent as reasoning_effort (index = @intFromEnum).
-        thinking_level_map: [6]?[]u8 = .{null, null, null, null, null, null},
+        thinking_level_map: [6]?[]u8 = .{ null, null, null, null, null, null },
         /// Whether the model accepts image input (gates image content blocks).
         supports_images: bool = true,
         /// settings.json "modelThinkingLevels"["provider/id"]: the per-model
@@ -460,7 +454,6 @@ pub const Config = struct {
         image_input_compat: ?[]u8 = null,
         image_opt_in_header: bool = false,
     };
-
 
     /// Keep the web tool's snapshot pointing at the current fields. The
     /// snapshot's key slots borrow web_search_api_key's storage when only
@@ -1020,7 +1013,6 @@ pub const Config = struct {
         // literal / "$ENV" / "!command" like apiKey). Merged across global
         // + project settings; project keys override same-name globals.
         if (root.get("env")) |ev| {
-
             if (ev == .object) {
                 var merged = std.array_list.Managed(command_tools.EnvVar).init(alloc);
                 // carry existing entries over, then apply overrides
@@ -1136,11 +1128,9 @@ pub const Config = struct {
             var m = std.json.ObjectMap.empty;
             try m.put(arena, "useGlobal", .{ .bool = false });
             break :blk m;
-        } })
-        else _ = root.object.orderedRemove("mcp");
+        } }) else _ = root.object.orderedRemove("mcp");
 
-        if (!context_files) try root.object.put(arena, "contextFiles", .{ .bool = false })
-        else _ = root.object.orderedRemove("contextFiles");
+        if (!context_files) try root.object.put(arena, "contextFiles", .{ .bool = false }) else _ = root.object.orderedRemove("contextFiles");
 
         try root.object.put(arena, "permissionMode", .{ .string = switch (permission_mode) {
             .off => "off",
@@ -1159,9 +1149,7 @@ pub const Config = struct {
     /// Load `<cwd>/.ycode/settings.json` (project scope) on top of the global
     /// settings. Project-trust gated: the caller only invokes this when the
     /// project is trusted (pi settings-manager project scope).
-    
-
-pub fn loadProjectSettings(self: *Config, alloc: std.mem.Allocator, io: std.Io, cwd: []const u8) !void {
+    pub fn loadProjectSettings(self: *Config, alloc: std.mem.Allocator, io: std.Io, cwd: []const u8) !void {
         var buf: [1 << 20]u8 = undefined;
         const joined = std.fmt.allocPrint(alloc, "{s}/.ycode/settings.json", .{cwd}) catch return error.OutOfMemory;
         defer alloc.free(joined);
@@ -1179,6 +1167,57 @@ pub fn loadProjectSettings(self: *Config, alloc: std.mem.Allocator, io: std.Io, 
             defer alloc.free(yc_dir);
             applyModelThinkingOverrides(self, alloc, io, yc_dir);
         } else |_| {}
+    }
+
+    /// /reload: re-read settings.json (global, then the project overlay for
+    /// trusted projects) into this Config, so runtime edits to commandTools,
+    /// "env" and permission rules show up without a restart. RE-RUNS the
+    /// append-merge for the three cumulative stores, so each must be reset
+    /// to its startup state first or entries would double:
+    ///   - permission rules (project appends to global),
+    ///   - commandTools (project appends; same-name entries replace),
+    ///   - "env" (project keys override same-name globals).
+    /// Scalar keys are idempotent (free + re-set). The caller must
+    /// re-register commandTools in the registry BEFORE freeing the old
+    /// defs (the registry's Tool rows borrow these strings), then call
+    /// command_tools.setEnv again (the resolved env map snapshots the old
+    /// values until it does).
+    pub fn reloadSettings(
+        self: *Config,
+        alloc: std.mem.Allocator,
+        io: std.Io,
+        cwd: []const u8,
+        project_trusted: bool,
+    ) !void {
+        var buf: [1 << 20]u8 = undefined;
+
+        // Reset the three append-merged stores.
+        self.permission.deinit(alloc);
+        self.permission = permissions.Config.init(alloc);
+        command_tools.freeAll(alloc, self.command_tools);
+        self.command_tools = &.{};
+        for (self.command_env) |e| {
+            alloc.free(e.key);
+            alloc.free(e.raw);
+        }
+        if (self.command_env.len > 0) alloc.free(self.command_env);
+        self.command_env = &.{};
+
+        // Same order as load(): global settings.json, then the project
+        // overlay (which applies on top of the fresh globals).
+        if (readAgentFile(alloc, io, self.base_dir, "settings.json", &buf)) |data| blk: {
+            const parsed = std.json.parseFromSlice(std.json.Value, alloc, data, .{}) catch break :blk;
+            defer parsed.deinit();
+            const root = switch (parsed.value) {
+                .object => |o| o,
+                else => break :blk,
+            };
+            self.applySettingsValue(alloc, root);
+        }
+        if (project_trusted) {
+            // Missing file is fine (loadProjectSettings maps it to NotFound).
+            self.loadProjectSettings(alloc, io, cwd) catch {};
+        }
     }
 
     pub fn persistSettings(self: *Config, alloc: std.mem.Allocator, io: std.Io) !void {
@@ -1512,32 +1551,32 @@ pub fn llamaAuth(alloc: std.mem.Allocator, io: std.Io, base_dir: []const u8, env
         const parsed = std.json.parseFromSlice(std.json.Value, alloc, d, .{}) catch break :blk;
         defer parsed.deinit();
         if (parsed.value == .object) {
-                if (parsed.value.object.get("llama.cpp")) |cred| {
-                    switch (cred) {
-                        .object => |o| {
-                            if (o.get("env")) |ev| switch (ev) {
-                                .object => |envo| {
-                                    if (envo.get("LLAMA_BASE_URL")) |u| switch (u) {
-                                        .string => |s| {
-                                            server_url = alloc.dupe(u8, s) catch return null;
-                                        },
-                                        else => {},
-                                    };
-                                },
-                                else => {},
-                            };
-                            if (o.get("key")) |k| switch (k) {
-                                .string => |s| {
-                                    if (s.len > 0) {
-                                        api_key = alloc.dupe(u8, s) catch return null;
-                                    }
-                                },
-                                else => {},
-                            };
-                        },
-                        else => {},
-                    }
+            if (parsed.value.object.get("llama.cpp")) |cred| {
+                switch (cred) {
+                    .object => |o| {
+                        if (o.get("env")) |ev| switch (ev) {
+                            .object => |envo| {
+                                if (envo.get("LLAMA_BASE_URL")) |u| switch (u) {
+                                    .string => |s| {
+                                        server_url = alloc.dupe(u8, s) catch return null;
+                                    },
+                                    else => {},
+                                };
+                            },
+                            else => {},
+                        };
+                        if (o.get("key")) |k| switch (k) {
+                            .string => |s| {
+                                if (s.len > 0) {
+                                    api_key = alloc.dupe(u8, s) catch return null;
+                                }
+                            },
+                            else => {},
+                        };
+                    },
+                    else => {},
                 }
+            }
         }
     }
     // Env fallbacks (pi: credential ?? env.LLAMA_BASE_URL / LLAMA_API_KEY).
@@ -1630,7 +1669,6 @@ fn appendJsonString(out: *std.array_list.Managed(u8), s: []const u8) !void {
     }
     try out.append('"');
 }
-
 
 // ── Built-in provider catalog (generated from pi-ai's model catalog) ──
 // tools/gen_catalog.py regenerates src/ai/catalog.json from pi 1.9.1:
@@ -2048,11 +2086,11 @@ pub fn load(io: std.Io, alloc: std.mem.Allocator, environ: std.process.Environ) 
                     .supports_images = m_supports_images,
                     .supports_reasoning_effort = triBoolIn(mo, "supportsReasoningEffort"),
                     .thinking_level_map = blk_tm: {
-                        var map = [6]?[]u8{null, null, null, null, null, null};
+                        var map = [6]?[]u8{ null, null, null, null, null, null };
                         if (mo.get("thinkingLevelMap")) |tm| {
                             if (tm == .object) {
                                 for (&map, 0..) |*slot, li| {
-                                    const lv_name = @as(ThinkingLevel, @enumFromInt(li)).name();
+                                    const lv_name = @as(ThinkingLevel, @fromBackingInt(@intCast(li))).name();
                                     if (tm.object.get(lv_name)) |v| {
                                         if (v == .string) slot.* = alloc.dupe(u8, v.string) catch null;
                                     }
@@ -2077,58 +2115,58 @@ pub fn load(io: std.Io, alloc: std.mem.Allocator, environ: std.process.Environ) 
     // single parse from step 3 — parsing the ~300 KB catalog three times on
     // every startup was measurable (std.json is slow; ~3x the cost).
     if (cat_for_env.providers()) |cat_providers| {
-            for (cat_providers.items) |item| {
-                const po = switch (item) {
-                    .object => |o| o,
-                    else => continue,
-                };
-                const pid = Catalog.str(po, "id") orelse continue;
+        for (cat_providers.items) |item| {
+            const po = switch (item) {
+                .object => |o| o,
+                else => continue,
+            };
+            const pid = Catalog.str(po, "id") orelse continue;
 
-                var defined = false;
-                for (provider_infos.items) |pi| {
-                    if (std.mem.eql(u8, pi.id, pid)) {
-                        defined = true;
-                        break;
-                    }
+            var defined = false;
+            for (provider_infos.items) |pi| {
+                if (std.mem.eql(u8, pi.id, pid)) {
+                    defined = true;
+                    break;
                 }
-                if (defined) continue;
-
-                var key: []u8 = "";
-                for (auth.items) |a| {
-                    if (std.mem.eql(u8, a.provider, pid)) {
-                        key = try alloc.dupe(u8, a.key);
-                        break;
-                    }
-                }
-                if (key.len == 0) {
-                    if (Catalog.str(po, "env")) |env_name| {
-                        if (platform.envGet(environ, env_name)) |v| {
-                            key = try alloc.dupe(u8, std.mem.sliceTo(v, 0));
-                        }
-                    }
-                }
-                const is_default = cfg.default_provider != null and
-                    std.mem.eql(u8, cfg.default_provider.?, pid);
-                if (key.len == 0 and !is_default) {
-                    if (key.len > 0) alloc.free(key);
-                    continue;
-                }
-
-                const added = try appendCatalogModels(alloc, &cfg, po, pid, key);
-                if (added == 0 and is_default) {
-                    if (cfg.default_model) |dm| {
-                        try cfg.models.append(.{
-                            .provider = try alloc.dupe(u8, pid),
-                            .id = try alloc.dupe(u8, dm),
-                            .name = try alloc.dupe(u8, dm),
-                            .base_url = try alloc.dupe(u8, Catalog.str(po, "baseUrl") orelse ""),
-                            .api = try alloc.dupe(u8, "openai-completions"),
-                            .api_key = try alloc.dupe(u8, key),
-                        });
-                    }
-                }
-                if (key.len > 0) alloc.free(key);
             }
+            if (defined) continue;
+
+            var key: []u8 = "";
+            for (auth.items) |a| {
+                if (std.mem.eql(u8, a.provider, pid)) {
+                    key = try alloc.dupe(u8, a.key);
+                    break;
+                }
+            }
+            if (key.len == 0) {
+                if (Catalog.str(po, "env")) |env_name| {
+                    if (platform.envGet(environ, env_name)) |v| {
+                        key = try alloc.dupe(u8, std.mem.sliceTo(v, 0));
+                    }
+                }
+            }
+            const is_default = cfg.default_provider != null and
+                std.mem.eql(u8, cfg.default_provider.?, pid);
+            if (key.len == 0 and !is_default) {
+                if (key.len > 0) alloc.free(key);
+                continue;
+            }
+
+            const added = try appendCatalogModels(alloc, &cfg, po, pid, key);
+            if (added == 0 and is_default) {
+                if (cfg.default_model) |dm| {
+                    try cfg.models.append(.{
+                        .provider = try alloc.dupe(u8, pid),
+                        .id = try alloc.dupe(u8, dm),
+                        .name = try alloc.dupe(u8, dm),
+                        .base_url = try alloc.dupe(u8, Catalog.str(po, "baseUrl") orelse ""),
+                        .api = try alloc.dupe(u8, "openai-completions"),
+                        .api_key = try alloc.dupe(u8, key),
+                    });
+                }
+            }
+            if (key.len > 0) alloc.free(key);
+        }
     }
 
     // 6. Synthesize settings default model if still missing
@@ -2322,11 +2360,11 @@ fn appendCatalogModel(alloc: std.mem.Allocator, cfg: *Config, mo: std.json.Objec
         },
         .supports_images = boolIn(mo, "images", true),
         .thinking_level_map = blk_cmap: {
-            var map = [6]?[]u8{null, null, null, null, null, null};
+            var map = [6]?[]u8{ null, null, null, null, null, null };
             if (mo.get("map")) |tm| {
                 if (tm == .object) {
                     for (&map, 0..) |*slot, li| {
-                        const lv_name = @as(ThinkingLevel, @enumFromInt(li)).name();
+                        const lv_name = @as(ThinkingLevel, @fromBackingInt(@intCast(li))).name();
                         if (tm.object.get(lv_name)) |v| {
                             if (v == .string) slot.* = alloc.dupe(u8, v.string) catch null;
                         }
