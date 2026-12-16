@@ -832,14 +832,13 @@ fn executeFetchContent(_: *const Tool, args_json: []const u8, ctx: *tools.Execut
     const text = htmlToText(ctx.alloc, res.body, max_chars) catch {
         return tools.err(ctx.alloc, "error: oom extracting text");
     };
-    defer ctx.alloc.free(text);
 
-    // Ownership: on the title branch `joined` becomes the result and `text`
-    // is consumed; without a title `text` itself is the result (NOT freed —
-    // an early free here left a dangling return value that crashed the
-    // process on the next allocation).
+    // Ownership: `title` is freed exactly once by the defer above (allocPrint
+    // copies it into `joined`, so freeing after building is safe). `text` has
+    // deliberately NO defer: on the title branch it is freed explicitly once
+    // `joined` is built; without a title `text` itself is the returned result
+    // (a defer here freed the returned value → crash on the next allocation).
     if (title) |t| {
-        defer ctx.alloc.free(t);
         const joined = std.fmt.allocPrint(ctx.alloc, "# {s}\n\n{s}", .{ t, text }) catch {
             ctx.alloc.free(text);
             return tools.err(ctx.alloc, "error: oom");
