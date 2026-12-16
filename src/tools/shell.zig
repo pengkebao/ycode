@@ -102,7 +102,22 @@ pub const ExecResult = struct {
     exit_code: ?u8,
     timed_out: bool = false,
     aborted: bool = false,
+    /// Command ended with `&` (detached): it was spawned, its pipes were cut,
+    /// and it keeps running as an orphan. No timeout/abort applies — a
+    /// long-lived background job holding the stdout pipe would otherwise pin
+    /// the tool call for the whole timeout (and keep feeding the live-output
+    /// reader, jittering the TUI).
+    detached: bool = false,
 };
+
+/// True when the command line (trimmed) ends with a bare `&` — bash's
+/// run-in-background operator. A trailing `&` inside quotes is left alone
+/// by the trim+suffix check users actually type (`"... " &` patterns are
+/// rare; correctness of the DETACH is what matters).
+pub fn isDetached(command: []const u8) bool {
+    const t = std.mem.trim(u8, command, " \t\r\n;");
+    return t.len > 0 and t[t.len - 1] == '&';
+}
 
 pub const ExecError = error{ SpawnFailed, NoStdout, NoStderr, OutOfMemory };
 
@@ -208,6 +223,13 @@ fn killTree(io: Io, child: *process.Child, group_pid: ?std.posix.pid_t) void {
 /// Execute a shell command. Appends combined stdout+stderr to `out` (reset on
 /// entry; caller owns and frees). Returns status flags.
 pub fn exec(alloc: std.mem.Allocator, io: Io, config: ShellConfig, command: []const u8, opts: ExecOptions, out: *std.array_list.Managed(u8)) ExecError!ExecResult {
+    // `cmd &` (run in background): spawn, then CUT our pipe ends and return
+    // immediately. The child keeps running as an orphan (it must re-open its
+    // own stdout/stderr; the shell redirects `>log 2>&1` forms itself). Wait-
+    // ing would pin the tool call for the whole timeout whenever the
+    // background job holds the pipe open past the command's own exit.
+    const detached = isDetached(command);
+
     // Build argv: [shell, ...args, command]
     var argv_list = std.array_list.Managed([]const u8).init(alloc);
     defer argv_list.deinit();
@@ -224,18 +246,24 @@ pub fn exec(alloc: std.mem.Allocator, io: Io, config: ShellConfig, command: []co
     // EOF and the tool call hangs until the user kills things by hand.
     // Windows has no process groups (taskkill /T handles the tree) and its
     // posix.pid_t has a different shape, so the option is comptime-selected.
+    // Detached (`cmd &`): no pipes at all — the background job must manage
+    // its own output (`>log 2>&1`); whatever it leaves unredirected goes to
+    // the null device. With pipes, an orphan holding the write end would
+    // (a) pin exec() until timeout and (b) keep feeding the live-output
+    // reader after the turn moved on (TUI jitter, the double-Working frame).
+    const want_pipe = !detached;
     const spawn_opts: process.SpawnOptions = if (builtin.os.tag == .windows) .{
         .argv = argv,
         .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .pipe,
+        .stdout = if (want_pipe) .pipe else .ignore,
+        .stderr = if (want_pipe) .pipe else .ignore,
         .environ_map = opts.env_map,
     } else .{
         .argv = argv,
         .pgid = 0,
         .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .pipe,
+        .stdout = if (want_pipe) .pipe else .ignore,
+        .stderr = if (want_pipe) .pipe else .ignore,
         .environ_map = opts.env_map,
     };
     var child = process.spawn(io, spawn_opts) catch return error.SpawnFailed;
@@ -249,6 +277,13 @@ pub fn exec(alloc: std.mem.Allocator, io: Io, config: ShellConfig, command: []co
     };
     const group_pid = GroupPid.get(&child);
 
+    if (detached) {
+        // The shell exits immediately (`&` semantics); the background job
+        // runs on as an orphan of init. Nothing to read, nothing to wait on.
+        _ = child.wait(io) catch {};
+        out.clearRetainingCapacity();
+        return .{ .exit_code = 0, .detached = true };
+    }
     const stdout_file = child.stdout orelse {
         child.kill(io);
         return error.NoStdout;

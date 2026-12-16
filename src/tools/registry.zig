@@ -516,9 +516,11 @@ fn executeBash(_: *const Tool, args_json: []const u8, ctx: *ExecutionContext) To
         }
     }
 
-    // Status: timeout / aborted / exit code.
+    // Status: detached / timeout / aborted / exit code.
     var is_error = false;
-    if (res.timed_out) {
+    if (res.detached) {
+        text.appendSlice("\n\nCommand detached to the background (trailing &). It keeps running; check its output file later.") catch return err(ctx.alloc, "error: oom");
+    } else if (res.timed_out) {
         const t = std.fmt.allocPrint(ctx.alloc, "\n\nCommand timed out after {d} seconds", .{timeout orelse 0}) catch "";
         text.appendSlice(t) catch return err(ctx.alloc, "error: oom");
         ctx.alloc.free(t);
@@ -623,9 +625,11 @@ fn executePowerShell(_: *const Tool, args_json: []const u8, ctx: *ExecutionConte
         }
     }
 
-    // Status: timeout / aborted / exit code.
+    // Status: detached / timeout / aborted / exit code.
     var is_error = false;
-    if (res.timed_out) {
+    if (res.detached) {
+        text.appendSlice("\n\nCommand detached to the background (trailing &). It keeps running; check its output file later.") catch return err(ctx.alloc, "error: oom");
+    } else if (res.timed_out) {
         const t = std.fmt.allocPrint(ctx.alloc, "\n\nCommand timed out after {d} seconds", .{timeout orelse 0}) catch "";
         text.appendSlice(t) catch return err(ctx.alloc, "error: oom");
         ctx.alloc.free(t);
