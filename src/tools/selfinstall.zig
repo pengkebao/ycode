@@ -24,7 +24,6 @@ const builtin = @import("builtin");
 const platform = @import("../platform.zig");
 
 const primary_base = "https://ycode.yumakeji.cn/dl/";
-const legacy_base = "https://ycode.yumakeji.cn/dl/";
 const github_base = "https://github.com/pengkebao/ycode/releases/download/v";
 
 const sha_hex_len = 64;
@@ -227,7 +226,6 @@ fn tryDownload(alloc: std.mem.Allocator, io: std.Io, version: []const u8) ?[]u8 
 
     const sources = [_]struct { label: []const u8, base: []const u8 }{
         .{ .label = "ycode.yumakeji.cn", .base = primary_base },
-        .{ .label = "ycode.yumakeji.cn", .base = legacy_base },
         .{ .label = "github.com", .base = github_base },
     };
     for (sources) |src| {

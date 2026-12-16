@@ -11,11 +11,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# The server box is the same; the ycode.yumakeji.cn DNS record is a
-# future switch (site content is already ycode-branded).
-HOST=${YCODE_HOST:-root@zpi.yumakeji.cn}
+HOST=${YCODE_HOST:-root@ycode.yumakeji.cn}
 SSH=${YCODE_SSH:-}
-REMOTE_DIR=${YCODE_REMOTE_DIR:-/home/wwwroot/zpi}
+REMOTE_DIR=${YCODE_REMOTE_DIR:-/home/wwwroot/ycode}
 DL=0; NGINX=0
 for a in "$@"; do case "$a" in --dl) DL=1;; --nginx) NGINX=1;; *) echo "unknown arg $a" >&2; exit 2;; esac; done
 
