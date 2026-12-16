@@ -942,7 +942,7 @@ window.addEventListener('keydown', (e) => {
 
 // ---- theme picker -------------------------------------------------------
 // ◐ in the chat header opens a dropdown of every pi theme (dark / light /
-// `~/.pi/agent/themes/*.json`); picking one calls set_theme, which persists
+// `~/.ycode/themes/*.json`); picking one calls set_theme, which persists
 // to settings.json (the TUI reads the same key) and answers with the resolved
 // colour JSON, applied live by the reducer. list_themes is fetched on OPEN,
 // so a theme dropped into the themes dir shows up without a reload.
@@ -1297,7 +1297,7 @@ r.transcript = function () {
       <div class="onboarding">
         <h1>还没有配置模型</h1>
         <p>在终端里运行 <code>ycode</code> 然后 <code>/login &lt;provider&gt;</code>，或在
-        <code>~/.pi/agent/models.json</code> 里添加一个供应商。</p>
+        <code>~/.ycode/models.json</code> 里添加一个供应商。</p>
         <p>配置好后刷新这个页面。文档：<a href="https://pi.dev/providers" target="_blank" rel="noopener">pi.dev/providers</a></p>
       </div>`;
     w.classList.add('onboard');

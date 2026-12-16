@@ -224,7 +224,7 @@ pub const Store = struct {
 };
 
 /// True when cwd has project-local resources gated by project trust:
-/// trust-requiring entries under `cwd/.pi`, or `.agents/skills` in cwd or
+/// trust-requiring entries under `cwd/.ycode`, or `.agents/skills` in cwd or
 /// one of its ancestors (pi hasTrustRequiringProjectResources; the user's
 /// `~/.agents/skills` is always a trusted user resource and is ignored).
 pub fn hasTrustRequiringResources(
@@ -233,7 +233,7 @@ pub fn hasTrustRequiringResources(
     cwd: []const u8,
     home_dir: ?[]const u8,
 ) bool {
-    const config_dir = std.fmt.allocPrint(alloc, "{s}/.pi", .{cwd}) catch return false;
+    const config_dir = std.fmt.allocPrint(alloc, "{s}/.ycode", .{cwd}) catch return false;
     defer alloc.free(config_dir);
     for (TrustRequiringResources) |entry| {
         const p = std.fmt.allocPrint(alloc, "{s}/{s}", .{ config_dir, entry }) catch continue;
@@ -375,14 +375,14 @@ test "hasTrustRequiringResources walks ancestors without aliasing" {
     var root_buf: [1024]u8 = undefined;
     const root_len = try tmp.dir.realPath(io, &root_buf);
     const root = root_buf[0..root_len];
-    // no .pi anywhere in the tmp tree; pass the REAL home so the user's
+    // no project config dir anywhere in the tmp tree; pass the REAL home so the user's
     // ~/.agents/skills (if present) is excluded like production does —
     // otherwise every ancestor walk finds $HOME/.agents/skills and gates.
     const home_c = std.c.getenv("HOME") orelse "/nonexistent";
     const home = std.mem.span(home_c);
     try testing.expectEqual(false, hasTrustRequiringResources(alloc, io, root, home));
     // .ycode/skills at an ANCESTOR of the cwd gates it (project .agents/skills
-    // and cwd/.pi are the same check family — exercise the ancestor walk).
+    // and cwd/.ycode are the same check family — exercise the ancestor walk).
     const nested = try std.fmt.allocPrint(alloc, "{s}/a/b/c", .{root});
     std.Io.Dir.cwd().createDirPath(io, nested) catch {};
     const agents = try std.fmt.allocPrint(alloc, "{s}/a/.agents/skills", .{root});

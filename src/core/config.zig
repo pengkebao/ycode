@@ -987,9 +987,9 @@ pub fn loadProjectSettings(self: *Config, alloc: std.mem.Allocator, io: std.Io, 
         self.applySettingsValue(alloc, root);
         // modelThinkingLevels need the model list (already loaded by now);
         // the project file is <cwd>/.ycode/settings.json.
-        if (std.fmt.allocPrint(alloc, "{s}/.pi", .{cwd})) |pi_dir| {
-            defer alloc.free(pi_dir);
-            applyModelThinkingOverrides(self, alloc, io, pi_dir);
+        if (std.fmt.allocPrint(alloc, "{s}/.ycode", .{cwd})) |yc_dir| {
+            defer alloc.free(yc_dir);
+            applyModelThinkingOverrides(self, alloc, io, yc_dir);
         } else |_| {}
     }
 
