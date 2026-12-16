@@ -34,7 +34,11 @@ fn gitDescribe(b: *std.Build) []const u8 {
 fn nextVersion(b: *std.Build) []const u8 {
     const io = std.Io.Threaded.global_single_threaded.io();
     const src = std.Io.Dir.cwd().readFileAlloc(io, "site/index.html", b.allocator, .limited(1 << 20)) catch return "0.0.0";
-    const marker = "ycode  v";
+    // Banner reads "YCODE  v…" (all-caps brand). Accept either case so a
+    // future brand-case edit can't silently break version derivation
+    // (it did: "ycode  v" missed "YCODE  v" → 0.0.0-dev builds).
+    const marker_ci = if (std.mem.indexOf(u8, src, "YCODE  v") != null) "YCODE  v" else "ycode  v";
+    const marker = marker_ci;
     const i = std.mem.indexOf(u8, src, marker) orelse return "0.0.0";
     const rest = src[i + marker.len ..];
     var end: usize = 0;
