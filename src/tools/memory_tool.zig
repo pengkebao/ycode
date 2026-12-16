@@ -11,13 +11,13 @@ const tools = @import("registry.zig");
 const memory = @import("../core/memory.zig");
 
 const params_json =
-    "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"write\",\"read\",\"forget\",\"done\"],\"description\":\"write=append an entry, read=view a file, forget=remove matching lines, done=mark a scratchpad item done\"},\"target\":{\"type\":\"string\",\"enum\":[\"long_term\",\"daily\",\"scratchpad\"],\"description\":\"write/forget destination (write default: long_term)\"},\"text\":{\"type\":\"string\",\"description\":\"write: the entry text (one fact/decision, concise)\"},\"which\":{\"type\":\"string\",\"enum\":[\"memory\",\"scratchpad\",\"daily\",\"daily_logs\"],\"description\":\"read: which file to view\"},\"needle\":{\"type\":\"string\",\"description\":\"forget: remove lines containing this substring\"},\"index\":{\"type\":\"number\",\"description\":\"done: 1-based index of the open scratchpad item\"}},\"required\":[\"action\"]}";
+    "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"write\",\"read\",\"forget\",\"done\"],\"description\":\"write=append an entry, read=view a file, forget=remove matching lines, done=mark a scratchpad item done\"},\"target\":{\"type\":\"string\",\"enum\":[\"long_term\",\"daily\",\"scratchpad\"],\"description\":\"write/forget destination (write default: long_term)\"},\"text\":{\"type\":\"string\",\"description\":\"write: the entry text (one fact/decision, concise)\"},\"which\":{\"type\":\"string\",\"enum\":[\"memory\",\"scratchpad\",\"daily\",\"daily_logs\"],\"description\":\"read: which file to view\"},\"needle\":{\"type\":\"string\",\"description\":\"forget: remove lines containing this substring\"},\"index\":{\"type\":\"number\",\"description\":\"done: 1-based index of the open scratchpad item\"},\"scope\":{\"type\":\"string\",\"enum\":[\"global\",\"project\"],\"description\":\"write/forget scope (default: project memory when enabled, else global; project facts like build commands or conventions belong in project)\"}},\"required\":[\"action\"]}";
 
 const description_text =
-    "Persistent memory across sessions (plain markdown in ~/.ycode/memory/). " ++
-    "Actions: write {target: long_term|daily|scratchpad, text} — long_term for durable facts/preferences/decisions (injected into every future session's context), daily for a dated log line, scratchpad for a thing-to-fix checklist item; " ++
+    "Persistent memory across sessions (plain markdown). Two scopes: GLOBAL (~/.ycode/memory/, follows you across projects) and PROJECT (<cwd>/.ycode/memory/, checked into the project's mind — available only in this project; unavailable when the current project has no project scope). " ++
+    "Actions: write {target: long_term|daily|scratchpad, text, scope?: global|project} — long_term for durable facts/preferences/decisions (injected into every future session's context), daily for a dated log line, scratchpad for a thing-to-fix checklist item; scope picks the store (default: project when available, else global). " ++
     "read {which: memory|scratchpad|daily|daily_logs}; " ++
-    "forget {needle, target?} — deletes matching lines and returns them (to replace a fact, forget then write the correction); " ++
+    "forget {needle, target?, scope?} — deletes matching lines and returns them (to replace a fact, forget then write the correction); " ++
     "done {index} — mark the Nth open scratchpad item done. Use it when the user says 'remember', states a durable preference, or asks what you remember.";
 
 var g_paths: ?memory.Paths = null;
@@ -26,6 +26,11 @@ var g_io: ?std.Io = null;
 var g_session: ?*anyopaque = null;
 var g_rebuild: ?*const fn (session: *anyopaque, block: []const u8) void = null;
 var g_alloc: ?std.mem.Allocator = null;
+// Dual-scope state: project paths + the settings snapshot (installed after
+// the config/project-settings merge is final — see main.zig).
+var g_project: ?memory.Paths = null;
+var g_enabled: bool = true;
+var g_project_scope: bool = false;
 
 /// Called from main.zig once the config (agent dir) is known. `rebuild` is
 /// agent.setSystemPromptMemory (a closure over the Session without this
@@ -48,9 +53,15 @@ fn refreshSystemPrompt() void {
     const alloc = g_alloc orelse return;
     const io = g_io orelse return;
     const paths = &(g_paths orelse return);
-    if (memory.contextBlock(alloc, io, paths)) |block| {
-        defer alloc.free(block);
-        rebuild(session, block);
+    // Dual scope when project paths are installed; single-scope fallback
+    // keeps the original rendering byte-identical for global-only setups.
+    const block = if (g_project) |pp| blk: {
+        var dual = memory.DualPaths{ .global = paths.*, .project = pp };
+        break :blk memory.contextBlockDual(alloc, io, &dual);
+    } else memory.contextBlock(alloc, io, paths);
+    if (block) |b| {
+        defer alloc.free(b);
+        rebuild(session, b);
     } else {
         rebuild(session, "");
     }
@@ -60,6 +71,39 @@ fn refreshSystemPrompt() void {
 /// it before the next turn — KV-cache-stable like pi-memory's snapshots).
 pub fn consumeDirty() bool {
     return g_dirty.swap(false, .acq_rel);
+}
+
+/// Install the settings snapshot + project paths (called from main.zig after
+/// the global AND project settings merge is final — the values here must
+/// reflect the effective settings, so this runs after loadProjectSettings).
+/// `project_dir` is "<cwd>/.ycode" or null (print mode without a cwd, or
+/// project scope disabled).
+/// The installed project paths (null unless project scope is on AND memory
+/// is enabled). Read-only view for the system-prompt injection in main.zig;
+/// ownership stays with this module.
+pub fn projectPaths() ?memory.Paths {
+    return g_project;
+}
+
+pub fn installSettings(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    enabled: bool,
+    project_scope: bool,
+    project_dir: ?[]const u8,
+) void {
+    g_enabled = enabled;
+    g_project_scope = project_scope;
+    if (g_project) |*p| {
+        p.deinit();
+        g_project = null;
+    }
+    if (project_scope and enabled) {
+        if (project_dir) |dir| {
+            g_project = memory.Paths.init(alloc, dir) catch null;
+            if (g_project) |*pp| memory.ensureDirs(io, pp);
+        }
+    }
 }
 
 pub fn register(registry: *tools.Registry) !void {
@@ -73,6 +117,9 @@ pub fn register(registry: *tools.Registry) !void {
 
 fn execute(t: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionContext) tools.ToolResult {
     _ = t;
+    if (!g_enabled) {
+        return errMsg(ctx.alloc, "memory is disabled in settings (settings.json memory.enabled=false); nothing was written or read");
+    }
     const paths = &(g_paths orelse
         return errMsg(ctx.alloc, "memory: not installed (no agent dir)"));
     var parsed = tools.parseArgs(args_json, ctx.alloc) orelse
@@ -81,14 +128,39 @@ fn execute(t: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionCon
     const action = tools.getStr(parsed.value, "action") orelse
         return errMsg(ctx.alloc, "error: missing \"action\"");
 
+    // Scope resolution: explicit arg wins; default = project when project
+    // scope is installed, else global. Reading merges BOTH scopes; writes
+    // and forgets go to exactly one.
     const io = g_io orelse ctx.io;
+    var want_scope: ?[]const u8 = null;
+    if (tools.getStr(parsed.value, "scope")) |sv| {
+        if (std.ascii.eqlIgnoreCase(sv, "global")) {
+            want_scope = "global";
+        } else if (std.ascii.eqlIgnoreCase(sv, "project")) {
+            want_scope = "project";
+        } else {
+            return errMsg(ctx.alloc, "error: scope must be global|project");
+        }
+    }
+    if (want_scope != null and std.mem.eql(u8, want_scope.?, "project") and g_project == null) {
+        return errMsg(ctx.alloc, "no project memory in this directory (project scope is off in settings, or there is no project settings file; use scope=global)");
+    }
+    const use_project = if (want_scope) |ws|
+        std.mem.eql(u8, ws, "project")
+    else
+        g_project != null;
+    const scope_paths: *memory.Paths = if (use_project)
+        &(g_project orelse paths.*)
+    else
+        paths;
+
     if (std.ascii.eqlIgnoreCase(action, "write")) {
         const text = tools.getStr(parsed.value, "text") orelse
             return errMsg(ctx.alloc, "error: write needs \"text\"");
         const target_s = tools.getStr(parsed.value, "target") orelse "long_term";
         const target = memory.parseTarget(target_s) orelse
             return errMsg(ctx.alloc, "error: target must be long_term|daily|scratchpad");
-        memory.writeEntry(io, paths, target, text, stamp(io, ctx.alloc)) catch |e| {
+        memory.writeEntry(io, scope_paths, target, text, stamp(io, ctx.alloc)) catch |e| {
             return fmtErr(ctx.alloc, "write failed", e);
         };
         // Long-term write → refresh the system prompt's <memory> block now
@@ -97,16 +169,29 @@ fn execute(t: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionCon
             g_dirty.store(true, .release);
             refreshSystemPrompt();
         }
-        const note: []const u8 = switch (target) {
-            .long_term => "Saved to long-term memory. It will be injected into future sessions.",
-            .daily => "Added to today's daily log.",
-            .scratchpad => "Added to the scratchpad.",
+        const note = switch (target) {
+            .long_term => if (use_project)
+                std.fmt.allocPrint(ctx.alloc, "Saved to PROJECT long-term memory (<cwd>/.ycode/memory/MEMORY.md), injected in this project's future sessions.", .{}) catch "Saved to project long-term memory."
+            else
+                std.fmt.allocPrint(ctx.alloc, "Saved to global long-term memory (~/.ycode/memory/MEMORY.md), injected into future sessions.", .{}) catch "Saved to long-term memory.",
+            .daily => std.fmt.allocPrint(ctx.alloc, "Added to today's global daily log.", .{}) catch "Added to today's daily log.",
+            .scratchpad => std.fmt.allocPrint(ctx.alloc, "Added to the {s}scratchpad.", .{if (use_project) "project " else "global "}) catch "Added to the scratchpad.",
         };
-        return okMsg(ctx.alloc, note);
+        return .{ .content = note, .is_error = false };
     }
     if (std.ascii.eqlIgnoreCase(action, "read")) {
         const which = tools.getStr(parsed.value, "which") orelse "memory";
-        const view = memory.readView(ctx.alloc, io, paths, which) catch |e| {
+        // Read merges both scopes when the caller did not pick one: global
+        // first, then the project section (later entries are project-local).
+        if (want_scope == null and g_project != null and
+            (std.ascii.eqlIgnoreCase(which, "memory") or std.ascii.eqlIgnoreCase(which, "long_term")))
+        {
+            const gv = memory.readView(ctx.alloc, io, paths, which) catch "(global memory is empty)";
+            const pv = memory.readView(ctx.alloc, io, &(g_project orelse paths.*), which) catch "";
+            const out = std.fmt.allocPrint(ctx.alloc, "{s}\n--- project memory (<cwd>/.ycode/memory/) ---\n{s}", .{ gv, pv }) catch gv;
+            return .{ .content = out, .is_error = false };
+        }
+        const view = memory.readView(ctx.alloc, io, scope_paths, which) catch |e| {
             return fmtErr(ctx.alloc, "read failed", e);
         };
         return .{ .content = view, .is_error = false };
@@ -118,7 +203,7 @@ fn execute(t: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionCon
             (memory.parseTarget(ts) orelse .long_term)
         else
             .long_term;
-        const removed = memory.forgetLines(ctx.alloc, io, paths, target, needle) catch |e| {
+        const removed = memory.forgetLines(ctx.alloc, io, scope_paths, target, needle) catch |e| {
             return fmtErr(ctx.alloc, "forget failed", e);
         };
         if (target == .long_term) {
@@ -129,7 +214,7 @@ fn execute(t: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionCon
     }
     if (std.ascii.eqlIgnoreCase(action, "done")) {
         const index: usize = if (tools.getFloat(parsed.value, "index")) |f| @intFromFloat(@max(1, f)) else 0;
-        _ = memory.scratchpadDone(io, paths, index) catch |e| {
+        _ = memory.scratchpadDone(io, scope_paths, index) catch |e| {
             return fmtErr(ctx.alloc, "done failed (bad index?)", e);
         };
         return okMsg(ctx.alloc, "Scratchpad item marked done.");

@@ -309,6 +309,14 @@ pub const Config = struct {
     /// Snapshot the web tool reads (kept in sync by syncWebSettings).
     web_settings: WebSettingsSnapshot = .{},
 
+    /// settings.json "memory": { enabled, scope }. The memory tool is always
+    /// registered; `enabled=false` makes every action reject with a
+    /// "disabled in settings" note AND suppresses the <memory> system block
+    /// (no injection, no KV-cache cost). `scope`="project" reads/writes the
+    /// project memory (<cwd>/.ycode/memory/) on top of the global one.
+    memory_enabled: bool = true,
+    memory_scope_all: bool = false,
+
     // ---- Settings-menu values (pi settings-manager, persisted so pi and
     // ycode agree on settings.json). Defaults are pi's SETTINGS_DEFAULTS. ----
     /// "hideThinkingBlock": hide thinking blocks (pi default false).
@@ -936,6 +944,21 @@ pub const Config = struct {
                     self.web_search_api_key = alloc.dupe(u8, kv) catch null;
                 }
                 self.syncWebSettings();
+            }
+        }
+        // memory: { enabled (default true), scope: "global"|"project" }.
+        // Project settings override the global ones (applySettingsValue is
+        // called twice), so a project can force-disable a globally enabled
+        // memory and vice versa — last writer wins, like every other key.
+        if (root.get("memory")) |mv| {
+            if (mv == .object) {
+                const mo = mv.object;
+                if (mo.get("enabled")) |ev| {
+                    if (ev == .bool) self.memory_enabled = ev.bool;
+                }
+                if (strIn(mo, "scope")) |sv| {
+                    self.memory_scope_all = std.mem.eql(u8, sv, "project");
+                }
             }
         }
         // commandTools (Phase I1): merged — project entries append to the

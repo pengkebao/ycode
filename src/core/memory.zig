@@ -57,6 +57,35 @@ pub const Paths = struct {
     }
 };
 
+/// Project memory: <cwd>/.ycode/memory/ plus the global Paths it rides on.
+/// Read paths merge (global first, project overrides in <memory> injection);
+/// writes go to exactly one scope (project when allowed, else global with a
+/// note). `available` is false when the project dir could not be resolved
+/// or memory is disabled for projects via trust/settings.
+pub const DualPaths = struct {
+    global: Paths,
+    project: ?Paths = null,
+
+    /// `project_dir` is the PROJECT CONFIG DIR ("<cwd>/.ycode", agent-dir
+    /// style — Paths.init appends "memory"), or null for global-only.
+    /// Same convention as memory_tool.installSettings' project_dir.
+    pub fn init(alloc: std.mem.Allocator, agent_dir: []const u8, project_dir: ?[]const u8) !DualPaths {
+        const g = try Paths.init(alloc, agent_dir);
+        var d = DualPaths{ .global = g };
+        if (project_dir) |dir| {
+            if (Paths.init(alloc, dir)) |pp| {
+                d.project = pp;
+            } else |_| {}
+        }
+        return d;
+    }
+
+    pub fn deinit(self: *const DualPaths) void {
+        self.global.deinit();
+        if (self.project) |*p| p.deinit();
+    }
+};
+
 fn readSmallFile(io: std.Io, path: []const u8, buf: []u8) ?[]const u8 {
     return std.Io.Dir.cwd().readFile(io, path, buf) catch null;
 }
@@ -311,6 +340,97 @@ pub fn contextBlock(alloc: std.mem.Allocator, io: std.Io, paths: *const Paths) ?
     return out.toOwnedSlice() catch null;
 }
 
+/// Dual-scope <memory> block: global sections first, then a "## Project
+/// memory" section from <cwd>/.ycode/memory/ (scratchpad open items +
+/// MEMORY.md; no project daily log — per-project date logs add noise).
+/// Project sections are omitted when project paths are absent or empty.
+/// Caller frees.
+pub fn contextBlockDual(alloc: std.mem.Allocator, io: std.Io, dual: *const DualPaths) ?[]u8 {
+    var out = std.array_list.Managed(u8).init(alloc);
+    out.appendSlice("<memory>\n") catch return null;
+
+    var buf: [1 << 16]u8 = undefined;
+    var any = false;
+
+    // Global sections (same rendering as contextBlock).
+    appendScopeSections(alloc, io, &out, &buf, &any, &dual.global, null);
+
+    // Project sections.
+    if (dual.project) |*pp| {
+        appendScopeSections(alloc, io, &out, &buf, &any, pp, "## Project memory");
+    }
+
+    out.appendSlice("</memory>") catch {};
+    if (!any) return null;
+    return out.toOwnedSlice() catch null;
+}
+
+/// One scope's sections into `out` (scratchpad open items, today's log,
+/// MEMORY.md). `header` prefixes the MEMORY.md section when non-null
+/// (the project scope). Shared by contextBlock / contextBlockDual.
+fn appendScopeSections(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    out: *std.array_list.Managed(u8),
+    buf: []u8,
+    any: *bool,
+    paths: *const Paths,
+    header: ?[]const u8,
+) void {
+    // Open scratchpad items.
+    if (readSmallFile(io, paths.scratchpad_file, buf)) |data| {
+        var open = std.array_list.Managed(u8).init(alloc);
+        defer open.deinit();
+        var lines = std.mem.splitScalar(u8, data, '\n');
+        while (lines.next()) |line| {
+            if (std.mem.startsWith(u8, line, "- [ ] ")) {
+                open.appendSlice(line) catch {};
+                open.append('\n') catch {};
+            }
+        }
+        if (open.items.len > 0) {
+            if (header) |h| {
+                out.appendSlice(h) catch {};
+                out.appendSlice(" (scratchpad)\n") catch {};
+            } else {
+                out.appendSlice("## Scratchpad (open items)\n") catch {};
+            }
+            appendCapped(out, open.items, INJECT_SCRATCHPAD_MAX);
+            any.* = true;
+        }
+    }
+
+    // Today's daily log (tail) — global scope only (see contextBlockDual).
+    if (header == null) {
+        if (today(alloc, io)) |day| {
+            defer alloc.free(day);
+            const path = std.fmt.allocPrint(alloc, "{s}/{s}.md", .{ paths.daily_dir, day }) catch return;
+            defer alloc.free(path);
+            if (readSmallFile(io, path, buf)) |data| {
+                if (data.len > 0) {
+                    out.appendSlice("## Today's log\n") catch {};
+                    appendCappedTail(out, data, INJECT_DAILY_MAX);
+                    any.* = true;
+                }
+            }
+        }
+    }
+
+    // MEMORY.md (middle-truncated).
+    if (readSmallFile(io, paths.memory_file, buf)) |data| {
+        if (data.len > 0) {
+            if (header) |h| {
+                out.appendSlice(h) catch {};
+                out.append('\n') catch {};
+            } else {
+                out.appendSlice("## Long-term memory\n") catch {};
+            }
+            appendMiddle(out, data, INJECT_MEMORY_MAX);
+            any.* = true;
+        }
+    }
+}
+
 fn appendCapped(out: *std.array_list.Managed(u8), data: []const u8, cap: usize) void {
     const t = std.mem.trim(u8, data, "\n");
     if (t.len <= cap) {
@@ -422,4 +542,78 @@ test "daily log + contextBlock tail" {
     const view = try readView(alloc, io, &paths, "daily");
     defer alloc.free(view);
     try std.testing.expect(std.mem.indexOf(u8, view, "parser rewrite") != null);
+}
+
+test "project scope: dual paths write project, contextBlockDual merges" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [1024]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    // Layout: <root>/agent (global), <root>/proj/.ycode (project).
+    const agent_dir = try std.fmt.allocPrint(alloc, "{s}/agent", .{root});
+    defer alloc.free(agent_dir);
+    const proj_dir = try std.fmt.allocPrint(alloc, "{s}/proj/.ycode", .{root});
+    defer alloc.free(proj_dir);
+
+    var dual = try DualPaths.init(alloc, agent_dir, proj_dir);
+    defer dual.deinit();
+    try std.testing.expect(dual.project != null);
+    ensureDirs(io, &dual.global);
+    ensureDirs(io, &dual.project.?);
+
+    // Distinct roots.
+    const expect_root = try std.fmt.allocPrint(alloc, "{s}/proj/.ycode/memory", .{root});
+    defer alloc.free(expect_root);
+    try std.testing.expect(std.mem.eql(u8, dual.project.?.root, expect_root));
+
+    // Write one entry per scope; neither leaks into the other.
+    try writeEntry(io, &dual.global, .long_term, "global fact: user prefers Zig", "<t>");
+    try writeEntry(io, &dual.project.?, .long_term, "project fact: build with zig build", "<t>");
+
+    const gv = try readView(alloc, io, &dual.global, "memory");
+    defer alloc.free(gv);
+    try std.testing.expect(std.mem.indexOf(u8, gv, "global fact") != null);
+    try std.testing.expect(std.mem.indexOf(u8, gv, "project fact") == null);
+
+    const pv = try readView(alloc, io, &dual.project.?, "memory");
+    defer alloc.free(pv);
+    try std.testing.expect(std.mem.indexOf(u8, pv, "project fact") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pv, "global fact") == null);
+
+    // Injection block merges both, project under its own header.
+    const block = contextBlockDual(alloc, io, &dual).?;
+    defer alloc.free(block);
+    try std.testing.expect(std.mem.indexOf(u8, block, "## Long-term memory") != null);
+    try std.testing.expect(std.mem.indexOf(u8, block, "global fact") != null);
+    try std.testing.expect(std.mem.indexOf(u8, block, "## Project memory") != null);
+    try std.testing.expect(std.mem.indexOf(u8, block, "project fact") != null);
+}
+
+test "project scope: empty project yields global-only block without header" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [1024]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+    const agent_dir = try std.fmt.allocPrint(alloc, "{s}/agent", .{root});
+    defer alloc.free(agent_dir);
+    const proj_dir = try std.fmt.allocPrint(alloc, "{s}/proj/.ycode", .{root});
+    defer alloc.free(proj_dir);
+
+    var dual = try DualPaths.init(alloc, agent_dir, proj_dir);
+    defer dual.deinit();
+    ensureDirs(io, &dual.global);
+    ensureDirs(io, &dual.project.?);
+    try writeEntry(io, &dual.global, .long_term, "only global", "<t>");
+
+    const block = contextBlockDual(alloc, io, &dual).?;
+    defer alloc.free(block);
+    try std.testing.expect(std.mem.indexOf(u8, block, "only global") != null);
+    try std.testing.expect(std.mem.indexOf(u8, block, "## Project memory") == null);
 }

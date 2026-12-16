@@ -2280,6 +2280,11 @@ pub fn main(init: std.process.Init) !void {
     // Native memory (pi-memory subset): install paths + inject the
     // <memory> block into the system prompt (KV-cache-stable: built once
     // here; long-term writes mark dirty → rebuild before the next turn).
+    // settings.json "memory": { enabled (default true), scope: "global"|
+    // "project" } — enabled=false suppresses BOTH the tool's actions and
+    // the injected block; scope="project" adds <cwd>/.ycode/memory/ as a
+    // second store (project settings override the global ones, and this
+    // runs after that merge, so these are the EFFECTIVE values).
     {
         memory_tool.install(cfg.base_dir, alloc, io, &session, struct {
             fn rebuild(session_ptr: *anyopaque, block: []const u8) void {
@@ -2287,12 +2292,26 @@ pub fn main(init: std.process.Init) !void {
                 s.rebuildMemoryBlock(block);
             }
         }.rebuild);
+        const proj_ycode: ?[]const u8 = if (cfg.memory_scope_all and project_trusted)
+            std.fmt.allocPrint(alloc, "{s}/.ycode", .{cwd_abs}) catch null
+        else
+            null;
+        defer if (proj_ycode) |p| alloc.free(p);
+        memory_tool.installSettings(alloc, io, cfg.memory_enabled, cfg.memory_scope_all and project_trusted, proj_ycode);
         var mem_paths = memory_mod.Paths.init(alloc, cfg.base_dir) catch null;
         if (mem_paths) |*mp| {
             defer mp.deinit();
-            if (memory_mod.contextBlock(alloc, io, mp)) |block| {
-                defer alloc.free(block);
-                const with_mem = try std.fmt.allocPrint(alloc, "{s}\n\n{s}", .{ session.context.system_prompt, block });
+            const block: ?[]u8 = if (!cfg.memory_enabled)
+                null
+            else if (cfg.memory_scope_all and project_trusted) blk: {
+                // Dual scope: global + <cwd>/.ycode/memory/ (project
+                // sections render under "## Project memory").
+                var dual = memory_mod.DualPaths{ .global = mp.*, .project = memory_tool.projectPaths() };
+                break :blk memory_mod.contextBlockDual(alloc, io, &dual);
+            } else memory_mod.contextBlock(alloc, io, mp);
+            if (block) |b| {
+                defer alloc.free(b);
+                const with_mem = try std.fmt.allocPrint(alloc, "{s}\n\n{s}", .{ session.context.system_prompt, b });
                 session.setSystemPrompt(with_mem) catch {};
                 alloc.free(with_mem);
             }
