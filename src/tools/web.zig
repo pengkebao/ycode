@@ -120,6 +120,11 @@ pub fn httpGet(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
     if (request.connection) |conn| conn.closing = true;
     defer request.deinit();
     if (request.connection) |conn| guard.fd = conn.stream_reader.stream.socket.handle;
+    // std 0.17 request() only opens the connection; a bodiless GET must be
+    // sent explicitly, otherwise receiveHead waits on a server that never saw
+    // a request and the connection is closed with 0 bytes read
+    // (error.NoResponse / HttpConnectionClosing on every https target).
+    request.sendBodiless() catch return error.SendFailed;
 
     var response = request.receiveHead(&[_]u8{}) catch |err| {
         if (@import("../platform.zig").webDebugFrom(environ)) {
@@ -502,6 +507,10 @@ fn searchBrave(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
     if (request.connection) |conn| conn.closing = true;
     defer request.deinit();
     if (request.connection) |conn| guard.fd = conn.stream_reader.stream.socket.handle;
+    request.sendBodiless() catch {
+        setErr(e, "brave", "send failed");
+        return error.SendFailed;
+    };
     var response = request.receiveHead(&[_]u8{}) catch {
         setErr(e, "brave", "no response");
         return error.NoResponse;
@@ -787,9 +796,9 @@ fn executeFetchContent(_: *const Tool, args_json: []const u8, ctx: *tools.Execut
         if (m >= 500) max_chars = @min(@as(usize, @intFromFloat(m)), 100_000);
     }
 
-    // std TLS occasionally fails a fresh handshake (HttpConnectionClosing
-    // where curl succeeds on the same URL). One immediate retry turns the
-    // intermittent failure into a blip the user never sees.
+    // Transient network/TLS hiccups do happen on fresh handshakes. One
+    // immediate retry turns an intermittent failure into a blip the user
+    // never sees.
     const res = blk: {
         if (httpGet(ctx.alloc, ctx.io, ctx.environ, url, 2 * 1024 * 1024)) |r| break :blk r else |err1| {
             if (httpGet(ctx.alloc, ctx.io, ctx.environ, url, 2 * 1024 * 1024)) |r| break :blk r else |err2| {
