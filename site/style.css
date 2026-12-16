@@ -1,4 +1,4 @@
-/* zpi — palette lifted from src/ui/theme.zig "dark" (pi's theme), so the
+/* ycode — palette lifted from src/ui/theme.zig "dark" (pi's theme), so the
    site wears the product's own colours rather than an invented brand. */
 :root {
   --bg: #0f1113;
