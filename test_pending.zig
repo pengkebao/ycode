@@ -320,3 +320,60 @@ test "estimateTextTokens: ASCII stays bytes/4, CJK is NOT under-counted 2x" {
     defer alloc.free(mixed);
     try std.testing.expectEqual(@as(u64, 25) + c, compact.estimateTextTokens(mixed));
 }
+
+// Regression: `@` file menu in a directory with MORE than FILE_MENU_ROWS
+// (16) non-hidden entries. fillFileMenu used `menu_items.len` (64, grown
+// for the slash menu) as its cap while the row buffers hold 16 — entries
+// 16..63 were written past the stack arrays and smashed the caller's frame
+// (crash in nextKey with a FILE NAME as the fault address, e.g.
+// 0x2f7370756b636162 = "backups/").
+test "@file menu: >16 entries caps at FILE_MENU_ROWS without overflow" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const alloc = std.heap.page_allocator;
+    var model: config.Config.Model = .{
+        .provider = try alloc.dupe(u8, "test"),
+        .id = try alloc.dupe(u8, "test-id"),
+        .name = try alloc.dupe(u8, "test-model"),
+        .base_url = try alloc.dupe(u8, "http://localhost:8080/v1"),
+        .api_key = try alloc.dupe(u8, ""),
+        .api = try alloc.dupe(u8, "openai-completions"),
+    };
+    const provider = try aiprovider.buildFromModel(alloc, io, &model);
+    var registry = tools.Registry.init(alloc);
+    try tools.registerAll(&registry);
+    var session = try agent.Session.init(alloc, io, &model, &registry, provider, "test");
+    defer session.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [1024]u8 = undefined;
+    const cwd_len = try tmp.dir.realPath(io, &path_buf);
+    const cwd = path_buf[0..cwd_len];
+
+    // 40 visible entries — well past 16 and past what a 64-row cap would
+    // have "allowed" into the 16-row buffers.
+    var name_buf: [64]u8 = undefined;
+    for (0..40) |i| {
+        const n = try std.fmt.bufPrint(&name_buf, "entry_{d:0>2}", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = n, .data = "x" });
+    }
+
+    const cwd_dup = try alloc.dupe(u8, cwd);
+    defer alloc.free(cwd_dup);
+    var t = tui.TUI.init(io, alloc, &session, "test-model", "/tmp/sessions", cwd_dup, null, null, .empty, null, null);
+    defer t.deinit();
+    t.cwd_abs = cwd_dup;
+
+    t.fillFileMenu("", 0);
+    try std.testing.expectEqual(tui.TUI.MenuMode.files, t.menu_mode);
+    try std.testing.expectEqual(@as(usize, tui.TUI.FILE_MENU_ROWS), t.menu_len);
+    try std.testing.expect(t.menu_len <= t.file_names.len);
+    // Every row must point into the STATIC buffers (not a dead stack frame).
+    for (0..t.menu_len) |k| {
+        try std.testing.expect(t.menu_items[k].name.len > 0);
+        try std.testing.expect(t.menu_items[k].name.len < tui.TUI.FILE_NAME_MAX);
+        const inside = @intFromPtr(t.menu_items[k].name.ptr) >= @intFromPtr(&t.file_names) and
+            @intFromPtr(t.menu_items[k].name.ptr) < @intFromPtr(&t.file_names) + @sizeOf(@TypeOf(t.file_names));
+        try std.testing.expect(inside);
+    }
+}

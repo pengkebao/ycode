@@ -254,12 +254,19 @@ fn sanitizeAlloc(alloc: std.mem.Allocator, src: []const u8) ?[]u8 {
 }
 
 pub const TUI = struct {
+    /// Rows the @file menu can show / the per-row static buffers. Every
+    /// buffer below is sized from these so the fill loop and the storage
+    /// can never disagree (the menu_items cap is 64 and must not be used
+    /// here — see fillFileMenu).
+    pub const FILE_MENU_ROWS = 16;
+    pub const FILE_NAME_MAX = 160;
+    pub const FILE_PATH_MAX = 256;
     // ---- Completion menu types (G4) ----
     /// One completion-menu row. `value` is the completion text without the
     /// leading slash (pi item.value: label may differ, e.g. models show the
     /// id but complete to "provider/id"); empty = use `name`.
     const MenuEntry = struct { name: []const u8, desc: []const u8, model_idx: ?usize = null, value: []const u8 = "" };
-    const MenuMode = enum { hidden, commands, models, settings, files, sessions, tree, forksel, mcp, mcp_server, mcp_tools, mcp_exposure, trust, scoped, model_selector, thinking_selector, themes, login_select, login_key, logout_select, llama, ext_ui };
+    pub const MenuMode = enum { hidden, commands, models, settings, files, sessions, tree, forksel, mcp, mcp_server, mcp_tools, mcp_exposure, trust, scoped, model_selector, thinking_selector, themes, login_select, login_key, logout_select, llama, ext_ui };
 
     /// /llama sub-state (pi extensions/llama/ui.js LlamaView): the model list,
     /// a progress bar (load/unload/download), an unload confirm, or the
@@ -1097,11 +1104,11 @@ pub const TUI = struct {
     /// Storage for formatted settings descriptions (menu_items' desc points here).
     settings_desc_buf: [16][64]u8 = undefined,
     // ---- @file completion menu state ----
-    file_names: [16][160]u8 = undefined,
-    file_paths: [16][256]u8 = undefined,
-    file_path_lens: [16]usize = undefined,
+    file_names: [FILE_MENU_ROWS][FILE_NAME_MAX]u8 = undefined,
+    file_paths: [FILE_MENU_ROWS][FILE_PATH_MAX]u8 = undefined,
+    file_path_lens: [FILE_MENU_ROWS]usize = undefined,
     /// Byte offset of the '@' that opened the menu (per row).
-    file_at_col: [16]usize = undefined,
+    file_at_col: [FILE_MENU_ROWS]usize = undefined,
     /// The token last applied by completion: the file menu stays closed
     /// until the token changes again (pi dismisses on selection).
     at_suppress: ?[]u8 = null,
@@ -1406,7 +1413,7 @@ pub const TUI = struct {
     /// directory part, pi fuzzyFilter over the entry names (ranked, stable),
     /// top 16 into the static buffers. Directories render with a trailing
     /// '/' and complete with one (pi buildCompletionValue).
-    fn fillFileMenu(self: *TUI, query: []const u8, at_col: usize) void {
+    pub fn fillFileMenu(self: *TUI, query: []const u8, at_col: usize) void {
         self.menu_len = 0;
         self.menu_selected = 0;
         const cwd = self.cwd_abs;
@@ -1465,13 +1472,19 @@ pub const TUI = struct {
         var cap: usize = 0;
         const order: ?[]usize = fuzzy.fuzzyFilter(self.alloc, n, name_part, fctx, FCtx.get) catch null;
         defer if (order) |o| self.alloc.free(o);
-        var ordered_names: [16][160]u8 = undefined;
-        var ordered_paths: [16][256]u8 = undefined;
-        var ordered_lens: [16]usize = undefined;
-        var ordered_at: [16]usize = undefined;
+        var ordered_names: [FILE_MENU_ROWS][FILE_NAME_MAX]u8 = undefined;
+        var ordered_paths: [FILE_MENU_ROWS][FILE_PATH_MAX]u8 = undefined;
+        var ordered_lens: [FILE_MENU_ROWS]usize = undefined;
+        var ordered_at: [FILE_MENU_ROWS]usize = undefined;
         if (order) |o| {
             for (o) |i| {
-                if (cap >= self.menu_items.len) break;
+                // Cap by the ROW buffers (file_names / ordered_names are 16
+                // rows), NOT menu_items.len — that grew to 64 for the slash
+                // menu and let this loop write past ordered_names[16..63]
+                // (stack smash: the overwritten frame crashed in nextKey
+                // with a file name as the fault address whenever the cwd
+                // held more than 16 non-hidden entries).
+                if (cap >= ordered_names.len) break;
                 const nm = names[i][0..@min(names[i].len, ordered_names[cap].len)];
                 @memcpy(ordered_names[cap][0..nm.len], nm);
                 const full = std.fmt.allocPrint(self.alloc, "{s}{s}", .{ dir_part, nm }) catch continue;
