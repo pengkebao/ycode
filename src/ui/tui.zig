@@ -6843,6 +6843,15 @@ pub const TUI = struct {
             self.writeRaw("\x1b[?1049h"); // enter alt-screen
             self.writeRaw(ansi.HIDE_CURSOR);
             self.writeRaw("\x1b[2J\x1b[H"); // clear
+            // The alt screen starts BLANK: no previous frame matches it.
+            // Without this, the next diff diffs against the pre-alt buffer
+            // and only paints rows that "changed" — content that was on the
+            // wiped screen (e.g. the startup trust prompt) never repaints
+            // and the user stares at a half-empty screen until a keypress.
+            for (self.prev_lines.items) |l| self.alloc.free(l);
+            self.prev_lines.clearRetainingCapacity();
+            self.prev_transcript_h = 0;
+            self.rendered_scroll_top = null;
         }
         // Enable mouse tracking (SGR). pi: ENABLE_ALL_MOTION_MOUSE for the
         // hover-revealed scrollbar and cursor; multiplexers lag on every
@@ -13826,6 +13835,15 @@ pub const TUI = struct {
         // documentContainer); the model is shown in the footer like pi.
 
         self.redraw();
+
+        // main calls beginTrustPrompt() BEFORE run() (trust gate runs ahead
+        // of the session picker), so its frame went to the PRE-alt-screen
+        // buffer — setupTerminal's \x1b[?1049h + 2J erased it. On a size
+        // change the next diff has no base and only the welcome header gets
+        // painted back: the panel sat invisible until a keypress/resize
+        // forced a repaint ("blank screen until arrow keys" report).
+        // Repaint now, on the real screen with real dimensions.
+        if (self.trust_prompt != null) self.redraw();
 
         // pi --resume (cli/session-picker.js selectSession): the session
         // picker opens after the trust gate resolves. With no trust ask
