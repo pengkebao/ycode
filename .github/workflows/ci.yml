@@ -5,7 +5,7 @@
 #              ubuntu-latest and uploads the binaries as artifacts.
 #   test       runs every `zig build test:*` suite natively (macos-latest).
 #   windows    builds x86_64-windows natively on windows-latest and smoke-runs
-#              zpi.exe (--version / --list-models) — the runtime validation the
+#              ycode.exe (--version / --list-models) — the runtime validation the
 #              cross-builds can't provide (PLAN Phase 3).
 #   release    on tag push: full tools/release.sh tree + GitHub Release upload.
 name: ci
@@ -78,7 +78,7 @@ jobs:
         run: zig build
       - name: Test suites
         run: |
-          for t in js codemode codemode-tool extension keybindings llama models mcp shell; do
+          for t in keybindings llama models mcp shell cache-warming cache-warmer retry-policy permissions subagents goal todo-parallel prompt memory checkpoints sse web; do
             echo "==> test:$t"
             zig build test:$t
           done
@@ -94,7 +94,7 @@ jobs:
           curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-windows-${ZIG_VERSION}.zip" \
             -o "$HOME/zig.zip"
           mkdir -p "$HOME/zig"
-          unzip -q "$HOME/zig.zip" -d "$HOME/zig"
+          powershell -NoProfile -Command "Expand-Archive -Force '$HOME/zig.zip' '$HOME/zig'"
           # Windows zip extracts to zig-x86_64-windows-<ver>/zig.exe
           echo "$HOME/zig/zig-x86_64-windows-${ZIG_VERSION}" >> "$GITHUB_PATH"
       - name: Build (native x86_64-windows)
@@ -103,8 +103,8 @@ jobs:
       - name: Smoke run
         shell: bash
         run: |
-          ./zig-out/bin/zpi.exe --version
-          ./zig-out/bin/zpi.exe --list-models | head -5
+          ./zig-out/bin/ycode.exe --version
+          ./zig-out/bin/ycode.exe --list-models | head -5
 
   release:
     name: release
