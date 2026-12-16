@@ -20,7 +20,6 @@
     <a href="#why">为什么</a>
     <a href="#features">特性</a>
     <a href="#gui">Web 模式</a>
-    <a href="#pi">与 pi</a>
     <a href="https://github.com/pengkebao/ycode">GitHub</a>
   </nav>
 </header>
@@ -68,11 +67,11 @@ Press ctrl+o to show full startup help and loaded resources.
       <p>没有 JIT 预热、没有插件加载。打开终端到出现输入框，是毫秒之间的事。</p>
     </div>
     <div>
-      <h3>和 pi 一模一样</h3>
-      <p>读同一个 <code>~/.ycode/</code>：模型配置、API key、会话记录、主题、skills、MCP 服务器全部共用。浏览器和终端可以同时操作同一个会话（pid 级锁防双写）。</p>
+      <h3>终端 + 浏览器双形态</h3>
+      <p>同一份 <code>~/.ycode/</code> 配置：模型、key、会话、主题、skills 全在本地。终端 TUI 和浏览器 GUI 可以同时操作同一个会话（pid 级锁防双写）。</p>
     </div>
   </div>
-  <p class="why-note">不是为了替代 pi，是为了给你多一个选择：当你不想装 Node，或者想要一个能塞进 Docker 镜像的 agent，YCODE 在那里。</p>
+  <p class="why-note">一个可执行文件，从服务器到容器到树莓派——装完就能干活的编码智能体。</p>
 </section>
 
 <section id="features" class="section">
@@ -96,11 +95,11 @@ Press ctrl+o to show full startup help and loaded resources.
     </div>
     <div class="feat">
       <h3>会话与恢复</h3>
-      <p>jsonl 持久化（pi 同格式），<code>-c</code> 继续上次会话。上下文压缩、成本与缓存命中率实时显示，网络断开自动重试。</p>
+      <p>jsonl 持久化，<code>-c</code> 继续上次会话。上下文压缩、成本与缓存命中率实时显示，网络断开自动重试。</p>
     </div>
     <div class="feat">
       <h3>扩展生态</h3>
-      <p>MCP 客户端（stdio + HTTP + OAuth）、pi 同款 Skills 与 SKILL.md、提示模板、hooks.json 事件钩子。</p>
+      <p>MCP 客户端（stdio + HTTP + OAuth）、Skills（SKILL.md）、提示模板、hooks.json 事件钩子。</p>
     </div>
     <div class="feat">
       <h3>记忆与子代理</h3>
@@ -158,17 +157,17 @@ Press ctrl+o to show full startup help and loaded resources.
 </section>
 
 <section id="pi" class="section">
-  <h2>与 pi 的兼容性</h2>
-  <p>YCODE 以 pi 1.7.0 为基准做行为级对齐——不是“兼容”，是“一样”。下表是实测结果。</p>
+  <h2>命令速览</h2>
+  <p>终端优先的设计：命令行参数、斜杠命令、快捷键三层操作面，全部本地生效。</p>
   <table class="compat">
-    <thead><tr><th>层面</th><th>状态</th><th>说明</th></tr></thead>
+    <thead><tr><th>层面</th><th>示例</th><th>说明</th></tr></thead>
     <tbody>
-      <tr><td>配置目录</td><td class="ok">自管</td><td><code>~/.ycode/</code>：models.json、auth.json、settings.json、skills、themes、sessions、memory、agents</td></tr>
-      <tr><td>命令行参数</td><td class="ok">一致</td><td><code>-p</code> <code>-c</code> <code>-r</code> <code>-m</code> <code>--thinking</code> <code>--mode json|rpc</code> <code>--no-tools</code> …</td></tr>
-      <tr><td>斜杠命令</td><td class="ok">一致</td><td><code>/login</code> <code>/model</code> <code>/compact</code> <code>/resume</code> <code>/fork</code> <code>/export</code> <code>/settings</code> <code>/themes</code> …</td></tr>
-      <tr><td>快捷键</td><td class="ok">一致</td><td>ctrl+c / ctrl+d / esc / alt+enter / ctrl+o / ctrl+v …</td></tr>
-      <tr><td>会话格式</td><td class="ok">jsonl</td><td><code>ycode -c</code> 继续会话，模型上下文与界面双恢复</td></tr>
-      <tr><td>主题 / Skills</td><td class="ok">内置</td><td>同一套 JSON 主题引擎、同一套 SKILL.md 发现机制</td></tr>
+      <tr><td>配置</td><td class="ok">本地目录</td><td><code>~/.ycode/</code>：models.json、auth.json、settings.json、skills、themes、sessions、memory、agents</td></tr>
+      <tr><td>命令行参数</td><td class="ok">完整</td><td><code>-p</code> <code>-c</code> <code>-r</code> <code>-m</code> <code>--thinking</code> <code>--mode json|rpc</code> <code>--no-tools</code> …</td></tr>
+      <tr><td>斜杠命令</td><td class="ok">内置</td><td><code>/login</code> <code>/model</code> <code>/compact</code> <code>/resume</code> <code>/fork</code> <code>/export</code> <code>/settings</code> <code>/themes</code> <code>/goal</code> <code>/plan</code> <code>/rewind</code> …</td></tr>
+      <tr><td>快捷键</td><td class="ok">内置</td><td>ctrl+c / ctrl+d / esc / alt+enter / ctrl+o / ctrl+v …</td></tr>
+      <tr><td>会话</td><td class="ok">jsonl</td><td><code>ycode -c</code> 继续会话，模型上下文与界面双恢复</td></tr>
+      <tr><td>主题 / Skills</td><td class="ok">内置</td><td>JSON 主题引擎、SKILL.md 发现机制</td></tr>
     </tbody>
   </table>
 </section>
@@ -222,8 +221,7 @@ Press ctrl+o to show full startup help and loaded resources.
   <h2>文档</h2>
   <ul>
     <li><a href="https://github.com/pengkebao/ycode/blob/main/README.md">README</a>——完整特性、配置、快捷键、斜杠命令、架构</li>
-    <li><a href="https://github.com/pengkebao/ycode/blob/main/PLAN.md">PLAN.md</a>——与 pi 逐项对齐的实现状态和设计决策</li>
-    <li>YCODE 起源于 pi 的行为级对齐，自 v0.3.0 起独立品牌化——感谢 pi 项目的先行探索</li>
+    <li><a href="https://github.com/pengkebao/ycode/blob/main/PLAN.md">PLAN.md</a>——实现状态和设计决策</li>
   </ul>
 </section>
 
