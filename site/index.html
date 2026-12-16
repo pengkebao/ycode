@@ -187,6 +187,16 @@ Press ctrl+o to show full startup help and loaded resources.
     </div>
   </div>
 
+  <h3>离线安装：二进制自带 <code>--install</code></h3>
+  <p>二进制本身就是安装器。从下方手动下载（或从任何地方拿到）一个 YCODE 可执行文件，直接运行：</p>
+  <div class="install-cmd"><code>./ycode-macos-arm64 --install</code><button class="copy" data-copy="./ycode-macos-arm64 --install">复制</button></div>
+  <ul class="install-notes">
+    <li>把自己拷贝到 <code>~/.local/bin/ycode</code>（Windows：<code>%LOCALAPPDATA%\ycode\ycode.exe</code>），已存在则对比版本、更新或跳过</li>
+    <li><code>YCODE_INSTALL_DIR</code> 环境变量可改安装目的地</li>
+    <li>全程离线、不联网；装完即删下载的临时文件，随装随用</li>
+    <li>已安装后升级：<code>ycode --update</code>（联网拉最新版，主站失败自动切 GitHub Releases）</li>
+  </ul>
+
   <h3 id="download">手动下载</h3>
   <table class="dl" id="dl-table">
     <thead><tr><th>平台</th><th>文件</th><th class="num">大小</th><th></th></tr></thead>

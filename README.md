@@ -86,6 +86,21 @@ irm https://ycode.yumakeji.cn/install.ps1 | iex              # Windows PowerShel
 
 主源 `ycode.yumakeji.cn`，不可达时自动切 GitHub Releases 镜像。手动下载与校验和见 [ycode.yumakeji.cn](https://ycode.yumakeji.cn/)。环境变量：`YCODE_VERSION=0.1.0` 指定版本、`YCODE_VARIANT=musl` 用 Linux musl 版、`YCODE_INSTALL_DIR=…` 改安装目录。
 
+**离线安装**——二进制本身就是安装器。从官网/GitHub Releases（或任何渠道）拿到一个 YCODE 可执行文件后：
+
+```bash
+./ycode-macos-arm64 --install        # macOS / Linux（Windows：ycode.exe --install）
+```
+
+把自己拷贝到 `~/.local/bin/ycode`（Windows：`%LOCALAPPDATA%\ycode\ycode.exe`）；目的地已存在则对比版本，相同跳过、更旧直接替换。全程离线，`YCODE_INSTALL_DIR` 可改目的地。
+
+**升级**——已安装后联网拉新版本：
+
+```bash
+ycode --update            # 最新版；主站失败自动切 GitHub Releases
+ycode --update v0.4.2     # 指定版本
+```
+
 **从源码构建**（Zig 0.17.0，无其它依赖）：
 
 ```bash

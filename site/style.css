@@ -199,3 +199,7 @@ footer .company a { color: var(--border); }
   .install-cmd code { white-space: normal; word-break: break-all; }
   .compat td:nth-child(3) { min-width: 40vw; }
 }
+
+.install-notes { font-size: 0.85rem; color: var(--muted); margin: 0.6rem 0 2.5rem; padding-left: 1.1rem; }
+.install-notes li { margin: 0.25rem 0; }
+.install-notes code { color: var(--accent); font-size: 0.85em; }
