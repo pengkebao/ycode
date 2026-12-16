@@ -46,6 +46,15 @@
         document.querySelectorAll('#dl-table a[href^="dl/latest/"]').forEach(function (a) {
           a.href = a.href.replace('dl/latest/', 'dl/' + pin + '/');
         });
+        // Keep the demo's banner on the released version (the static script
+        // seed lags behind releases; noscript keeps the real one).
+        window.__ycodeDemoVersion = pin;
+        var first = document.querySelector('#demo-body .g');
+        if (first && /^YCODE\s+v/.test(first.textContent)) {
+          var updated = 'YCODE  v' + pin + '\n';
+          first.textContent = updated;
+          first.dataset.full = updated;
+        }
       })
       .catch(function () { /* offline / file:// — leave "—" */ });
   }
@@ -60,7 +69,7 @@
   // reply, status line, footer. Classes match style.css (.u .a .t .o .g .k).
   var COLS = 86;
   var script = [
-    { t: 0,    s: 'YCODE  v0.2.0\n', c: 'g' },
+    { t: 0,    s: 'YCODE  v0.4.1\n', c: 'g' },
     { t: 0,    s: 'esc interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more\n\n', c: 'k' },
 
     // pi's user block: no border — a blank row, the text rows, a blank
