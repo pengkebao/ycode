@@ -3031,7 +3031,7 @@ pub const Session = struct {
 
             // Todo persistence (pi-code parity): a todo tool call may have
             // mutated the list; flush the snapshot as one session entry.
-            if (todo_tool.persistIfDirty(self.alloc, self.store)) |json| {
+            if (todo_tool.persistIfDirty(self.alloc, self.io)) |json| {
                 if (self.store) |st| st.appendCustomEntry("todo", json) catch {};
                 self.alloc.free(json);
             }

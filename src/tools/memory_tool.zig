@@ -31,6 +31,11 @@ var g_alloc: ?std.mem.Allocator = null;
 var g_project: ?memory.Paths = null;
 var g_enabled: bool = true;
 var g_project_scope: bool = false;
+/// Guards the file-level read-modify-write mutations (write/forget/done)
+/// and the install-time state: the parallel tool executor runs non-first
+/// tool calls on worker threads, and one message can carry several memory
+/// calls — unlocked appendFile pairs would interleave and drop lines.
+var g_mut_mutex: std.Io.Mutex = .init;
 
 /// Called from main.zig once the config (agent dir) is known. `rebuild` is
 /// agent.setSystemPromptMemory (a closure over the Session without this
@@ -92,6 +97,8 @@ pub fn installSettings(
     project_scope: bool,
     project_dir: ?[]const u8,
 ) void {
+    g_mut_mutex.lockUncancelable(io);
+    defer g_mut_mutex.unlock(io);
     g_enabled = enabled;
     g_project_scope = project_scope;
     if (g_project) |*p| {
@@ -157,6 +164,8 @@ fn execute(t: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionCon
     if (std.ascii.eqlIgnoreCase(action, "write")) {
         const text = tools.getStr(parsed.value, "text") orelse
             return errMsg(ctx.alloc, "error: write needs \"text\"");
+        g_mut_mutex.lockUncancelable(io);
+        defer g_mut_mutex.unlock(io);
         const target_s = tools.getStr(parsed.value, "target") orelse "long_term";
         const target = memory.parseTarget(target_s) orelse
             return errMsg(ctx.alloc, "error: target must be long_term|daily|scratchpad");
@@ -199,6 +208,8 @@ fn execute(t: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionCon
     if (std.ascii.eqlIgnoreCase(action, "forget")) {
         const needle = tools.getStr(parsed.value, "needle") orelse
             return errMsg(ctx.alloc, "error: forget needs \"needle\"");
+        g_mut_mutex.lockUncancelable(io);
+        defer g_mut_mutex.unlock(io);
         const target = if (tools.getStr(parsed.value, "target")) |ts|
             (memory.parseTarget(ts) orelse .long_term)
         else
@@ -214,6 +225,8 @@ fn execute(t: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionCon
     }
     if (std.ascii.eqlIgnoreCase(action, "done")) {
         const index: usize = if (tools.getFloat(parsed.value, "index")) |f| @intFromFloat(@max(1, f)) else 0;
+        g_mut_mutex.lockUncancelable(io);
+        defer g_mut_mutex.unlock(io);
         _ = memory.scratchpadDone(io, scope_paths, index) catch |e| {
             return fmtErr(ctx.alloc, "done failed (bad index?)", e);
         };

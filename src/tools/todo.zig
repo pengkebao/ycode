@@ -224,7 +224,15 @@ fn appendJsonString(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), 
 
 var g_list: ?TodoList = null;
 var g_list_for_alloc: usize = 0; // alloc.ptr identity (allocators have no ==)
+// Guards g_list AND every TodoList mutation: the parallel tool executor
+// runs non-first tool calls on worker threads, and one assistant message
+// can carry several todo calls — unlocked add() raced two appends on the
+// same ArrayList (realloc while the other thread rendered/freed the old
+// buffer) and corrupted the heap (crash: spinner malloc hitting a smashed
+// freelist; symptom: "0. [ ]" empty rows in the rendered list).
+var g_list_mutex: std.Io.Mutex = .init;
 
+/// Caller must hold g_list_mutex.
 fn listInstance(alloc: std.mem.Allocator) *TodoList {
     const key = @intFromPtr(alloc.ptr);
     if (g_list == null or g_list_for_alloc != key) {
@@ -239,17 +247,11 @@ fn listInstance(alloc: std.mem.Allocator) *TodoList {
 }
 
 /// Rehydrate the list from a persisted snapshot (resume/replay path).
-pub fn restoreFromJson(alloc: std.mem.Allocator, json: []const u8) void {
-    const inst = listInstance(alloc);
-    var restored = TodoList.fromJson(alloc, json) catch return;
-    inst.deinit();
-    g_list = restored;
-    _ = &restored;
-}
-
 /// The current snapshot (for the caller to persist) or null when unchanged.
-pub fn takeSnapshotIfDirty(alloc: std.mem.Allocator) ?[]u8 {
+pub fn takeSnapshotIfDirty(alloc: std.mem.Allocator, io: std.Io) ?[]u8 {
     const inst = listInstance(alloc);
+    g_list_mutex.lockUncancelable(io);
+    defer g_list_mutex.unlock(io);
     if (!inst.dirty) return null;
     inst.dirty = false;
     return inst.toJson(alloc) catch null;
@@ -257,9 +259,8 @@ pub fn takeSnapshotIfDirty(alloc: std.mem.Allocator) ?[]u8 {
 
 /// Agent helper: flush the snapshot into the session store as a todo entry
 /// (null-safe on both ends). Returns the JSON when persisted (caller frees).
-pub fn persistIfDirty(alloc: std.mem.Allocator, store: ?*anyopaque) ?[]u8 {
-    _ = store;
-    const json = takeSnapshotIfDirty(alloc) orelse return null;
+pub fn persistIfDirty(alloc: std.mem.Allocator, io: std.Io) ?[]u8 {
+    const json = takeSnapshotIfDirty(alloc, io) orelse return null;
     return json;
 }
 
@@ -274,7 +275,8 @@ fn okResult(alloc: std.mem.Allocator, list: *TodoList) tools.ToolResult {
     return .{ .content = text, .is_error = false };
 }
 
-fn executeTodo(_: *const Tool, args_json: []const u8, ctx: *tools.ExecutionContext) tools.ToolResult {
+/// Public for the concurrency regression test (test_todo_parallel.zig).
+pub fn executeTodo(_: *const Tool, args_json: []const u8, ctx: *tools.ExecutionContext) tools.ToolResult {
     var parsed_args = tools.parseArgs(args_json, ctx.alloc) orelse
         return tools.err(ctx.alloc, "error: invalid JSON");
     defer parsed_args.deinit();
@@ -283,6 +285,12 @@ fn executeTodo(_: *const Tool, args_json: []const u8, ctx: *tools.ExecutionConte
         return tools.err(ctx.alloc, "error: missing action");
 
     const list = listInstance(ctx.alloc);
+    // One lock over the whole action: every branch reads AND mutates the
+    // list (add renders the new state, list renders at all). The parallel
+    // tool executor runs non-first calls on worker threads — one assistant
+    // message can carry several todo calls.
+    g_list_mutex.lockUncancelable(ctx.io);
+    defer g_list_mutex.unlock(ctx.io);
 
     if (std.mem.eql(u8, action, "add")) {
         const text = tools.getStr(obj, "text") orelse
