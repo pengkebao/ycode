@@ -248,6 +248,14 @@ pub fn build(b: *std.Build) void {
     const test_goal_step = b.step("test:goal", "Run the goal loop tests");
     test_goal_step.dependOn(&b.addRunArtifact(goal_tests).step);
 
+    // todo concurrency: parallel executeTodo vs the process-wide list.
+    const todo_par_tests = b.addTest(.{
+        .name = "todo-parallel",
+        .root_module = b.createModule(.{ .root_source_file = b.path("test_todo_parallel.zig"), .target = target }),
+    });
+    const test_todo_par_step = b.step("test:todo-parallel", "Run the todo concurrency tests");
+    test_todo_par_step.dependOn(&b.addRunArtifact(todo_par_tests).step);
+
     // system prompt: sections + context files + SYSTEM.md/APPEND_SYSTEM.md
     // discovery (project-first, trust-gated, global fallback).
     const prompt_tests = b.addTest(.{
