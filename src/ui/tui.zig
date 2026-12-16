@@ -248,8 +248,7 @@ pub const MousePoint = struct { col: usize, row: usize };
 fn sanitizeAlloc(alloc: std.mem.Allocator, src: []const u8) ?[]u8 {
     var sbuf: std.ArrayListUnmanaged(u8) = .empty;
     defer sbuf.deinit(alloc);
-    if (sanitize.appendSanitized(alloc, &sbuf, src)) |_| {}
-    else |_| return null;
+    if (sanitize.appendSanitized(alloc, &sbuf, src)) |_| {} else |_| return null;
     return sbuf.toOwnedSlice(alloc) catch null;
 }
 
@@ -3322,7 +3321,7 @@ pub const TUI = struct {
             if (quant) |q| {
                 break :blk std.fmt.allocPrint(self.alloc, "{s}:{s}", .{ id, q }) catch return;
             }
-            break :blk std.fmt.allocPrint(self.alloc, "{s}", .{ id }) catch return;
+            break :blk std.fmt.allocPrint(self.alloc, "{s}", .{id}) catch return;
         };
         self.startLlamaOpId(.download, model);
     }
@@ -3620,7 +3619,6 @@ pub const TUI = struct {
             .download_gated => 8, // blank/title/msg/blank/continue/back/hint
         };
     }
-
 
     /// Render the /llama modal into the frame (pi LlamaView.render).
     fn renderLlamaView(self: *TUI, frame: *std.ArrayListUnmanaged([]u8)) void {
@@ -4121,7 +4119,7 @@ pub const TUI = struct {
                 }
             }
         }
-        self.redrawLocked();
+        self.redraw();
     }
 
     /// True when the editor holds non-whitespace text (pi
@@ -4136,7 +4134,7 @@ pub const TUI = struct {
     fn closeSettingsSubmenu(self: *TUI) void {
         self.settings_sub = null;
         self.settingsRefilter();
-        self.redrawLocked();
+        self.redraw();
     }
 
     /// Cycle a sub-menu row's value (true/false) and persist.
@@ -4178,7 +4176,6 @@ pub const TUI = struct {
         if (self.session.model != m) return;
         self.session.thinking_level = m.thinking_level_override orelse m.thinking_level;
     }
-
     /// pi SettingsList: label contains the query (case-insensitive).
     fn settingsRefilter(self: *TUI) void {
         const query_raw = self.editor.getText() catch "";
@@ -6983,22 +6980,22 @@ pub const TUI = struct {
         while (pollInput(&buf, 20) != 0) {}
     }
 
-// Q3D: pull a string field out of a parsed JSON object value.
-fn extUiStrField(v: std.json.Value, name: []const u8) ?[]const u8 {
-    if (v == .object) {
-        const obj = v.object;
-        if (obj.get(name)) |val| return extUiStr(val);
+    // Q3D: pull a string field out of a parsed JSON object value.
+    fn extUiStrField(v: std.json.Value, name: []const u8) ?[]const u8 {
+        if (v == .object) {
+            const obj = v.object;
+            if (obj.get(name)) |val| return extUiStr(val);
+        }
+        return null;
     }
-    return null;
-}
 
-// Q3D: extract a string from a JSON value (null for non-strings).
-fn extUiStr(v: std.json.Value) ?[]const u8 {
-    return switch (v) {
-        .string => |s| s,
-        else => null,
-    };
-}
+    // Q3D: extract a string from a JSON value (null for non-strings).
+    fn extUiStr(v: std.json.Value) ?[]const u8 {
+        return switch (v) {
+            .string => |s| s,
+            else => null,
+        };
+    }
 
     /// Watcher read: on POSIX the fd-0 termios is VMIN=0/VTIME=1 (100 ms)
     /// for the duration of watchMain, so a plain read times out; on Windows
@@ -11084,16 +11081,14 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
             // six block rows; the version rides on the first row's right.
             // Windows Terminal renders ▀▄█ fine; legacy conhost degrades ▀ to
             // a plain block — still readable as the mark.
-            const first = std.fmt.allocPrint(self.alloc,
-                "{s}       ███▄▄\x1b[0m {s}\n", .{ LOGO_CORAL, version_line }) catch return null;
+            const first = std.fmt.allocPrint(self.alloc, "{s}       ███▄▄\x1b[0m {s}\n", .{ LOGO_CORAL, version_line }) catch return null;
             defer self.alloc.free(first);
             w.appendSlice(self.alloc, first) catch return null;
-            w.appendSlice(self.alloc,
-                LOGO_CORAL ++ "     ██▄▄▄ ▀█▄\x1b[0m\n" ++
-                    LOGO_CORAL ++ "  ▄▄█▀  ▀██  ██\x1b[0m\n" ++
-                    LOGO_CORAL ++ "██▀▀      ██ ██\x1b[0m\n" ++
-                    LOGO_BLUE ++ "▄▄▄▄▄▄    ▄▄ ▄▄\x1b[0m\n" ++
-                    LOGO_BLUE ++ "     ██   ██ ██\x1b[0m\n") catch return null;
+            w.appendSlice(self.alloc, LOGO_CORAL ++ "     ██▄▄▄ ▀█▄\x1b[0m\n" ++
+                LOGO_CORAL ++ "  ▄▄█▀  ▀██  ██\x1b[0m\n" ++
+                LOGO_CORAL ++ "██▀▀      ██ ██\x1b[0m\n" ++
+                LOGO_BLUE ++ "▄▄▄▄▄▄    ▄▄ ▄▄\x1b[0m\n" ++
+                LOGO_BLUE ++ "     ██   ██ ██\x1b[0m\n") catch return null;
         }
         // pi quietStartup (Settings "Quiet startup"): true hides the hint
         // lines AND the Model scope / resource lists (logo only); "header"
@@ -11505,7 +11500,7 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
             try tool_snippets.append(.{ .name = t.name, .snippet = t.description });
         }
         const cur_model = self.session.modelSnapshot().model;
-        const new_prompt = try sp.buildFromSnippets(self.alloc, self.io, tool_snippets.items, self.cwd_abs, cfg.base_dir, self.append_system_prompt, self.system_prompt_override, block, .{ .name = cur_model.name, .id = cur_model.id, .provider = cur_model.provider } );
+        const new_prompt = try sp.buildFromSnippets(self.alloc, self.io, tool_snippets.items, self.cwd_abs, cfg.base_dir, self.append_system_prompt, self.system_prompt_override, block, .{ .name = cur_model.name, .id = cur_model.id, .provider = cur_model.provider });
         try self.session.setSystemPrompt(new_prompt);
         self.alloc.free(new_prompt);
         var visible: usize = 0;
@@ -12326,7 +12321,6 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
         }
         self.transcript_gen += 1;
     }
-
 
     /// Append a tool entry's image rows to a rendered block (pi Image
     /// component: the encoded line occupies `image_rows` visual rows, so it is
@@ -13499,7 +13493,6 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
             self.redraw();
             return false;
         }
-
 
         // pi: an unrecognized slash command is sent as a normal message
         // (the clipboard paste flow inserts /tmp paths that start with "/").
@@ -14901,10 +14894,12 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
                     self.redraw();
                     continue;
                 } else if (self.bindings.matches(key, .menu_confirm) or key == .space) {
-                    self.render_mutex.lock(self.io) catch continue;
-                    defer self.render_mutex.unlock(self.io);
+                    // No outer lock: projSettingsCycle → note() →
+                    // addBlockWithSrc takes render_mutex itself (the mutex is
+                    // NOT reentrant — an outer lock here deadlocked the main
+                    // loop on the first Enter). redraw() locks internally.
                     self.projSettingsCycle(self.menu_selected);
-                    self.redrawLocked();
+                    self.redraw();
                     continue;
                 }
                 continue; // swallow everything else
@@ -14925,26 +14920,31 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
                 } else if (self.bindings.matches(key, .menu_close)) {
                     // Esc: a sub-menu goes back one level (pi submenu
                     // onCancel → done), the top level closes the selector.
-                    self.render_mutex.lock(self.io) catch continue;
-                    defer self.render_mutex.unlock(self.io);
+                    // No outer lock: closeSettingsSubmenu → settingsRefilter
+                    // → editor.getText stays lock-free, and the follow-up
+                    // redraw() takes render_mutex itself (non-reentrant —
+                    // an outer lock here deadlocked the menu, 88c2ca1 reg).
                     if (self.settings_sub != null) {
                         self.closeSettingsSubmenu();
                     } else {
                         self.menu_mode = .hidden;
                         self.editor.clear() catch {};
-                        self.redrawLocked();
+                        self.redraw();
                     }
                     continue;
                 } else if (self.bindings.matches(key, .menu_confirm) or key == .space) {
                     // pi applies silently — the row's value already shows it.
                     // Enter/Space: cycle the value, or open a sub-menu.
-                    self.render_mutex.lock(self.io) catch continue;
-                    defer self.render_mutex.unlock(self.io);
+                    // No outer lock (non-reentrant mutex): the callees below
+                    // (note → addBlockWithSrc, repaintImagesLocked,
+                    // persistSettings) take render_mutex themselves; the
+                    // historical menuActivate path (line ~1952) always ran
+                    // them unlocked. Same main-loop deadlock as proj_settings.
                     if (self.settings_visible > 0) {
                         const idx = self.settings_filtered[self.settings_sel];
                         if (self.settings_sub != null) {
                             _ = self.settingsSubApplyNext(idx);
-                            self.redrawLocked();
+                            self.redraw();
                         } else {
                             const def = SETTING_DEFS[idx];
                             switch (def.kind) {
@@ -14953,7 +14953,7 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
                                     if (!self.settingsApplyNext(def)) {
                                         self.note("{s}: not implemented yet", .{def.label});
                                     }
-                                    self.redrawLocked();
+                                    self.redraw();
                                 },
                             }
                         }
