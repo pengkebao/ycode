@@ -95,7 +95,7 @@ jobs:
             -o "$HOME/zig.zip"
           mkdir -p "$HOME/zig"
           ZIPOW=$(cygpath -w "$HOME/zig.zip"); ZIGPOW=$(cygpath -w "$HOME/zig")
-          powershell -NoProfile -Command "Expand-Archive -Force '$env:ZIPOW' '$env:ZIGPOW'"
+          powershell -NoProfile -Command "Expand-Archive -Force '$ZIPOW' '$ZIGPOW'"
           # Windows zip extracts to zig-x86_64-windows-<ver>/zig.exe
           echo "$HOME/zig/zig-x86_64-windows-${ZIG_VERSION}" >> "$GITHUB_PATH"
       - name: Build (native x86_64-windows)
