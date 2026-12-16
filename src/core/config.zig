@@ -309,6 +309,10 @@ pub const Config = struct {
     /// Snapshot the web tool reads (kept in sync by syncWebSettings).
     web_settings: WebSettingsSnapshot = .{},
 
+    /// settings.json "contextFiles" (default true): false skips the
+    /// AGENTS.override.md / AGENTS.md / CLAUDE.md injection — the settings
+    /// twin of the --no-context-files CLI flag (which wins when set).
+    context_files_enabled: bool = true,
     /// settings.json "memory": { enabled, scope }. The memory tool is always
     /// registered; `enabled=false` makes every action reject with a
     /// "disabled in settings" note AND suppresses the <memory> system block
@@ -945,6 +949,9 @@ pub const Config = struct {
                 }
                 self.syncWebSettings();
             }
+        }
+        if (root.get("contextFiles")) |v| {
+            if (v == .bool) self.context_files_enabled = v.bool;
         }
         // memory: { enabled (default true), scope: "global"|"project" }.
         // Project settings override the global ones (applySettingsValue is

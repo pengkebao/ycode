@@ -5092,22 +5092,55 @@ pub const TUI = struct {
             self.th_names[count] = buf.items[start .. buf.items.len - 1];
             count += 1;
         }
-        // Custom themes: enumerate the themes dir (base_dir/themes).
-        if (self.cfg) |cfg| {
-            const themes_dir = std.fmt.allocPrint(self.alloc, "{s}/themes", .{cfg.base_dir}) catch return;
-            defer self.alloc.free(themes_dir);
-            const customs = theme.listCustomThemes(self.alloc, self.io, themes_dir) catch &[_][]u8{};
-            defer {
-                for (customs) |n| self.alloc.free(n);
-                self.alloc.free(customs);
+        // Custom themes: project dir first (shadow), then the global dir;
+        // names already listed (builtin or project) are skipped.
+        {
+            var seen_names: [32][64]u8 = undefined;
+            var seen_lens: [32]usize = undefined;
+            var seen_n: usize = 0;
+            for (self.th_names[0..count]) |nm| {
+                if (seen_n >= 32 or nm.len >= 64) continue;
+                @memcpy(seen_names[seen_n][0..nm.len], nm);
+                seen_lens[seen_n] = nm.len;
+                seen_n += 1;
             }
-            for (customs) |n| {
-                if (count >= 16) break;
-                const start = buf.items.len;
-                buf.appendSlice(n) catch break;
-                buf.append(0) catch break;
-                self.th_names[count] = buf.items[start .. buf.items.len - 1];
-                count += 1;
+            var pbuf: [512]u8 = undefined;
+            var gbuf: [512]u8 = undefined;
+            const dirs = [_]?[]const u8{
+                if (self.projectThemesDir(&pbuf)) |d| d else null,
+                if (self.cfg) |cfg|
+                    (std.fmt.bufPrint(&gbuf, "{s}/themes", .{cfg.base_dir}) catch null)
+                else
+                    null,
+            };
+            for (dirs) |maybe_dir| {
+                const dir = maybe_dir orelse continue;
+                const customs = theme.listCustomThemes(self.alloc, self.io, dir) catch &[_][]u8{};
+                defer {
+                    for (customs) |n| self.alloc.free(n);
+                    self.alloc.free(customs);
+                }
+                for (customs) |n| {
+                    if (count >= 16) break;
+                    var dup = false;
+                    for (seen_names[0..seen_n], 0..) |sn, k| {
+                        if (std.mem.eql(u8, sn[0..seen_lens[k]], n)) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup) continue;
+                    const start = buf.items.len;
+                    buf.appendSlice(n) catch break;
+                    buf.append(0) catch break;
+                    self.th_names[count] = buf.items[start .. buf.items.len - 1];
+                    if (seen_n < 32 and n.len < 64) {
+                        @memcpy(seen_names[seen_n][0..n.len], n);
+                        seen_lens[seen_n] = n.len;
+                        seen_n += 1;
+                    }
+                    count += 1;
+                }
             }
         }
         self.th_names_buf = buf.toOwnedSlice() catch return;
@@ -5198,6 +5231,16 @@ pub const TUI = struct {
         frame.append(self.alloc, hint) catch return;
     }
 
+    /// Project themes dir (<cwd>/.ycode/themes) when the project is trusted,
+    /// null otherwise (pi resource-loader: project themes dir shadows the
+    /// global one — same-name project themes win).
+    fn projectThemesDir(self: *TUI, buf: []u8) ?[]const u8 {
+        if (!self.project_trusted) return null;
+        const cwd = self.cwd_abs;
+        const d = std.fmt.bufPrint(buf, "{s}/.ycode/themes", .{cwd}) catch return null;
+        return d;
+    }
+
     /// Activate a theme by name (builtin dark/light or a custom JSON from the
     /// themes dir) and record its name in cfg + the global active_name (so the
     /// ✓ marker and /settings row stay correct, including for custom themes).
@@ -5208,6 +5251,24 @@ pub const TUI = struct {
         } else if (std.mem.eql(u8, name, "light")) {
             theme.setActive(&theme.builtin_light);
         } else if (self.cfg) |cfg| {
+            var pbuf: [512]u8 = undefined;
+            // Project themes shadow the global dir (pi resource-loader).
+            if (self.projectThemesDir(&pbuf)) |pdir| {
+                if (theme.loadCustomTheme(self.alloc, self.io, pdir, name)) |t| {
+                    theme.setActive(t);
+                    // Jump to the shared name recording below.
+                    if (self.cfg) |cfg2| {
+                        const owned = self.alloc.dupe(u8, name) catch {
+                            if (cfg2.theme_name) |old| theme.active_name = old;
+                            return true;
+                        };
+                        if (cfg2.theme_name) |old| self.alloc.free(old);
+                        cfg2.theme_name = owned;
+                        theme.active_name = owned;
+                    }
+                    return true;
+                }
+            }
             const themes_dir = std.fmt.allocPrint(self.alloc, "{s}/themes", .{cfg.base_dir}) catch return false;
             defer self.alloc.free(themes_dir);
             const t = theme.loadCustomTheme(self.alloc, self.io, themes_dir, name) orelse return false;

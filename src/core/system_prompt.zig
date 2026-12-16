@@ -348,6 +348,43 @@ pub fn loadProjectContextFiles(alloc: std.mem.Allocator, io: std.Io, cwd: []cons
     return result.toOwnedSlice() catch error.OutOfMemory;
 }
 
+/// The two system-prompt override files (pi resource-loader): SYSTEM.md
+/// replaces the built-in prompt wholesale (customPrompt semantics),
+/// APPEND_SYSTEM.md appends an <addendum> section. Project file wins when
+/// the project is trusted; the global agent-dir file is the fallback (pi:
+/// discoverSystemPromptFile / discoverAppendSystemPromptFile — project
+/// first, global only when the project one is absent).
+pub fn discoverSystemPromptFile(alloc: std.mem.Allocator, io: std.Io, cwd: []const u8, agent_dir: []const u8, project_trusted: bool, comptime name: []const u8) ?[]u8 {
+    if (project_trusted) {
+        if (std.fmt.allocPrint(alloc, "{s}/.ycode/" ++ name, .{cwd})) |p| {
+            if (fileExists(io, p)) return p;
+            alloc.free(p);
+        } else |_| {}
+    }
+    if (std.fmt.allocPrint(alloc, "{s}/" ++ name, .{agent_dir})) |p| {
+        if (fileExists(io, p)) return p;
+        alloc.free(p);
+    } else |_| {}
+    return null;
+}
+
+/// Read a discovered system-prompt file into an owned string (BOM stripped,
+/// trimmed of surrounding whitespace — a blank file means "not set").
+pub fn readSystemPromptFile(alloc: std.mem.Allocator, io: std.Io, path: []const u8) ?[]u8 {
+    var buf: [1 << 18]u8 = undefined; // 256 KiB, plenty for SYSTEM.md
+    const data = std.Io.Dir.cwd().readFile(io, path, &buf) catch return null;
+    _ = &buf;
+    const nobom = if (data.len > 3 and data[0] == 0xEF and data[1] == 0xBB and data[2] == 0xBF) data[3..] else data;
+    const t = std.mem.trim(u8, nobom, " \t\r\n");
+    if (t.len == 0) return null;
+    return alloc.dupe(u8, t) catch null;
+}
+
+fn fileExists(io: std.Io, path: []const u8) bool {
+    std.Io.Dir.cwd().access(io, path, .{}) catch return false;
+    return true;
+}
+
 /// Try to load the first existing context file in `dir`. Returns null if none.
 fn loadContextFileFromDir(alloc: std.mem.Allocator, io: std.Io, dir: []const u8, buf: []u8) !?ContextFile {
     for (CONTEXT_CANDIDATES) |name| {
@@ -437,4 +474,61 @@ test "buildSystemPrompt with context files + append" {
     try std.testing.expect(std.mem.indexOf(u8, sp, "Use bash for file operations") == null);
     alloc.free(cf_path);
     alloc.free(cf_content);
+}
+
+test "discoverSystemPromptFile: project-first, trust-gated, global fallback" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [1024]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    const cwd = try std.fmt.allocPrint(alloc, "{s}/proj", .{root});
+    defer alloc.free(cwd);
+    const agent_dir = try std.fmt.allocPrint(alloc, "{s}/agent", .{root});
+    defer alloc.free(agent_dir);
+    try tmp.dir.createDirPath(io, "proj/.ycode");
+    try tmp.dir.createDirPath(io, "agent");
+    try tmp.dir.writeFile(io, .{ .sub_path = "proj/.ycode/SYSTEM.md", .data = "PROJECT" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "agent/SYSTEM.md", .data = "GLOBAL" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "agent/APPEND_SYSTEM.md", .data = "\xEF\xBB\xBF  APPEND  \n" });
+
+    // Trusted: the project file wins.
+    const p = discoverSystemPromptFile(alloc, io, cwd, agent_dir, true, "SYSTEM.md").?;
+    defer alloc.free(p);
+    const text = readSystemPromptFile(alloc, io, p).?;
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("PROJECT", text);
+
+    // Untrusted: the project file is invisible — global fallback.
+    const p2 = discoverSystemPromptFile(alloc, io, cwd, agent_dir, false, "SYSTEM.md").?;
+    defer alloc.free(p2);
+    const text2 = readSystemPromptFile(alloc, io, p2).?;
+    defer alloc.free(text2);
+    try std.testing.expectEqualStrings("GLOBAL", text2);
+
+    // No project file: trusted still finds the global one.
+    const p3 = discoverSystemPromptFile(alloc, io, cwd, agent_dir, true, "APPEND_SYSTEM.md").?;
+    defer alloc.free(p3);
+    const text3 = readSystemPromptFile(alloc, io, p3).?;
+    defer alloc.free(text3);
+    // BOM + surrounding whitespace are stripped.
+    try std.testing.expectEqualStrings("APPEND", text3);
+
+    // APPEND_SYSTEM.md exists globally (p3 found it above); a file absent
+    // from BOTH dirs → null. OTHER.md exists nowhere.
+    try std.testing.expect(discoverSystemPromptFile(alloc, io, cwd, agent_dir, true, "OTHER.md") == null);
+}
+
+test "readSystemPromptFile: blank file counts as unset" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [1024]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "empty.md", .data = "  \n\t " });
+    const p = try std.fmt.allocPrint(alloc, "{s}/empty.md", .{root});
+    defer alloc.free(p);
+    try std.testing.expect(readSystemPromptFile(alloc, io, p) == null);
 }

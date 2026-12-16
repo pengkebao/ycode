@@ -248,6 +248,15 @@ pub fn build(b: *std.Build) void {
     const test_goal_step = b.step("test:goal", "Run the goal loop tests");
     test_goal_step.dependOn(&b.addRunArtifact(goal_tests).step);
 
+    // system prompt: sections + context files + SYSTEM.md/APPEND_SYSTEM.md
+    // discovery (project-first, trust-gated, global fallback).
+    const prompt_tests = b.addTest(.{
+        .name = "prompt",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/core/system_prompt.zig"), .target = target }),
+    });
+    const test_prompt_step = b.step("test:prompt", "Run the system prompt tests");
+    test_prompt_step.dependOn(&b.addRunArtifact(prompt_tests).step);
+
     // memory: MEMORY.md/scratchpad/daily + context block.
     const memory_tests = b.addTest(.{
         .name = "memory",

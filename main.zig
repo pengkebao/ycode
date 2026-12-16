@@ -2233,7 +2233,25 @@ pub fn main(init: std.process.Init) !void {
         try tool_snippets.append(.{ .name = t.name, .snippet = t.description });
     }
     const model_ref = sp.ModelRef{ .name = model.name, .id = model.id, .provider = model.provider };
-    const system_prompt = try if (no_context_files)
+    // SYSTEM.md / APPEND_SYSTEM.md (pi resource-loader): the project file
+    // (.ycode/, trust-gated) wins; the global agent-dir file is the
+    // fallback. CLI flags override BOTH (they are the explicit form).
+    if (system_prompt_override == null) {
+        if (sp.discoverSystemPromptFile(alloc, io, cwd_abs, cfg.base_dir, project_trusted, "SYSTEM.md")) |path| {
+            defer alloc.free(path);
+            system_prompt_override = sp.readSystemPromptFile(alloc, io, path);
+        }
+    }
+    if (append_system_prompt == null) {
+        if (sp.discoverSystemPromptFile(alloc, io, cwd_abs, cfg.base_dir, project_trusted, "APPEND_SYSTEM.md")) |path| {
+            defer alloc.free(path);
+            append_system_prompt = sp.readSystemPromptFile(alloc, io, path);
+        }
+    }
+    // --no-context-files (CLI) and settings "contextFiles": false both skip
+    // the AGENTS.md/CLAUDE.md injection; the CLI flag wins when either is set.
+    const skip_context_files = no_context_files or !cfg.context_files_enabled;
+    const system_prompt = try if (skip_context_files)
         sp.buildFromSnippetsNoContext(alloc, tool_snippets.items, cwd_abs, append_system_prompt, system_prompt_override, skills_block, model_ref)
     else
         sp.buildFromSnippets(alloc, io, tool_snippets.items, cwd_abs, cfg.base_dir, append_system_prompt, system_prompt_override, skills_block, model_ref);
