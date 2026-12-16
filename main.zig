@@ -541,6 +541,7 @@ const TrustReloadCtx = struct {
     mcp_allowlist: ?[]const []const u8,
     hooks_cfg: *hooks.HooksConfig,
     bus: *events.Bus,
+    environ: std.process.Environ,
 };
 
 /// Session-store handle for extension callbacks (set once in the TUI path
@@ -705,6 +706,7 @@ fn trustReloadCb(ctx_ptr: *anyopaque, t: *tui.TUI, trusted: bool) void {
         }) catch continue;
     }
     command_tools.setGlobal(ctx.cfg.command_tools);
+    command_tools.setEnv(ctx.alloc, ctx.io, ctx.environ, ctx.cfg.command_env);
 }
 
 /// Events -> hooks.json scripts (Phase I2 bridge). Synchronous; runs on the
@@ -1976,9 +1978,11 @@ pub fn main(init: std.process.Init) !void {
         defer alloc.free(proj_mcp);
         // Untrusted projects keep only the user-level file (pi gates
         // .ycode/mcp.json behind project trust); a sentinel empty path reads
-        // as an absent file.
+        // as an absent file. mcp.useGlobal=false (project settings) drops
+        // the GLOBAL file instead — "this project only uses its own MCP".
+        const effective_user: []const u8 = if (project_trusted and !cfg.mcp_use_global) "/nonexistent/mcp.json" else user_mcp;
         const effective_proj: []const u8 = if (project_trusted) proj_mcp else "/nonexistent/.ycode/mcp.json";
-        const cfgs = mcp.loadConfig(alloc, io, user_mcp, effective_proj) catch break :blk;
+        const cfgs = mcp.loadConfig(alloc, io, effective_user, effective_proj) catch break :blk;
         const mgr = alloc.create(mcp.Manager) catch break :blk;
         mgr.* = mcp.Manager.init(alloc, io);
         const auth_path = std.fmt.allocPrint(alloc, "{s}/mcp-auth.json", .{cfg.base_dir}) catch break :blk;
@@ -2093,6 +2097,7 @@ pub fn main(init: std.process.Init) !void {
         }) catch continue;
     }
     command_tools.setGlobal(cfg.command_tools);
+    command_tools.setEnv(alloc, io, init.minimal.environ, cfg.command_env);
 
     ev_bus.emit(.session_start);
 
@@ -2112,6 +2117,7 @@ pub fn main(init: std.process.Init) !void {
         .mcp_allowlist = mcp_allowlist,
         .hooks_cfg = &hooks_cfg,
         .bus = &ev_bus,
+        .environ = init.minimal.environ,
     };
 
     // ---- Initial prompt assembly (pi buildInitialMessage) ----
@@ -2310,18 +2316,18 @@ pub fn main(init: std.process.Init) !void {
                 s.rebuildMemoryBlock(block);
             }
         }.rebuild);
-        const proj_ycode: ?[]const u8 = if (cfg.memory_scope_all and project_trusted)
+        const proj_ycode: ?[]const u8 = if (cfg.memory_use_project and project_trusted)
             std.fmt.allocPrint(alloc, "{s}/.ycode", .{cwd_abs}) catch null
         else
             null;
         defer if (proj_ycode) |p| alloc.free(p);
-        memory_tool.installSettings(alloc, io, cfg.memory_enabled, cfg.memory_scope_all and project_trusted, proj_ycode);
+        memory_tool.installSettings(alloc, io, cfg.memory_enabled, cfg.memory_use_global, cfg.memory_use_project and project_trusted, proj_ycode);
         var mem_paths = memory_mod.Paths.init(alloc, cfg.base_dir) catch null;
         if (mem_paths) |*mp| {
             defer mp.deinit();
             const block: ?[]u8 = if (!cfg.memory_enabled)
                 null
-            else if (cfg.memory_scope_all and project_trusted) blk: {
+            else if (cfg.memory_use_project and project_trusted) blk: {
                 // Dual scope: global + <cwd>/.ycode/memory/ (project
                 // sections render under "## Project memory").
                 var dual = memory_mod.DualPaths{ .global = mp.*, .project = memory_tool.projectPaths() };

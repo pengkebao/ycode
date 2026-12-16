@@ -31,6 +31,12 @@ var g_alloc: ?std.mem.Allocator = null;
 var g_project: ?memory.Paths = null;
 var g_enabled: bool = true;
 var g_project_scope: bool = false;
+/// Dual-store switches (settings "memory": {"useGlobal","useProject"}).
+/// g_use_global=false removes the global store from reads AND makes the
+/// default write target the project store; g_use_project=false keeps the
+/// pre-project-memory single-store behavior.
+var g_use_global: bool = true;
+var g_use_project: bool = false;
 /// Guards the file-level read-modify-write mutations (write/forget/done)
 /// and the install-time state: the parallel tool executor runs non-first
 /// tool calls on worker threads, and one message can carry several memory
@@ -58,9 +64,19 @@ fn refreshSystemPrompt() void {
     const alloc = g_alloc orelse return;
     const io = g_io orelse return;
     const paths = &(g_paths orelse return);
-    // Dual scope when project paths are installed; single-scope fallback
-    // keeps the original rendering byte-identical for global-only setups.
+    // Dual scope when project paths are installed AND the global store is
+    // still enabled; project-only (useGlobal=false) renders just the
+    // project section; single global keeps the original rendering
+    // byte-identical.
     const block = if (g_project) |pp| blk: {
+        if (!g_use_global) {
+            // Project-only: render just the project sections (the dual
+            // renderer with the project slot nulled renders headerless
+            // project content — same shape as a global-only store).
+            const full = memory.DualPaths{ .global = paths.*, .project = pp };
+            const dual = full.projectOnly();
+            break :blk memory.contextBlockDual(alloc, io, &dual);
+        }
         var dual = memory.DualPaths{ .global = paths.*, .project = pp };
         break :blk memory.contextBlockDual(alloc, io, &dual);
     } else memory.contextBlock(alloc, io, paths);
@@ -94,18 +110,21 @@ pub fn installSettings(
     alloc: std.mem.Allocator,
     io: std.Io,
     enabled: bool,
-    project_scope: bool,
+    use_global: bool,
+    use_project: bool,
     project_dir: ?[]const u8,
 ) void {
     g_mut_mutex.lockUncancelable(io);
     defer g_mut_mutex.unlock(io);
     g_enabled = enabled;
-    g_project_scope = project_scope;
+    g_use_global = use_global;
+    g_use_project = use_project and enabled;
+    g_project_scope = g_use_project;
     if (g_project) |*p| {
         p.deinit();
         g_project = null;
     }
-    if (project_scope and enabled) {
+    if (g_use_project) {
         if (project_dir) |dir| {
             g_project = memory.Paths.init(alloc, dir) catch null;
             if (g_project) |*pp| memory.ensureDirs(io, pp);
@@ -136,8 +155,10 @@ fn execute(t: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionCon
         return errMsg(ctx.alloc, "error: missing \"action\"");
 
     // Scope resolution: explicit arg wins; default = project when project
-    // scope is installed, else global. Reading merges BOTH scopes; writes
-    // and forgets go to exactly one.
+    // scope is installed, else global (or global-only when use_global is
+    // off). Reading merges the ENABLED scopes; writes and forgets go to
+    // exactly one. useGlobal=false makes scope=global a hard error (the
+    // project asked to drop the global store).
     const io = g_io orelse ctx.io;
     var want_scope: ?[]const u8 = null;
     if (tools.getStr(parsed.value, "scope")) |sv| {
@@ -151,6 +172,9 @@ fn execute(t: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionCon
     }
     if (want_scope != null and std.mem.eql(u8, want_scope.?, "project") and g_project == null) {
         return errMsg(ctx.alloc, "no project memory in this directory (project scope is off in settings, or there is no project settings file; use scope=global)");
+    }
+    if (want_scope != null and std.mem.eql(u8, want_scope.?, "global") and !g_use_global) {
+        return errMsg(ctx.alloc, "global memory is disabled for this project (memory.useGlobal=false); use scope=project");
     }
     const use_project = if (want_scope) |ws|
         std.mem.eql(u8, ws, "project")
@@ -190,15 +214,23 @@ fn execute(t: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionCon
     }
     if (std.ascii.eqlIgnoreCase(action, "read")) {
         const which = tools.getStr(parsed.value, "which") orelse "memory";
-        // Read merges both scopes when the caller did not pick one: global
-        // first, then the project section (later entries are project-local).
-        if (want_scope == null and g_project != null and
+        // Read merges the enabled scopes when the caller did not pick one:
+        // global first, then the project section (later entries are
+        // project-local). useGlobal=false reads only the project store.
+        if (want_scope == null and g_project != null and g_use_global and
             (std.ascii.eqlIgnoreCase(which, "memory") or std.ascii.eqlIgnoreCase(which, "long_term")))
         {
             const gv = memory.readView(ctx.alloc, io, paths, which) catch "(global memory is empty)";
             const pv = memory.readView(ctx.alloc, io, &(g_project orelse paths.*), which) catch "";
             const out = std.fmt.allocPrint(ctx.alloc, "{s}\n--- project memory (<cwd>/.ycode/memory/) ---\n{s}", .{ gv, pv }) catch gv;
             return .{ .content = out, .is_error = false };
+        }
+        if (want_scope == null and !g_use_global and g_project != null) {
+            // project-only project (B): default reads hit the project store.
+            const view = memory.readView(ctx.alloc, io, &(g_project orelse paths.*), which) catch |e| {
+                return fmtErr(ctx.alloc, "read failed", e);
+            };
+            return .{ .content = view, .is_error = false };
         }
         const view = memory.readView(ctx.alloc, io, scope_paths, which) catch |e| {
             return fmtErr(ctx.alloc, "read failed", e);

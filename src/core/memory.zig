@@ -84,6 +84,24 @@ pub const DualPaths = struct {
         self.global.deinit();
         if (self.project) |*p| p.deinit();
     }
+
+    /// A copy whose global sections render as EMPTY (memory.useGlobal=false
+    /// with an installed project store): the global Paths struct stays but
+    /// its files are redirected to a nonexistent path so readSmallFile
+    /// misses. The caller's global entry must not be deinit'd through this.
+    pub fn projectOnly(self: *const DualPaths) DualPaths {
+        var d = self.*;
+        if (d.project) |pp| {
+            d.global = pp; // point global at the project store; header=NULL
+            // Both scopes now point at the project files; contextBlockDual
+            // would render them TWICE (once headerless, once under the
+            // project header). Null the project slot so only the global
+            // (headerless) pass renders — the headerless pass IS the
+            // project content here.
+            d.project = null;
+        }
+        return d;
+    }
 };
 
 fn readSmallFile(io: std.Io, path: []const u8, buf: []u8) ?[]const u8 {

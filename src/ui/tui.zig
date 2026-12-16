@@ -266,7 +266,7 @@ pub const TUI = struct {
     /// leading slash (pi item.value: label may differ, e.g. models show the
     /// id but complete to "provider/id"); empty = use `name`.
     const MenuEntry = struct { name: []const u8, desc: []const u8, model_idx: ?usize = null, value: []const u8 = "" };
-    pub const MenuMode = enum { hidden, commands, models, settings, files, sessions, tree, forksel, mcp, mcp_server, mcp_tools, mcp_exposure, trust, scoped, model_selector, thinking_selector, themes, login_select, login_key, logout_select, llama, ext_ui };
+    pub const MenuMode = enum { hidden, commands, models, settings, proj_settings, files, sessions, tree, forksel, mcp, mcp_server, mcp_tools, mcp_exposure, trust, scoped, model_selector, thinking_selector, themes, login_select, login_key, logout_select, llama, ext_ui };
 
     /// /llama sub-state (pi extensions/llama/ui.js LlamaView): the model list,
     /// a progress bar (load/unload/download), an unload confirm, or the
@@ -565,6 +565,7 @@ pub const TUI = struct {
         // descriptions. /mcp sits at the end (pi registers it as an extension
         // command, which pi renders after templates and before skills).
         .{ .name = "/settings", .desc = "Open settings menu" },
+        .{ .name = "/project-settings", .desc = "Project-scoped settings (<cwd>/.ycode/settings.json)" },
         .{ .name = "/model", .desc = "Select model (opens selector UI)", .takes_arg = true },
         .{ .name = "/tree", .desc = "Navigate session tree (switch branches)" },
         .{ .name = "/thinking", .desc = "Set thinking level", .takes_arg = true },
@@ -1270,7 +1271,7 @@ pub const TUI = struct {
         // Modal dialogs (settings, session/tree/fork pickers, the /mcp
         // manager, scoped-models) are not driven by editor text.
         switch (self.menu_mode) {
-            .settings, .sessions, .tree, .forksel, .mcp, .mcp_server, .mcp_tools, .mcp_exposure, .trust, .scoped, .model_selector, .thinking_selector, .themes, .login_select, .login_key, .logout_select, .llama => return,
+            .settings, .proj_settings, .sessions, .tree, .forksel, .mcp, .mcp_server, .mcp_tools, .mcp_exposure, .trust, .scoped, .model_selector, .thinking_selector, .themes, .login_select, .login_key, .logout_select, .llama => return,
             else => {},
         }
         const text = self.editor.getText() catch {
@@ -1844,6 +1845,7 @@ pub const TUI = struct {
             self.menu_mode == .mcp_tools or self.menu_mode == .mcp_exposure;
         const e: MenuEntry = if (in_window) .{ .name = "", .desc = "" } else self.menu_items[self.menu_selected];
         switch (self.menu_mode) {
+            .proj_settings => return false, // handled in the key loop
             .commands => {
                 if (commandTakesArg(e.name)) {
                     // pi editor.js tui.select.confirm: a "/" prefix
@@ -2026,6 +2028,12 @@ pub const TUI = struct {
     /// (matches renderSettingsView): blank + min(visible,10) items + count
     /// (when the list scrolls) + blank + description + hint. The editor
     /// line itself is already in editor_h.
+    fn projSettingsViewHeight(self: *TUI) usize {
+        _ = self;
+        // title + blank + 6 rows + blank + desc + hint
+        return 1 + 1 + PROJ_SETTING_COUNT + 1 + 2 + 1;
+    }
+
     fn settingsViewHeight(self: *TUI, editor_h: usize) usize {
         _ = editor_h;
         const visible_rows = @min(self.settings_visible, 10);
@@ -2072,6 +2080,49 @@ pub const TUI = struct {
         }
         if (used > 0 and (n == 0 or S.lines_buf[n].len > 0)) n += 1;
         return S.lines_buf[0..n];
+    }
+
+    fn renderProjSettingsView(self: *TUI, frame: *std.ArrayListUnmanaged([]u8)) void {
+        const width = self.width;
+        const muted = FG_MUTED();
+        const accent = "\x1b[38;2;167;152;215m";
+        const reset = ansi.RESET;
+        const title = std.fmt.allocPrint(self.alloc, "\x1b[1m{s}Project Settings{s}  {s}<cwd>/.ycode/settings.json{s}", .{ accent, reset, muted, reset }) catch return;
+        frame.append(self.alloc, title) catch return;
+        frame.append(self.alloc, "") catch return;
+        var vbuf: [96]u8 = undefined;
+        var max_label: usize = 0;
+        for (0..PROJ_SETTING_COUNT) |r| {
+            const w = wmod.visualWidth(projSettingLabel(r));
+            if (w > max_label) max_label = w;
+        }
+        if (max_label > 28) max_label = 28;
+        for (0..PROJ_SETTING_COUNT) |r| {
+            const selected = r == self.menu_selected;
+            const label = projSettingLabel(r);
+            const cur = self.projSettingValue(r, &vbuf);
+            const label_w = wmod.visualWidth(label);
+            const pad = if (max_label > label_w) max_label - label_w else 0;
+            const line = std.fmt.allocPrint(self.alloc, "{s}{s}{s}{s}{s}  {s}{s}{s}", .{
+                if (selected) "\u{2192} " else "  ",
+                if (selected) accent else "",
+                label,
+                reset,
+                (SPACES48)[0..@min(48, pad)],
+                muted,
+                cur,
+                reset,
+            }) catch return;
+            frame.append(self.alloc, line) catch return;
+        }
+        frame.append(self.alloc, "") catch return;
+        const desc = projSettingDesc(self.menu_selected);
+        for (wrapDescLines(desc, width)) |dl| {
+            const dl_line = std.fmt.allocPrint(self.alloc, "  {s}{s}{s}", .{ muted, dl, reset }) catch return;
+            frame.append(self.alloc, dl_line) catch return;
+        }
+        const hint = std.fmt.allocPrint(self.alloc, "  {s}Enter/Space to change \u{b7} Esc to close{s}", .{ muted, reset }) catch return;
+        frame.append(self.alloc, hint) catch return;
     }
 
     fn renderSettingsView(self: *TUI, frame: *std.ArrayListUnmanaged([]u8), editor_h: usize, settings_h: usize) void {
@@ -3835,6 +3886,119 @@ pub const TUI = struct {
         self.editor.clear() catch {};
         self.freeMenuTextCache();
         self.redraw();
+    }
+
+    // ---- /project-settings -------------------------------------------------
+    // A small dedicated menu over the PROJECT-scoped keys only
+    // (<cwd>/.ycode/settings.json, trust-gated). Distinct from /settings
+    // (which writes the GLOBAL file) so the write target is never ambiguous.
+    const PROJ_SETTING_COUNT = 6;
+    const ProjSettingKind = enum { memory, mcp_only, context_files, permission_mode, permission_rules_info, command_tools_info };
+
+    fn openProjectSettingsMenu(self: *TUI) void {
+        if (!self.project_trusted) {
+            self.note("\x1b[38;2;222;147;95mProject settings need a trusted project — run /trust first\x1b[0m", .{});
+            return;
+        }
+        self.menu_selected = 0;
+        self.menu_mode = .proj_settings;
+        self.editor.clear() catch {};
+        self.freeMenuTextCache();
+        self.redraw();
+    }
+
+    fn projSettingLabel(row: usize) []const u8 {
+        return switch (row) {
+            0 => "Memory",
+            1 => "Project MCP only",
+            2 => "Context files",
+            3 => "Permission mode",
+            4 => "Permission rules",
+            5 => "Command tools / env",
+            else => "",
+        };
+    }
+
+    fn projSettingDesc(row: usize) []const u8 {
+        return switch (row) {
+            0 => "Memory stores for this project: global only, project only, both, or off (<项目>/.ycode/memory/)",
+            1 => "Ignore the global ~/.ycode/mcp.json in this project; only <cwd>/.ycode/mcp.json loads",
+            2 => "Inject AGENTS.md / CLAUDE.md from this project's directories",
+            3 => "Tool approval for this project (off / strict / custom)",
+            4 => "Show where the project permission rules live (edit <cwd>/.ycode/settings.json permission.tools)",
+            5 => "Show how many commandTools + env vars this project declares (edit <cwd>/.ycode/settings.json)",
+            else => "",
+        };
+    }
+
+    /// Current value of a project-settings row (read from the merged cfg).
+    fn projSettingValue(self: *TUI, row: usize, buf: *[96]u8) []const u8 {
+        const cfg = self.cfg orelse return "";
+        return switch (row) {
+            0 => blk: {
+                if (!cfg.memory_enabled) break :blk "off";
+                const g = cfg.memory_use_global;
+                const p = cfg.memory_use_project and self.project_trusted;
+                if (g and p) break :blk "global + project";
+                if (g) break :blk "global only";
+                if (p) break :blk "project only";
+                break :blk "off";
+            },
+            1 => if (!cfg.mcp_use_global) "on — global mcp.json ignored" else "off",
+            2 => if (!cfg.context_files_enabled) "off" else "on",
+            3 => switch (cfg.permission_mode) {
+                .off => "off",
+                .strict => "strict",
+                .custom => "custom",
+            },
+            4 => "<cwd>/.ycode/settings.json · permission.tools",
+            5 => blk: {
+                const n_tools = cfg.command_tools.len;
+                const n_env = cfg.command_env.len;
+                break :blk std.fmt.bufPrint(buf, "{d} command tool(s), {d} env var(s)", .{ n_tools, n_env }) catch "";
+            },
+            else => "",
+        };
+    }
+
+    /// Enter on a row: cycle the value and persist to the project file.
+    fn projSettingsCycle(self: *TUI, row: usize) void {
+        const cfg = self.cfg orelse return;
+        switch (row) {
+            0 => {
+                // off -> global -> project -> both -> off
+                if (!cfg.memory_enabled) {
+                    cfg.memory_enabled = true;
+                    cfg.memory_use_global = true;
+                    cfg.memory_use_project = false;
+                } else if (cfg.memory_use_global and !cfg.memory_use_project) {
+                    cfg.memory_use_global = false;
+                    cfg.memory_use_project = true;
+                } else if (!cfg.memory_use_global and cfg.memory_use_project) {
+                    cfg.memory_use_global = true;
+                    cfg.memory_use_project = true;
+                } else {
+                    cfg.memory_enabled = false;
+                    cfg.memory_use_global = false;
+                    cfg.memory_use_project = false;
+                }
+                cfg.memory_scope_all = cfg.memory_use_project;
+            },
+            1 => cfg.mcp_use_global = !cfg.mcp_use_global,
+            2 => cfg.context_files_enabled = !cfg.context_files_enabled,
+            3 => cfg.permission_mode = switch (cfg.permission_mode) {
+                .off => .strict,
+                .strict => .custom,
+                .custom => .off,
+            },
+            4, 5 => return, // informational rows
+            else => return,
+        }
+        cfg.persistProjectSettings(self.alloc, self.io, self.cwd_abs, cfg.memory_enabled, cfg.memory_use_global, cfg.memory_use_project and self.project_trusted, cfg.mcp_use_global, cfg.context_files_enabled, cfg.permission_mode) catch {
+            self.note("\x1b[38;2;222;147;95mfailed to write <cwd>/.ycode/settings.json\x1b[0m", .{});
+            return;
+        };
+        self.note("\x1b[90mproject settings saved (<cwd>/.ycode/settings.json)\x1b[0m", .{});
     }
 
     /// Rows of the currently shown settings list: the top-level items, or
@@ -5868,6 +6032,7 @@ pub const TUI = struct {
             std.mem.eql(u8, word, "/clear") or
             std.mem.eql(u8, word, "/compact") or
             std.mem.eql(u8, word, "/settings") or
+            std.mem.eql(u8, word, "/project-settings") or
             std.mem.eql(u8, word, "/mcp") or
             std.mem.eql(u8, word, "/trust") or
             std.mem.eql(u8, word, "/login") or
@@ -7215,6 +7380,7 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
         // the editor borders — search line (the editor), blank, up to 10
         // item rows, scroll count, blank, wrapped description, hint.
         const settings_h: usize = if (self.menu_mode == .settings) self.settingsViewHeight(editor_h) else 0;
+        const proj_h: usize = if (self.menu_mode == .proj_settings) self.projSettingsViewHeight() else 0;
         const ms_h: usize = if (self.menu_mode == .model_selector) self.modelSelectorViewHeight() else 0;
         const ts_h: usize = if (self.menu_mode == .thinking_selector) self.thinkingSelectorViewHeight() else 0;
         const th_h: usize = if (self.menu_mode == .themes) self.themesViewHeight() else 0;
@@ -7278,7 +7444,7 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
         // messages — “↳ alt+up to edit all queued messages”. Budgeted like
         // the queue rows so the frame never overruns the terminal.
         const q_hint_h: usize = if (live_q_h > 0) 1 else 0;
-        const fixed_bottom = editor_h + 4 + menu_h + count_line + trust_head + trust_foot + settings_h + ms_h + ts_h + th_h + sc_h + llama_h + mcp_h + compact_q_h + live_q_h + q_hint_h + login_h;
+        const fixed_bottom = editor_h + 4 + menu_h + count_line + trust_head + trust_foot + settings_h + proj_h + ms_h + ts_h + th_h + sc_h + llama_h + mcp_h + compact_q_h + live_q_h + q_hint_h + login_h;
         const transcript_h = if (self.height > fixed_bottom) self.height - fixed_bottom else 1;
 
         var frame: std.ArrayListUnmanaged([]u8) = .empty;
@@ -7497,6 +7663,9 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
         // value), scroll count, blank, wrapped description, hint line.
         if (self.menu_mode == .settings and settings_h > 0) {
             self.renderSettingsView(&frame, editor_h, settings_h);
+        }
+        if (self.menu_mode == .proj_settings and proj_h > 0) {
+            self.renderProjSettingsView(&frame);
         }
         // 3.6 Model selector view (pi ModelSelectorComponent.updateList):
         // provider notice / scope rows, item rows with ✓/· default badges,
@@ -13309,6 +13478,12 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
             return false;
         }
 
+        if (std.mem.eql(u8, word, "/project-settings")) {
+            self.openProjectSettingsMenu();
+            self.redraw();
+            return false;
+        }
+
         if (std.mem.eql(u8, word, "/debug")) {
             self.writeDebugLog();
             self.redraw();
@@ -13665,7 +13840,7 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
             }
             // Modal dialogs swallow the global bindings (scroll, search,
             // ctrl+c/d exit, paste...) — only the dialog's own keys respond.
-            const modal_open = self.menu_mode == .settings or self.menu_mode == .sessions or
+            const modal_open = self.menu_mode == .settings or self.menu_mode == .proj_settings or self.menu_mode == .sessions or
                 self.menu_mode == .tree or self.menu_mode == .forksel or
                 self.menu_mode == .mcp or self.menu_mode == .mcp_server or
                 self.menu_mode == .mcp_tools or self.menu_mode == .mcp_exposure or
@@ -14697,6 +14872,32 @@ fn extUiStr(v: std.json.Value) ?[]const u8 {
                     else => {},
                 }
                 continue; // swallow everything else while the dialog is open
+            }
+            if (self.menu_mode == .proj_settings) {
+                // Project settings (ycode-native): arrows navigate; Enter/
+                // Space cycles + persists to <cwd>/.ycode/settings.json;
+                // Esc closes.
+                if (self.bindings.matches(key, .menu_up)) {
+                    if (self.menu_selected > 0) self.menu_selected -= 1;
+                    self.redraw();
+                    continue;
+                } else if (self.bindings.matches(key, .menu_down)) {
+                    if (self.menu_selected + 1 < PROJ_SETTING_COUNT) self.menu_selected += 1;
+                    self.redraw();
+                    continue;
+                } else if (self.bindings.matches(key, .menu_close)) {
+                    self.menu_mode = .hidden;
+                    self.editor.clear() catch {};
+                    self.redraw();
+                    continue;
+                } else if (self.bindings.matches(key, .menu_confirm) or key == .space) {
+                    self.render_mutex.lock(self.io) catch continue;
+                    defer self.render_mutex.unlock(self.io);
+                    self.projSettingsCycle(self.menu_selected);
+                    self.redrawLocked();
+                    continue;
+                }
+                continue; // swallow everything else
             }
             if (self.menu_mode == .settings) {
                 // Settings selector (pi SettingsSelectorComponent): the

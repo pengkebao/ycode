@@ -289,6 +289,9 @@ pub const Config = struct {
     /// settings.json "commandTools" (Phase I1): shell commands exposed to
     /// the model as tools. Owned; merged across global + project settings.
     command_tools: []command_tools.CommandTool = &.{},
+    /// settings "env": {KEY: raw} — raw values resolved once at spawn
+    /// registration (literal / "$ENV" / "!command"). Merged global+project.
+    command_env: []command_tools.EnvVar = &.{},
 
     /// settings.json "permission" (native permission engine): per-tool and
     /// per-bash-command allow/ask/deny rules. Project rules are APPENDED to
@@ -319,6 +322,23 @@ pub const Config = struct {
     /// (no injection, no KV-cache cost). `scope`="project" reads/writes the
     /// project memory (<cwd>/.ycode/memory/) on top of the global one.
     memory_enabled: bool = true,
+    /// settings "mcp": {"useGlobal": bool} — false drops the global
+    /// ~/.ycode/mcp.json for this project (project settings only; the
+    /// global file setting it is meaningless and allowed but inert).
+    /// Default true. Project-trust still gates the project mcp.json itself.
+    mcp_use_global: bool = true,
+    /// settings "memory": {"useGlobal": bool} — read/write ~/.ycode/memory/.
+    /// Default true. A project file may set false to drop the global store
+    /// for that project (B: "project-only").
+    memory_use_global: bool = true,
+    /// settings "memory": {"useProject": bool} — read/write
+    /// <cwd>/.ycode/memory/. Default false (the global default keeps the
+    /// pre-project-memory behavior); a project file (or the global file)
+    /// may set true. Legacy "scope": "project" maps to
+    /// useGlobal=false+useProject=true, "scope":"global" to
+    /// useGlobal=true+useProject=false.
+    memory_use_project: bool = false,
+    /// Kept for the installSettings call shape; true when use_project.
     memory_scope_all: bool = false,
 
     // ---- Settings-menu values (pi settings-manager, persisted so pi and
@@ -674,6 +694,12 @@ pub const Config = struct {
     /// Apply one settings.json JSON object (shared by the global agent-dir
     /// settings and the project `.ycode/settings.json`, which overrides — pi
     /// settings-manager project scope). Fields already set are freed/re-set.
+    /// Test/diagnostic entry point: apply one settings JSON object exactly
+    /// like a settings.json load does (applySettingsValue is private).
+    pub fn applySettingsValuePub(self: *Config, alloc: std.mem.Allocator, root: std.json.ObjectMap) void {
+        self.applySettingsValue(alloc, root);
+    }
+
     fn applySettingsValue(self: *Config, alloc: std.mem.Allocator, root: std.json.ObjectMap) void {
         if (strIn(root, "defaultProvider")) |dp| {
             if (self.default_provider) |old| alloc.free(old);
@@ -957,15 +983,68 @@ pub const Config = struct {
         // Project settings override the global ones (applySettingsValue is
         // called twice), so a project can force-disable a globally enabled
         // memory and vice versa — last writer wins, like every other key.
+        if (root.get("mcp")) |mv| {
+            if (mv == .object) {
+                const mo = mv.object;
+                if (mo.get("useGlobal")) |gv| {
+                    if (gv == .bool) self.mcp_use_global = gv.bool;
+                }
+            }
+        }
         if (root.get("memory")) |mv| {
             if (mv == .object) {
                 const mo = mv.object;
                 if (mo.get("enabled")) |ev| {
                     if (ev == .bool) self.memory_enabled = ev.bool;
                 }
-                if (strIn(mo, "scope")) |sv| {
-                    self.memory_scope_all = std.mem.eql(u8, sv, "project");
+                if (mo.get("useGlobal")) |gv| {
+                    if (gv == .bool) self.memory_use_global = gv.bool;
                 }
+                if (mo.get("useProject")) |pv| {
+                    if (pv == .bool) self.memory_use_project = pv.bool;
+                }
+                // Legacy "scope" (single-value) maps onto the pair.
+                if (strIn(mo, "scope")) |sv| {
+                    if (std.mem.eql(u8, sv, "project")) {
+                        self.memory_use_global = false;
+                        self.memory_use_project = true;
+                    } else if (std.mem.eql(u8, sv, "global")) {
+                        self.memory_use_global = true;
+                        self.memory_use_project = false;
+                    }
+                }
+                self.memory_scope_all = self.memory_use_project;
+            }
+        }
+        // env: { KEY: value } for commandTools spawns (values support
+        // literal / "$ENV" / "!command" like apiKey). Merged across global
+        // + project settings; project keys override same-name globals.
+        if (root.get("env")) |ev| {
+
+            if (ev == .object) {
+                var merged = std.array_list.Managed(command_tools.EnvVar).init(alloc);
+                // carry existing entries over, then apply overrides
+                for (self.command_env) |e| merged.append(e) catch {};
+                for (ev.object.keys()) |k| {
+                    const raw = switch (ev.object.get(k).?) {
+                        .string => |sv| sv,
+                        else => continue,
+                    };
+                    var replaced = false;
+                    for (merged.items) |*m| {
+                        if (std.mem.eql(u8, m.key, k)) {
+                            alloc.free(m.raw);
+                            m.raw = alloc.dupe(u8, raw) catch continue;
+                            replaced = true;
+                            break;
+                        }
+                    }
+                    if (!replaced) {
+                        merged.append(.{ .key = alloc.dupe(u8, k) catch continue, .raw = alloc.dupe(u8, raw) catch continue }) catch {};
+                    }
+                }
+                if (self.command_env.len > 0) alloc.free(self.command_env);
+                self.command_env = merged.toOwnedSlice() catch &.{};
             }
         }
         // commandTools (Phase I1): merged — project entries append to the
@@ -996,6 +1075,85 @@ pub const Config = struct {
             if (self.command_tools.len > 0) alloc.free(self.command_tools);
             self.command_tools = merged.toOwnedSlice() catch &.{};
         }
+    }
+
+    /// Write ONLY the project-scoped keys into <cwd>/.ycode/settings.json
+    /// (the /project-settings menu's write-back). Unknown keys in the file
+    /// are preserved. Caller gates on project trust.
+    pub fn persistProjectSettings(
+        self: *const Config,
+        alloc: std.mem.Allocator,
+        io: std.Io,
+        cwd: []const u8,
+        memory_enabled: bool,
+        memory_use_global: bool,
+        memory_use_project: bool,
+        mcp_use_global: bool,
+        context_files: bool,
+        permission_mode: PermissionMode,
+    ) !void {
+        _ = self;
+        const path = try std.fmt.allocPrint(alloc, "{s}/.ycode/settings.json", .{cwd});
+        defer alloc.free(path);
+        const buf: ?[]u8 = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 20)) catch null;
+        defer if (buf) |b| alloc.free(b);
+
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var root: std.json.Value = if (buf) |b| blk: {
+            const parsed = std.json.parseFromSlice(std.json.Value, arena, b, .{}) catch break :blk .{ .object = std.json.ObjectMap.empty };
+            break :blk parsed.value;
+        } else .{ .object = std.json.ObjectMap.empty };
+
+        // memory object: only the keys whose value differs from "inherit"
+        // are written (absent key = inherit the global file's value), so a
+        // project file that wants pure inheritance stays tiny.
+        var mem_obj = std.json.ObjectMap.empty;
+        if (root.object.get("memory")) |old_m| {
+            if (old_m == .object) {
+                var it = old_m.object.iterator();
+                while (it.next()) |e| {
+                    const keep = [_][]const u8{ "enabled", "useGlobal", "useProject", "scope" };
+                    var known = false;
+                    for (keep) |k| {
+                        if (std.mem.eql(u8, e.key_ptr.*, k)) {
+                            known = true;
+                            break;
+                        }
+                    }
+                    if (!known) try mem_obj.put(arena, e.key_ptr.*, e.value_ptr.*);
+                }
+            }
+        }
+        try mem_obj.put(arena, "enabled", .{ .bool = memory_enabled });
+        try mem_obj.put(arena, "useGlobal", .{ .bool = memory_use_global });
+        try mem_obj.put(arena, "useProject", .{ .bool = memory_use_project });
+        try root.object.put(arena, "memory", .{ .object = mem_obj });
+
+        if (!mcp_use_global) try root.object.put(arena, "mcp", .{ .object = blk: {
+            var m = std.json.ObjectMap.empty;
+            try m.put(arena, "useGlobal", .{ .bool = false });
+            break :blk m;
+        } })
+        else _ = root.object.orderedRemove("mcp");
+
+        if (!context_files) try root.object.put(arena, "contextFiles", .{ .bool = false })
+        else _ = root.object.orderedRemove("contextFiles");
+
+        try root.object.put(arena, "permissionMode", .{ .string = switch (permission_mode) {
+            .off => "off",
+            .strict => "strict",
+            .custom => "custom",
+        } });
+
+        const dir_path = try std.fmt.allocPrint(alloc, "{s}/.ycode", .{cwd});
+        defer alloc.free(dir_path);
+        std.Io.Dir.cwd().createDirPath(io, dir_path) catch {};
+
+        const json_text = try std.json.Stringify.valueAlloc(arena, root, .{});
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = json_text });
     }
 
     /// Load `<cwd>/.ycode/settings.json` (project scope) on top of the global
