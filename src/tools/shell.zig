@@ -314,20 +314,26 @@ pub fn exec(alloc: std.mem.Allocator, io: Io, config: ShellConfig, command: []co
     };
 
     // Poll timeout / abort. Sleep in small increments.
+    // The deadline comes from a real clock, NOT loop counting: nanosleep on
+    // macOS routinely overshoots each 10ms sleep by ~2ms (+20%), so an
+    // accumulated counter would fire the timeout ~20-30% late (90s -> ~2min,
+    // 900s -> ~20min). Reading the clock makes the deadline accurate to the
+    // sleep granularity regardless of per-iteration overhead.
     const poll_interval = std.Io.Duration.fromMilliseconds(10);
-    var elapsed_ns: i96 = 0;
-    const timeout_ns: ?i96 = if (opts.timeout) |s| @as(i96, @intFromFloat(s * 1e9)) else null;
+    const timeout_ns: ?i96 = if (opts.timeout) |s| blk: {
+        const start = std.Io.Timestamp.now(io, .real).nanoseconds;
+        break :blk start + @as(i96, @intFromFloat(s * 1e9));
+    } else null;
 
     while (true) {
         std.Io.sleep(io, poll_interval, .real) catch {};
-        elapsed_ns += poll_interval.nanoseconds;
 
         if (isAborted(opts)) {
             killTree(io, &child, group_pid); // reaps child, unblocks readers
             killed = true;
             break;
         }
-        if (timeout_ns != null and elapsed_ns >= timeout_ns.?) {
+        if (timeout_ns != null and std.Io.Timestamp.now(io, .real).nanoseconds >= timeout_ns.?) {
             killTree(io, &child, group_pid);
             killed = true;
             break;
@@ -344,7 +350,7 @@ pub fn exec(alloc: std.mem.Allocator, io: Io, config: ShellConfig, command: []co
 
     var result: ExecResult = .{ .exit_code = null };
     if (killed) {
-        if (timeout_ns != null and elapsed_ns >= timeout_ns.?) result.timed_out = true;
+        if (timeout_ns != null and std.Io.Timestamp.now(io, .real).nanoseconds >= timeout_ns.?) result.timed_out = true;
         if (isAborted(opts)) result.aborted = true;
     } else {
         // Child exited on its own; wait to reap and capture exit code.
