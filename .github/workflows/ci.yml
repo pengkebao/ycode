@@ -13,6 +13,10 @@ name: ci
 on:
   push:
     branches: [main, master]
+    # Tag pushes MUST be listed: once any push filter is present, GitHub
+    # only triggers on matching refs — without this the release job (which
+    # keys off refs/tags/v*) could never run and releases never published.
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
