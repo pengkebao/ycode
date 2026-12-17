@@ -6933,9 +6933,13 @@ pub const TUI = struct {
         // compares it against a parked cursor anymore).
         if (self.cpr_ever.load(.acquire)) {
             var waits: u32 = 0;
-            while (self.cpr_in_flight.load(.acquire) and waits < 24) : (waits += 1) {
+            // 48 × 40ms ≈ 1.9s cap: a terminal busy with a huge repaint
+            // (the first-trust reload frame) answers its DSR late; 672ms
+            // was measurable-too-short and the reply leaked to the shell.
+            // Breaks the moment the reply arrives, so fast paths unchanged.
+            while (self.cpr_in_flight.load(.acquire) and waits < 48) : (waits += 1) {
                 var buf: [64]u8 = undefined;
-                const n = pollInput(&buf, 28);
+                const n = pollInput(&buf, 40);
                 if (n == 0) {
                     terminal.flushInput();
                     continue;
@@ -9853,7 +9857,11 @@ pub const TUI = struct {
         // full-repaints on a mismatch (the screen moved behind the model's
         // back). One query in flight at a time; only on visible-cursor
         // frames (a hidden park has no position to compare against).
-        if (!cursor_hidden and !self.cpr_in_flight.load(.acquire)) {
+        // No new query once exit is requested: its reply would race the
+        // teardown drains and can land on the shell as literal input (the
+        // first-trust-then-quit "^[[37;1R" report — the reload repaint is
+        // heavy, a busy terminal answers the last DSR late).
+        if (!cursor_hidden and !self.cpr_in_flight.load(.acquire) and !self.cmd_exit_requested) {
             frame_out.appendSlice(self.alloc, "\x1b[6n") catch return;
             self.cpr_in_flight.store(true, .release);
             self.cpr_age = 0;
