@@ -11976,7 +11976,13 @@ pub const TUI = struct {
         self.menu_mode = .trust;
         self.editor.clear() catch {};
         self.refreshSelMenu();
-        self.redraw();
+        // Pre-run() (the main.zig trust gate) the terminal is still COOKED
+        // on the MAIN screen: a frame here would 2J the user's real screen
+        // and paint the panel (border + blank rows) into the main buffer,
+        // which then survives the alt-screen round-trip and reappears above
+        // the shell prompt on exit. Skip the paint — run() repaints the
+        // trust panel right after setupTerminal (real screen, real size).
+        if (!self.term_restored) self.redraw();
     }
 
     /// Free the trust prompt state (the cwd string). Public: the frame-width
