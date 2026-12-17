@@ -6950,22 +6950,27 @@ pub const TUI = struct {
         // terminal that never answered a DSR exits with zero pause. A
         // dropped stale CPR is harmless (the app is exiting; nobody
         // compares it against a parked cursor anymore).
-        if (self.cpr_ever.load(.acquire)) {
-            var waits: u32 = 0;
-            // 48 × 40ms ≈ 1.9s cap: a terminal busy with a huge repaint
-            // (the first-trust reload frame) answers its DSR late; 672ms
-            // was measurable-too-short and the reply leaked to the shell.
-            // Breaks the moment the reply arrives, so fast paths unchanged.
-            while (self.cpr_in_flight.load(.acquire) and waits < 48) : (waits += 1) {
+        {
+            // Wait for a QUIET window after the last query, regardless of
+            // the in-flight flag: the flag is cleared by paths that do not
+            // retract the query already on the wire (the clamp stop, the
+            // age cap), and a reply to THAT query still comes. Measured in
+            // a real Ghostty: the reply lands within 1 ms, but a busy
+            // window answers late — give it 300 ms of silence, cap 2 s.
+            var quiet_ms: i32 = 0;
+            var waited: i32 = 0;
+            while (waited < 2000 and quiet_ms < 300) {
                 var buf: [64]u8 = undefined;
-                const n = pollInput(&buf, 40);
+                const n = pollInput(&buf, 30);
+                waited += 30;
                 if (n == 0) {
-                    terminal.flushInput();
+                    quiet_ms += 30;
                     continue;
                 }
-                // A CPR ends the wait; anything else (paste tails, other
-                // replies) is discarded and the wait continues.
-                if (keys.parseCpr(buf[0..n]) != null) break;
+                // Anything arrived (a CPR, a split reply tail): drop it and
+                // restart the quiet window.
+                terminal.flushInput();
+                quiet_ms = 0;
             }
         }
         // Reset the pending-reply bookkeeping: no query is ever "in flight"
@@ -6973,6 +6978,7 @@ pub const TUI = struct {
         self.cpr_in_flight.store(false, .release);
         self.cpr_age = 0;
         const stdout = std.Io.File.stdout();
+
         // Tear down the screen BEFORE leaving raw mode. The ordering is the
         // leak fix: everything that could still trigger a terminal reply
         // (exiting the alt screen, disabling modes) is emitted and its
@@ -9890,7 +9896,15 @@ pub const TUI = struct {
         // teardown drains and can land on the shell as literal input (the
         // first-trust-then-quit "^[[37;1R" report — the reload repaint is
         // heavy, a busy terminal answers the last DSR late).
-        if (!cursor_hidden and !self.cpr_in_flight.load(.acquire) and !self.cmd_exit_requested and self.cpr_mismatch_streak < 2) {
+        // ...and only once the terminal is set up (term_restored is true
+        // until setupTerminal flips it). Before that the tty is still
+        // COOKED (ECHO on) and on the main screen: a DSR sent there gets
+        // its reply echoed onto the main screen by the kernel — the trust
+        // prompt's pre-run() frame did exactly that, and the echoed
+        // ^[[37;1R surfaced at the shell prompt after exit (verified: the
+        // leak is already on screen BEFORE the alt screen opens, and the
+        // post-exit stdin capture is empty — nothing arrives after exit).
+        if (!cursor_hidden and !self.cpr_in_flight.load(.acquire) and !self.cmd_exit_requested and self.cpr_mismatch_streak < 2 and !self.term_restored) {
             frame_out.appendSlice(self.alloc, "\x1b[6n") catch return;
             self.cpr_in_flight.store(true, .release);
             self.cpr_age = 0;
@@ -13104,7 +13118,17 @@ pub const TUI = struct {
         const word = parsed.word;
         const arg = parsed.arg;
 
-        if (std.mem.eql(u8, word, "/exit") or std.mem.eql(u8, word, "/quit")) return true;
+        if (std.mem.eql(u8, word, "/exit") or std.mem.eql(u8, word, "/quit")) {
+            // Arm the exit flag NOW, before returning: the caller repaints
+            // right after this, and a frame painted on the way out must not
+            // carry a DSR query. The query is sent inside a synchronized-
+            // output block that the alt-screen switch then interrupts — the
+            // terminal drops the block but still answers the query AFTER the
+            // process is gone, and the reply lands on the shell as literal
+            // ^[[<row>;1R (the trust-prompt startup + /quit report).
+            self.cmd_exit_requested = true;
+            return true;
+        }
 
         // /skill:name [args] — force-load a skill (pi _expandSkillCommand).
         if (std.mem.startsWith(u8, word, "/skill:")) {
