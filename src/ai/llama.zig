@@ -25,6 +25,7 @@
 const std = @import("std");
 const config = @import("../core/config.zig");
 const platform = @import("../platform.zig");
+const connect_guard = @import("connect_guard.zig");
 const Model = config.Config.Model;
 
 pub const PROVIDER_ID = "llama.cpp";
@@ -166,13 +167,34 @@ pub const Client = struct {
         else
             &[_]u8{};
         defer if (self.api_key.len > 0) self.alloc.free(auth);
-        var request = self.client.request(.GET, uri, .{
-            .headers = .{
-                .authorization = if (self.api_key.len > 0) .{ .override = auth } else .omit,
+        // request() (DNS + TCP connect + head) runs cancellably: a network
+        // router that black-holes the connect otherwise hangs this thread
+        // with no timeout and no cancel path (the abort flag is only checked
+        // inside the SSE loop below).
+        const AbShim = struct {
+            flag: *Abort,
+            fn check(ctx: ?*anyopaque) bool {
+                const s: *@This() = @ptrCast(@alignCast(ctx.?));
+                return s.flag.load(.acquire);
+            }
+        };
+        var ab_shim = AbShim{ .flag = abort };
+        const cg = connect_guard.run(
+            self.io,
+            &self.client,
+            .GET,
+            uri,
+            .{
+                .headers = .{
+                    .authorization = if (self.api_key.len > 0) .{ .override = auth } else .omit,
+                },
+                .extra_headers = &.{ .{ .name = "Accept", .value = "text/event-stream" } },
+                .keep_alive = false,
             },
-            .extra_headers = &.{ .{ .name = "Accept", .value = "text/event-stream" } },
-            .keep_alive = false,
-        }) catch return error.Transport;
+            AbShim.check,
+            &ab_shim,
+        );
+        var request = cg.request catch return error.Transport;
         if (request.connection) |conn| conn.closing = true;
         defer request.deinit();
         request.sendBodyComplete(&[_]u8{}) catch return error.Transport;

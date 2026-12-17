@@ -298,6 +298,14 @@ pub fn build(b: *std.Build) void {
     const test_web_step = b.step("test:web", "Run the web tools tests");
     test_web_step.dependOn(&b.addRunArtifact(web_tests).step);
 
+    // connect_guard: abort/budget interrupts a black-holed request() connect.
+    const connect_tests = b.addTest(.{
+        .name = "connect",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/test_connect.zig"), .target = target }),
+    });
+    const test_connect_step = b.step("test:connect", "Run the connect-phase abort tests");
+    test_connect_step.dependOn(&b.addRunArtifact(connect_tests).step);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     const run_step = b.step("run", "Run the app");

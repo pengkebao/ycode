@@ -22,6 +22,7 @@
 
 const std = @import("std");
 const config = @import("../core/config.zig");
+const connect_guard = @import("connect_guard.zig");
 
 pub const Model = config.Config.Model;
 const ModelType = config.ModelType;
@@ -1535,14 +1536,31 @@ fn post(self: *Registry, model: *const Model, url_str: []const u8, body: []const
     if (image_opt_in) {
         extra_headers.append(.{ .name = "TypeSafe-Danger-Zone-Images", .value = "true" }) catch return error.OOM;
     }
-    var request = self.client.request(.POST, uri, .{
-        .headers = .{
-            .content_type = .{ .override = "application/json" },
-            .authorization = if (model.api_key.len > 0) .{ .override = auth } else .omit,
+    // request() runs under the connect budget (30 s) so a black-holed
+    // image endpoint fails cleanly instead of hanging the worker thread
+    // forever (no user abort channel exists at this layer; the budget is
+    // the only protection, which is why it stays generous).
+    const cg = connect_guard.run(
+        self.io,
+        &self.client,
+        .POST,
+        uri,
+        .{
+            .headers = .{
+                .content_type = .{ .override = "application/json" },
+                .authorization = if (model.api_key.len > 0) .{ .override = auth } else .omit,
+            },
+            .extra_headers = extra_headers.items,
+            .keep_alive = false,
         },
-        .extra_headers = extra_headers.items,
-        .keep_alive = false,
-    }) catch return error.Transport;
+        struct {
+            fn never(_: ?*anyopaque) bool {
+                return false;
+            }
+        }.never,
+        null,
+    );
+    var request = cg.request catch return error.Transport;
     if (request.connection) |conn| conn.closing = true;
     defer request.deinit();
     request.sendBodyComplete(@constCast(body)) catch return error.Transport;

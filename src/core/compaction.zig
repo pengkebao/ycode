@@ -505,6 +505,13 @@ const SummarySession = struct {
     pub fn isAborted(self: *SummarySession) bool {
         return if (self.abort_check) |c| c(self.abort_ctx) else false;
     }
+    /// connect_guard poll task entry (see agent.Session.abortCheckPub).
+    pub const abortCheckPub = struct {
+        fn check(ctx: ?*anyopaque) bool {
+            const self: *SummarySession = @ptrCast(@alignCast(ctx.?));
+            return self.isAborted();
+        }
+    }.check;
 
     /// Retry notices from the provider layer: a compaction summary retry is
     /// not user-visible output — swallow (the agent Session.emit routes its

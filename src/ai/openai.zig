@@ -6,6 +6,7 @@ const msg = @import("../core/message.zig");
 const config = @import("../core/config.zig");
 const json = @import("json.zig");
 const stream_guard = @import("stream_guard.zig");
+const connect_guard = @import("connect_guard.zig");
 const sse = @import("sse.zig");
 /// Re-exported so main.zig can install settings.retry.provider into the
 /// shared provider-layer knobs without a second import.
@@ -65,6 +66,13 @@ pub const OpenAiProvider = struct {
     /// (pi reads the failed assistant error message; we keep the raw text).
     last_error_buf: [2048]u8 = undefined,
     last_error_len: usize = 0,
+    /// Set by tryStream when the connect-phase budget (connect_guard) cut
+    /// the attempt: the gateway is unreachable, so the retry loop must not
+    /// spend its backoff cycles on more 30 s timeouts (3 × budget + backoff
+    /// was over a minute of nothing before this flag). One attempt, then
+    /// surface the error; the AGENT-layer retry (different knob, user
+    /// visible notice) still applies if configured.
+    connect_budget_killed: bool = false,
 
     pub fn lastErrorText(self: *const OpenAiProvider) []const u8 {
         return self.last_error_buf[0..self.last_error_len];
@@ -200,6 +208,9 @@ pub const OpenAiProvider = struct {
         max_tokens: usize,
         session: anytype,
     ) !void {
+        // Fresh verdict per agent-layer retry: a previous turn's budget kill
+        // must not short-circuit this turn's first attempt.
+        self.connect_budget_killed = false;
         // pi detected-compat defaults from the base URL: zai endpoints use
         // the thinking switch without reasoning_effort; other endpoints
         // default to accepting a (mapped) reasoning_effort.
@@ -235,6 +246,11 @@ pub const OpenAiProvider = struct {
             if (session.isAborted()) return error.Aborted;
             if (outcome == .ok) return;
             if (attempt >= sse.provider_max_retries) return error.HttpError;
+            // The connect budget already burned 30 s on an unreachable
+            // gateway — do not multiply it by the retry/backoff cycle (3 ×
+            // budget + backoff was 90+ s of nothing). One attempt, surface
+            // the error; the agent layer decides what to tell the user.
+            if (self.connect_budget_killed) return error.HttpError;
             const retryable = outcome == .transport_error or
                 (outcome == .retryable_status and !had_output);
             if (!retryable) return error.HttpError;
@@ -294,28 +310,49 @@ pub const OpenAiProvider = struct {
         // Watchdog BEFORE the connection opens — same placement as sse.postSse.
         // connect + sendBodyComplete + receiveHead are plain blocking socket
         // ops; std.http.Client's connect timeout defaults to `.none` ("will
-        // wait forever"). A gateway that accepts the body and never answers
-        // (or a half-open TCP connection) left THIS provider hung for hours
-        // with no timeout and no ESC — the guard only started after
-        // receiveHead, so nobody shut the socket down. sse.zig fixed the
-        // same bug earlier (see its comment); this path was missed.
-        // The fd is null until `client.request()` returns a connection.
+        // wait forever") and Zig 0.17's Threaded Io PANICS on
+        // ConnectOptions.timeout != .none, so there is no timeout hook. The
+        // stream guard's shutdown(fd) can't help here either: the fd only
+        // exists after request() returns, and this is the window where a
+        // black-holed network (SYN drop, unanswered TLS handshake) hung the
+        // turn with no timeout and no ESC. Run the whole request() on a
+        // worker thread and race it against the abort flag + a connect
+        // budget; on either trigger Select.cancel signals the blocked
+        // syscall (EINTR → error.Canceled) and the call unwinds cleanly.
         const Guard = stream_guard.Guard(@TypeOf(session));
         var guard: Guard = .{};
         guard.start(session, null, self.io, stream_guard.idle_timeout_ms, stream_guard.data_timeout_ms);
         const guard_active = guard.thread != null;
         defer if (guard_active) guard.stop();
 
-        var request = self.client.request(.POST, uri, .{
-            .headers = .{
-                .content_type = .{ .override = "application/json" },
+        const cg = connect_guard.run(
+            self.io,
+            &self.client,
+            .POST,
+            uri,
+            .{
+                .headers = .{
+                    .content_type = .{ .override = "application/json" },
+                },
+                .extra_headers = extra_headers.items,
+                .keep_alive = false,
             },
-            .extra_headers = extra_headers.items,
-            .keep_alive = false,
-        }) catch |err| {
-            self.noteTransport("connect failed: {s}", .{@errorName(err)});
+            std.meta.Child(@TypeOf(session)).abortCheckPub,
+            @constCast(@ptrCast(session)),
+        );
+        const raced = cg.request catch |err| {
+            if (cg.verdict == .aborted) {
+                if (session.isAborted()) return .transport_error;
+            }
+            if (cg.verdict == .timeout) {
+                self.connect_budget_killed = true;
+                self.noteTransport("connect phase exceeded the {d}s budget (unreachable gateway?)", .{@divTrunc(connect_guard.connect_budget_ms, 1000)});
+            } else {
+                self.noteTransport("connect failed: {s}", .{@errorName(err)});
+            }
             return .transport_error;
         };
+        var request = raced;
         // keep_alive=false, enforced: std only marks the connection closing
         // after a successful receiveHead — a pre-head failure (watchdog
         // shutdown / gateway reset) would otherwise release the shutdown
@@ -1190,6 +1227,11 @@ test "SSE oversized line is reassembled, not dropped" {
         pub fn isAborted(_: *@This()) bool {
             return false;
         }
+        pub const abortCheckPub = struct {
+            fn check(_: ?*anyopaque) bool {
+                return false;
+            }
+        }.check;
         pub fn onStreamEvent(self: *@This(), event: StreamEvent) void {
             switch (event) {
                 .text_delta => |t| self.text.appendSlice(self.alloc, t) catch {},

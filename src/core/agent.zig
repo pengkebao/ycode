@@ -553,6 +553,13 @@ const WarmShim = struct {
     pub fn isAborted(self: *WarmShim) bool {
         return self.warmer.finished.load(.acquire);
     }
+    /// connect_guard poll task entry (see Session.abortCheckPub).
+    pub const abortCheckPub = struct {
+        fn check(ctx: ?*anyopaque) bool {
+            const self: *WarmShim = @ptrCast(@alignCast(ctx.?));
+            return self.isAborted();
+        }
+    }.check;
     pub fn resetStream(self: *WarmShim) void {
         _ = self;
     }
@@ -586,6 +593,13 @@ const EvalShim = struct {
     pub fn isAborted(self: *EvalShim) bool {
         return self.session.isAborted();
     }
+    /// connect_guard poll task entry (see Session.abortCheckPub).
+    pub const abortCheckPub = struct {
+        fn check(ctx: ?*anyopaque) bool {
+            const self: *EvalShim = @ptrCast(@alignCast(ctx.?));
+            return self.isAborted();
+        }
+    }.check;
     pub fn resetStream(self: *EvalShim) void {
         _ = self;
     }
@@ -1613,6 +1627,13 @@ pub const Session = struct {
         const self: *Session = @ptrCast(@alignCast(ctx.?));
         return self.isAborted();
     }
+
+    /// Same check as abortCheckCtx but exported under a stable name for
+    /// generic callers that only have `anytype` session (connect_guard's
+    /// poll task): they comptime-reference `@TypeOf(session).abortCheckPub`
+    /// and pass the session pointer as the ctx. Shims (WarmShim/EvalShim)
+    /// provide their own field of the same name.
+    pub const abortCheckPub = abortCheckCtx;
 
     pub fn isAborted(self: *Session) bool {
         if (self.abort_flag) |f| return f.load(.acquire);

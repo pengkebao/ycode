@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const stream_guard = @import("stream_guard.zig");
+const connect_guard = @import("connect_guard.zig");
 const retry_policy = @import("retry_policy.zig");
 pub const retry = retry_policy;
 
@@ -71,6 +72,13 @@ pub var max_server_retry_ms: i64 = 60_000;
 /// (settings.retry.provider.maxRetries, default 3). pi leaves this to the
 /// SDK; ycode's providers own their retry loop, so it lives here.
 pub var provider_max_retries: usize = 3;
+
+/// Set by postSse when the connect-phase budget (connect_guard) cut the
+/// attempt instead of a normal transport error. The provider retry loops
+/// check this and short-circuit: an unreachable gateway burns the whole 30 s
+/// budget per attempt, so 3 retries × budget + backoff was 90+ s of silence.
+/// Reset to false at the top of postSse (single agent thread per process).
+pub var connect_budget_killed: bool = false;
 
 /// Per-process handoff from the transport (which sees the response head) to
 /// the provider retry loop (which only gets a StreamOutcome): the
@@ -200,6 +208,7 @@ pub fn postSse(
             if (len) |l| l.* = s.len;
         }
     };
+    connect_budget_killed = false;
     const uri = std.Uri.parse(url) catch {
         store.put(err_buf, err_len, "bad url: {s}", .{@errorName(error.UriParse)});
         return .transport_error;
@@ -229,11 +238,35 @@ pub fn postSse(
     guard.start(session, null, client.io, stream_guard.idle_timeout_ms, stream_guard.data_timeout_ms);
     defer guard.stop();
 
-    var request = client.request(.POST, uri, .{
-        .headers = .{ .content_type = .{ .override = "application/json" } },
-        .extra_headers = headers.items,
-        .keep_alive = false,
-    }) catch return .transport_error;
+    // The guard's shutdown(fd) needs an fd, which only exists AFTER
+    // request() returns — but request() itself (DNS + TCP connect + TLS
+    // handshake) is exactly where a black-holed network hangs forever with
+    // no timeout and no ESC. Race it: worker thread runs request(), this
+    // thread polls the abort flag + connect budget; on either trigger
+    // Select.cancel signals the blocked syscall (EINTR → error.Canceled).
+    const cg = connect_guard.run(
+        client.io,
+        client,
+        .POST,
+        uri,
+        .{
+            .headers = .{ .content_type = .{ .override = "application/json" } },
+            .extra_headers = headers.items,
+            .keep_alive = false,
+        },
+        std.meta.Child(@TypeOf(session)).abortCheckPub,
+        @constCast(@ptrCast(session)),
+    );
+    var request = cg.request catch |err| {
+        if (session.isAborted()) return .ok;
+        if (cg.verdict == .timeout) {
+            connect_budget_killed = true;
+            store.put(err_buf, err_len, "connect phase exceeded the {d}s budget (unreachable gateway?)", .{@divTrunc(connect_guard.connect_budget_ms, 1000)});
+        } else {
+            store.put(err_buf, err_len, "connect failed: {s}", .{@errorName(err)});
+        }
+        return .transport_error;
+    };
     requestIdentityEncoding(&request);
     // keep_alive=false promises a fresh connection per request — enforce it
     // from the moment the request exists. std only sets closing=true inside

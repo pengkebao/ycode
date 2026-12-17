@@ -22,6 +22,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const stream_guard = @import("../ai/stream_guard.zig");
+const connect_guard = @import("../ai/connect_guard.zig");
 const tools = @import("registry.zig");
 const config = @import("../core/config.zig");
 
@@ -42,6 +43,13 @@ const AbortSession = struct {
         if (s.check) |f| return f(s.ctx);
         return false;
     }
+    /// connect_guard poll task entry (reads the same closure pair).
+    pub const abortCheckPub = struct {
+        fn check(ctx: ?*anyopaque) bool {
+            const s: *AbortSession = @ptrCast(@alignCast(ctx.?));
+            return s.isAborted();
+        }
+    }.check;
 };
 
 pub const GetResult = struct {
@@ -122,10 +130,19 @@ pub fn httpGet(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
     guard.start(&abort, null, io, stream_guard.idle_timeout_ms, 0); // data tier off: not an SSE stream
     defer guard.stop();
 
-    var request = client.request(.GET, uri, .{
-        .headers = .{ .user_agent = .{ .override = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" } },
-        .keep_alive = false,
-    }) catch return error.ConnectFailed;
+    const cg = connect_guard.run(
+        io,
+        &client,
+        .GET,
+        uri,
+        .{
+            .headers = .{ .user_agent = .{ .override = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" } },
+            .keep_alive = false,
+        },
+        AbortSession.abortCheckPub,
+        &abort,
+    );
+    var request = cg.request catch return error.ConnectFailed;
     if (request.connection) |conn| conn.closing = true;
     defer request.deinit();
     if (request.connection) |conn| guard.fd = conn.stream_reader.stream.socket.handle;
@@ -407,11 +424,20 @@ fn postJson(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, 
     }
     extra.append(.{ .name = "Content-Type", .value = "application/json" }) catch return error.OutOfMemory;
 
-    var request = client.request(.POST, uri, .{
-        .headers = .{ .content_type = .{ .override = "application/json" } },
-        .extra_headers = extra.items,
-        .keep_alive = false,
-    }) catch return error.ConnectFailed;
+    const cg = connect_guard.run(
+        io,
+        &client,
+        .POST,
+        uri,
+        .{
+            .headers = .{ .content_type = .{ .override = "application/json" } },
+            .extra_headers = extra.items,
+            .keep_alive = false,
+        },
+        AbortSession.abortCheckPub,
+        &abort,
+    );
+    var request = cg.request catch return error.ConnectFailed;
     if (request.connection) |conn| conn.closing = true;
     defer request.deinit();
     if (request.connection) |conn| guard.fd = conn.stream_reader.stream.socket.handle;
@@ -506,14 +532,23 @@ fn searchBrave(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
     defer guard.stop();
     var auth_buf: [128]u8 = undefined;
     const token = std.fmt.bufPrint(&auth_buf, "{s}", .{key}) catch return error.HeaderTooLong;
-    var request = client.request(.GET, uri, .{
-        .headers = .{ .user_agent = .{ .override = "ycode-web-tools" } },
-        .extra_headers = &.{
-            .{ .name = "X-Subscription-Token", .value = token },
-            .{ .name = "Accept", .value = "application/json" },
+    const cg = connect_guard.run(
+        io,
+        &client,
+        .GET,
+        uri,
+        .{
+            .headers = .{ .user_agent = .{ .override = "ycode-web-tools" } },
+            .extra_headers = &.{
+                .{ .name = "X-Subscription-Token", .value = token },
+                .{ .name = "Accept", .value = "application/json" },
+            },
+            .keep_alive = false,
         },
-        .keep_alive = false,
-    }) catch {
+        AbortSession.abortCheckPub,
+        &abort,
+    );
+    var request = cg.request catch {
         setErr(e, "brave", "connect failed");
         return error.ConnectFailed;
     };

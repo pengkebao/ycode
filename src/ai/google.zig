@@ -159,6 +159,9 @@ pub const GoogleProvider = struct {
             if (outcome == .ok) return;
             if (session.isAborted()) return error.Aborted;
             if (attempt >= sse.provider_max_retries) return error.HttpError;
+            // Unreachable gateway already burned the connect budget — more
+            // attempts just multiply it (see sse.connect_budget_killed).
+            if (sse.connect_budget_killed) return error.HttpError;
             const retryable = outcome == .transport_error or
                 (outcome == .retryable_status and !had_output);
             if (!retryable) return error.HttpError;

@@ -82,7 +82,7 @@ jobs:
         run: zig build
       - name: Test suites
         run: |
-          for t in keybindings llama models mcp shell cache-warming cache-warmer retry-policy permissions subagents goal todo-parallel prompt memory checkpoints sse web; do
+          for t in keybindings llama models mcp shell cache-warming cache-warmer retry-policy permissions subagents goal todo-parallel prompt memory checkpoints sse web connect; do
             echo "==> test:$t"
             zig build test:$t
           done
