@@ -138,6 +138,10 @@ pub fn Guard(Sess: type) type {
                 if (s.*.isAborted()) {
                     // ESC while the main thread is inside read(): unblock it.
                     // The stream loop then sees isAborted() and returns.
+                    // Record the verdict so the caller can distinguish
+                    // "the user aborted" from a network stall (web tools
+                    // use this to skip their retry).
+                    self.verdict.store(.aborted, .release);
                     shutdownFd(self.fd);
                     return;
                 }
@@ -149,6 +153,9 @@ pub fn Guard(Sess: type) type {
                 const d_data: i64 = @as(i64, @as(i32, @bitCast(now_lo -% self.last_data_ms.load(.acquire))));
                 switch (checkTimers(now, self.idle_ms, self.data_ms, now - d_any, now - d_data)) {
                     .none => {},
+                    // checkTimers never returns .aborted (only the isAborted
+                    // branch above sets it); exhaustiveness only.
+                    .aborted => {},
                     // Diagnostics are printed by the STREAM thread when its
                     // unblocked I/O returns and it reads `tripped()` — one
                     // message per failure, on the thread that owns the error
@@ -198,7 +205,7 @@ pub fn Guard(Sess: type) type {
 /// Which timeout (if any) has tripped, given the current time and the two
 /// last-activity timestamps. Pure — the watchdog thread polls this each tick.
 /// Explicit u8 tag: std.atomic.Value requires an extern-compatible type.
-pub const TimerVerdict = enum(u8) { none, stalled, idle };
+pub const TimerVerdict = enum(u8) { none, stalled, idle, aborted };
 pub fn checkTimers(
     now_ms: i64,
     idle_ms: i64,

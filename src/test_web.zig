@@ -14,3 +14,26 @@ test {
 test {
     _ = @import("tools/todo.zig");
 }
+
+test "httpGet: loopback target deinit-safe (no ProxyState segfault)" {
+    // Regression: ProxyState.map was a bare `= undefined` pointer; loopback
+    // targets skip installProxy so deinit dereferenced it and segfaulted on
+    // EVERY loopback httpGet. A closed loopback port refuses fast, but the
+    // call must return a clean error and tear down the proxy state without
+    // crashing. (Hermetic: 127.0.0.1 is local, CI-safe.)
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const gpa = std.heap.page_allocator;
+    var got_err = false;
+    var success = false;
+    blk: {
+        const res = web.httpGet(gpa, io, std.process.Environ.empty, "http://127.0.0.1:1/", 1024, null, null) catch break :blk;
+        // Success is unexpected for a closed port; free and fall through.
+        gpa.free(res.body);
+        gpa.free(res.content_type);
+        success = true;
+    }
+    got_err = !success;
+    // A closed loopback port must refuse (no success), and the call must
+    // have torn down its proxy state without crashing (the regression).
+    try testing.expect(got_err);
+}

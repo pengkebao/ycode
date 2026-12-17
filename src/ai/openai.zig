@@ -347,6 +347,7 @@ pub const OpenAiProvider = struct {
             // the real cause (idle timeout / ESC) instead of "send failed".
             if (session.isAborted()) return .ok;
             switch (guard.tripped()) {
+                .aborted => {},
                 .none => {},
                 .idle => {
                     self.noteTransport("no response before the idle timeout ({d}s) while sending the request", .{@divTrunc(stream_guard.idle_timeout_ms, 1000)});
@@ -363,6 +364,7 @@ pub const OpenAiProvider = struct {
         var response = request.receiveHead(&[_]u8{}) catch |err| {
             if (session.isAborted()) return .ok;
             switch (guard.tripped()) {
+                .aborted => {},
                 .none => {},
                 .idle => {
                     self.noteTransport("no response headers before the idle timeout ({d}s)", .{@divTrunc(stream_guard.idle_timeout_ms, 1000)});
@@ -462,7 +464,8 @@ pub const OpenAiProvider = struct {
                             self.noteTransport("stream idle: no bytes for {d}s", .{@divTrunc(stream_guard.idle_timeout_ms, 1000)});
                             return .transport_error;
                         },
-                        .none => {},
+                        .aborted => {},
+                .none => {},
                     }
                     std.debug.print("error: SSE stream ended without [DONE]\n", .{});
                     self.noteTransport("stream ended without a completion marker: {s}", .{@errorName(err)});

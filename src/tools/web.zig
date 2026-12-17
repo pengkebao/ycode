@@ -29,11 +29,17 @@ const config = @import("../core/config.zig");
 // HTTP GET (non-streaming)
 // ---------------------------------------------------------------------------
 
-/// Watchdog session double: the stream_guard only calls isAborted(). Web
-/// tools have no abort flag of their own (they are short, and the tool
-/// runner's own timeout machinery covers cancellation upstream).
-const NoAbortSession = struct {
-    pub fn isAborted(_: *const NoAbortSession) bool {
+/// Watchdog session double: the stream_guard only calls isAborted(). The
+/// closure pair comes from ExecutionContext (the session's per-turn abort
+/// flag, set by ESC/Ctrl-C in the TUI watcher). Without it the watchdog
+/// could only trip on the 300 s idle timeout — a dead or black-holed
+/// network made fetch_content hang for five minutes and ESC did nothing
+/// (the "stuck on github.com, Esc cannot quit" report).
+const AbortSession = struct {
+    check: ?*const fn (?*anyopaque) bool,
+    ctx: ?*anyopaque,
+    pub fn isAborted(s: *const AbortSession) bool {
+        if (s.check) |f| return f(s.ctx);
         return false;
     }
 };
@@ -56,13 +62,16 @@ pub const GetResult = struct {
 /// structs point into it. Deinit AFTER the client is done.
 const ProxyState = struct {
     arena: std.heap.ArenaAllocator,
-    map: *std.process.Environ.Map,
+    /// Null when installProxy never ran (loopback targets skip it) or the
+    /// proxy parse failed — deinit must not touch an unassigned Map (the
+    /// old `= undefined` pointer segfaulted on EVERY loopback httpGet).
+    map: ?*std.process.Environ.Map = null,
     client: *std.http.Client,
 
     fn deinit(self: *ProxyState) void {
         self.client.http_proxy = null;
         self.client.https_proxy = null;
-        self.map.deinit();
+        if (self.map) |m| m.deinit();
         self.arena.deinit();
     }
 };
@@ -96,21 +105,21 @@ pub fn loopbackTarget(url: []const u8) bool {
 /// GET `url` (with a browser-ish UA) and return the whole body up to
 /// `max_bytes`. Watchdog-protected; every failure returns an error (the
 /// caller renders it).
-pub fn httpGet(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, url: []const u8, max_bytes: usize) !GetResult {
+pub fn httpGet(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, url: []const u8, max_bytes: usize, abort_check: ?*const fn (?*anyopaque) bool, abort_ctx: ?*anyopaque) !GetResult {
     if (!std.ascii.startsWithIgnoreCase(url, "http://") and !std.ascii.startsWithIgnoreCase(url, "https://"))
         return error.UnsupportedScheme;
     const uri = std.Uri.parse(url) catch return error.BadUrl;
 
     var client = std.http.Client{ .allocator = alloc, .io = io };
     defer client.deinit();
-    var proxy_state = ProxyState{ .arena = std.heap.ArenaAllocator.init(alloc), .map = undefined, .client = &client };
+    var proxy_state = ProxyState{ .arena = std.heap.ArenaAllocator.init(alloc), .client = &client };
     defer proxy_state.deinit();
     if (!loopbackTarget(url)) installProxy(&proxy_state, environ);
 
-    const Guard = stream_guard.Guard(*NoAbortSession);
+    const Guard = stream_guard.Guard(*AbortSession);
     var guard: Guard = .{};
-    var no_abort = NoAbortSession{};
-    guard.start(&no_abort, null, io, stream_guard.idle_timeout_ms, 0); // data tier off: not an SSE stream
+    var abort = AbortSession{ .check = abort_check, .ctx = abort_ctx };
+    guard.start(&abort, null, io, stream_guard.idle_timeout_ms, 0); // data tier off: not an SSE stream
     defer guard.stop();
 
     var request = client.request(.GET, uri, .{
@@ -146,6 +155,9 @@ pub fn httpGet(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
     while (body.items.len < max_bytes) {
         const n = reader.readSliceShort(&tmp) catch break;
         if (n == 0) break;
+        // A slow-but-alive download must not trip the byte-idle watchdog:
+        // every chunk resets the window (SSE parity).
+        guard.noteAny();
         const room = @min(n, max_bytes - body.items.len);
         body.appendSlice(tmp[0..room]) catch break;
     }
@@ -373,17 +385,17 @@ fn setErr(e: *SearchError, provider: []const u8, msg: []const u8) void {
     e.message_len = n;
 }
 
-fn postJson(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, url: []const u8, body: []const u8, auth_header: ?[]const u8) ![]u8 {
+fn postJson(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, url: []const u8, body: []const u8, auth_header: ?[]const u8, abort_check: ?*const fn (?*anyopaque) bool, abort_ctx: ?*anyopaque) ![]u8 {
     var client = std.http.Client{ .allocator = alloc, .io = io };
     defer client.deinit();
-    var proxy_state = ProxyState{ .arena = std.heap.ArenaAllocator.init(alloc), .map = undefined, .client = &client };
+    var proxy_state = ProxyState{ .arena = std.heap.ArenaAllocator.init(alloc), .client = &client };
     defer proxy_state.deinit();
     if (!loopbackTarget(url)) installProxy(&proxy_state, environ);
     const uri = std.Uri.parse(url) catch return error.BadUrl;
-    const Guard = stream_guard.Guard(*NoAbortSession);
+    const Guard = stream_guard.Guard(*AbortSession);
     var guard: Guard = .{};
-    var no_abort = NoAbortSession{};
-    guard.start(&no_abort, null, io, stream_guard.idle_timeout_ms, 0);
+    var abort = AbortSession{ .check = abort_check, .ctx = abort_ctx };
+    guard.start(&abort, null, io, stream_guard.idle_timeout_ms, 0);
     defer guard.stop();
 
     var auth_buf: [256]u8 = undefined;
@@ -416,6 +428,7 @@ fn postJson(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, 
     while (out.items.len < 512 * 1024) {
         const n = reader.readSliceShort(&tmp) catch break;
         if (n == 0) break;
+        guard.noteAny(); // slow-but-alive response: reset the idle window
         out.appendSlice(tmp[0..n]) catch break;
     }
     return out.toOwnedSlice();
@@ -423,7 +436,7 @@ fn postJson(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, 
 
 /// Tavily: POST https://api.tavily.com/search {"api_key","query","max_results"}
 /// → {results:[{title,url,content}]}
-fn searchTavily(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, key: []const u8, query: []const u8, count: usize, hits: *std.ArrayListUnmanaged(SearchHit), e: *SearchError) !void {
+fn searchTavily(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, key: []const u8, query: []const u8, count: usize, hits: *std.ArrayListUnmanaged(SearchHit), e: *SearchError, abort_check: ?*const fn (?*anyopaque) bool, abort_ctx: ?*anyopaque) !void {
     var body = std.array_list.Managed(u8).init(alloc);
     defer body.deinit();
     var qe = std.ArrayListUnmanaged(u8).empty;
@@ -435,7 +448,7 @@ fn searchTavily(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Envir
     const tavily_body = std.fmt.allocPrint(alloc, "{{\"api_key\":\"{s}\",\"query\":\"{s}\",\"max_results\":{d},\"include_answer\":false}}", .{ ke.items, qe.items, count }) catch return error.OutOfMemory;
     body.appendSlice(tavily_body) catch return error.OutOfMemory;
 
-    const resp = postJson(alloc, io, environ, "https://api.tavily.com/search", body.items, null) catch |err| {
+    const resp = postJson(alloc, io, environ, "https://api.tavily.com/search", body.items, null, abort_check, abort_ctx) catch |err| {
         setErr(e, "tavily", @errorName(err));
         return err;
     };
@@ -473,7 +486,7 @@ fn parseTavilyResults(alloc: std.mem.Allocator, json: []const u8, hits: *std.Arr
 
 /// Brave Search: GET https://api.search.brave.com/res/v1/web/search?q=…
 /// header: X-Subscription-Token → {web:{results:[{title,url,description}]}}
-fn searchBrave(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, key: []const u8, query: []const u8, count: usize, hits: *std.ArrayListUnmanaged(SearchHit), e: *SearchError) !void {
+fn searchBrave(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, key: []const u8, query: []const u8, count: usize, hits: *std.ArrayListUnmanaged(SearchHit), e: *SearchError, abort_check: ?*const fn (?*anyopaque) bool, abort_ctx: ?*anyopaque) !void {
     var qe = std.ArrayListUnmanaged(u8).empty;
     defer qe.deinit(alloc);
     urlEncode(alloc, &qe, query) catch return error.OutOfMemory;
@@ -482,14 +495,14 @@ fn searchBrave(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
 
     var client = std.http.Client{ .allocator = alloc, .io = io };
     defer client.deinit();
-    var proxy_state = ProxyState{ .arena = std.heap.ArenaAllocator.init(alloc), .map = undefined, .client = &client };
+    var proxy_state = ProxyState{ .arena = std.heap.ArenaAllocator.init(alloc), .client = &client };
     defer proxy_state.deinit();
     installProxy(&proxy_state, environ);
     const uri = std.Uri.parse(url_str) catch return error.BadUrl;
-    const Guard = stream_guard.Guard(*NoAbortSession);
+    const Guard = stream_guard.Guard(*AbortSession);
     var guard: Guard = .{};
-    var no_abort = NoAbortSession{};
-    guard.start(&no_abort, null, io, stream_guard.idle_timeout_ms, 0);
+    var abort = AbortSession{ .check = abort_check, .ctx = abort_ctx };
+    guard.start(&abort, null, io, stream_guard.idle_timeout_ms, 0);
     defer guard.stop();
     var auth_buf: [128]u8 = undefined;
     const token = std.fmt.bufPrint(&auth_buf, "{s}", .{key}) catch return error.HeaderTooLong;
@@ -528,6 +541,7 @@ fn searchBrave(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
     while (out.items.len < 512 * 1024) {
         const n = reader.readSliceShort(&tmp) catch break;
         if (n == 0) break;
+        guard.noteAny(); // slow-but-alive response: reset the idle window
         out.appendSlice(tmp[0..n]) catch break;
     }
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, out.items, .{}) catch {
@@ -552,7 +566,7 @@ fn searchBrave(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
 
 /// 博查 Bocha: POST https://api.bochaai.com/v1/web-search
 /// {"query", "count"} Authorization: Bearer … → {data:{webPages:{value:[{name,url,snippet}]}}}
-fn searchBocha(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, key: []const u8, query: []const u8, count: usize, hits: *std.ArrayListUnmanaged(SearchHit), e: *SearchError) !void {
+fn searchBocha(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, key: []const u8, query: []const u8, count: usize, hits: *std.ArrayListUnmanaged(SearchHit), e: *SearchError, abort_check: ?*const fn (?*anyopaque) bool, abort_ctx: ?*anyopaque) !void {
     var qe = std.ArrayListUnmanaged(u8).empty;
     defer qe.deinit(alloc);
     jsonEscape(alloc, &qe, query) catch return error.OutOfMemory;
@@ -562,7 +576,7 @@ fn searchBocha(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
     body.appendSlice(bocha_body) catch return error.OutOfMemory;
     var auth: [128]u8 = undefined;
     const h = std.fmt.bufPrint(&auth, "Bearer {s}", .{key}) catch return error.HeaderTooLong;
-    const resp = postJson(alloc, io, environ, "https://api.bochaai.com/v1/web-search", body.items, h) catch |err| {
+    const resp = postJson(alloc, io, environ, "https://api.bochaai.com/v1/web-search", body.items, h, abort_check, abort_ctx) catch |err| {
         setErr(e, "bocha", @errorName(err));
         return err;
     };
@@ -657,7 +671,13 @@ pub const ProviderKeys = struct {
 /// Run web_search across configured providers. Returns null + filled `e`
 /// when everything failed; the caller renders `e.text()`. `keys` come from
 /// the caller's environment read (ctx.environ via platform.envGet).
-pub fn webSearch(alloc: std.mem.Allocator, io: std.Io, keys: ProviderKeys, query: []const u8, count: usize, e: *SearchError) ?SearchResult {
+pub fn webSearch(alloc: std.mem.Allocator, io: std.Io, keys: ProviderKeys, query: []const u8, count: usize, e: *SearchError, abort_check: ?*const fn (?*anyopaque) bool, abort_ctx: ?*anyopaque) ?SearchResult {
+    // ESC already hit (e.g. the previous provider call was aborted): don't
+    // fire more requests, just report the abort.
+    if (abort_check != null and abort_check.?(abort_ctx)) {
+        setErr(e, "none", "aborted");
+        return null;
+    }
     var hits = std.ArrayListUnmanaged(SearchHit).empty;
     defer hits.deinit(alloc);
     var used: []const u8 = "";
@@ -670,7 +690,7 @@ pub fn webSearch(alloc: std.mem.Allocator, io: std.Io, keys: ProviderKeys, query
     if (try_tavily) {
         if (keys.tavily) |key| {
             if (key.len > 0) {
-                searchTavily(alloc, io, keys.environ, key, query, count, &hits, e) catch {};
+                searchTavily(alloc, io, keys.environ, key, query, count, &hits, e, abort_check, abort_ctx) catch {};
                 used = "tavily";
             }
         }
@@ -679,7 +699,7 @@ pub fn webSearch(alloc: std.mem.Allocator, io: std.Io, keys: ProviderKeys, query
         if (try_brave) {
             if (keys.brave) |key| {
                 if (key.len > 0) {
-                    searchBrave(alloc, io, keys.environ, key, query, count, &hits, e) catch {};
+                    searchBrave(alloc, io, keys.environ, key, query, count, &hits, e, abort_check, abort_ctx) catch {};
                     used = "brave";
                 }
             }
@@ -689,7 +709,7 @@ pub fn webSearch(alloc: std.mem.Allocator, io: std.Io, keys: ProviderKeys, query
         if (try_bocha) {
             if (keys.bocha) |key| {
                 if (key.len > 0) {
-                    searchBocha(alloc, io, keys.environ, key, query, count, &hits, e) catch {};
+                    searchBocha(alloc, io, keys.environ, key, query, count, &hits, e, abort_check, abort_ctx) catch {};
                     used = "bocha";
                 }
             }
@@ -769,7 +789,7 @@ fn executeWebSearch(_: *const Tool, args_json: []const u8, ctx: *tools.Execution
         .enabled = if (cfg) |c| c.enabled else null,
         .pin = if (cfg) |c| c.pin else .auto,
     };
-    const res = webSearch(ctx.alloc, ctx.io, keys, query, count, &e) orelse {
+    const res = webSearch(ctx.alloc, ctx.io, keys, query, count, &e, ctx.abort_check, ctx.abort_ctx) orelse {
         const msg = std.fmt.allocPrint(ctx.alloc, "error: web_search failed ({s}): {s}", .{ e.provider, e.text() }) catch "error: web_search failed";
         return .{ .content = msg, .is_error = true };
     };
@@ -798,10 +818,16 @@ fn executeFetchContent(_: *const Tool, args_json: []const u8, ctx: *tools.Execut
 
     // Transient network/TLS hiccups do happen on fresh handshakes. One
     // immediate retry turns an intermittent failure into a blip the user
-    // never sees.
+    // never sees. An ABORT (ESC/Ctrl-C) is never retried: the user asked
+    // to stop, and the watchdog may have killed the socket mid-flight —
+    // the retry would just hang on the next connection.
     const res = blk: {
-        if (httpGet(ctx.alloc, ctx.io, ctx.environ, url, 2 * 1024 * 1024)) |r| break :blk r else |err1| {
-            if (httpGet(ctx.alloc, ctx.io, ctx.environ, url, 2 * 1024 * 1024)) |r| break :blk r else |err2| {
+        if (httpGet(ctx.alloc, ctx.io, ctx.environ, url, 2 * 1024 * 1024, ctx.abort_check, ctx.abort_ctx)) |r| break :blk r else |err1| {
+            if (ctx.abort_check != null and ctx.abort_check.?(ctx.abort_ctx)) {
+                const msg = std.fmt.allocPrint(ctx.alloc, "error: fetch aborted by user", .{}) catch "error: fetch aborted by user";
+                return .{ .content = msg, .is_error = true };
+            }
+            if (httpGet(ctx.alloc, ctx.io, ctx.environ, url, 2 * 1024 * 1024, ctx.abort_check, ctx.abort_ctx)) |r| break :blk r else |err2| {
                 // NoResponse is usually std-TLS-vs-server incompatibility,
                 // not a dead network: curl on the same URL works. Tell the
                 // model the fallback instead of leaving it to guess.

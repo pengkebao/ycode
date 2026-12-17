@@ -252,6 +252,7 @@ pub fn postSse(
     request.sendBodyComplete(@constCast(body)) catch |err| {
         if (session.isAborted()) return .ok;
         switch (guard.tripped()) {
+            .aborted => {},
             .none => store.put(err_buf, err_len, "send failed: {s}", .{@errorName(err)}),
             .idle => store.put(err_buf, err_len, "no response before the idle timeout ({d}s) while sending the request", .{@divTrunc(stream_guard.idle_timeout_ms, 1000)}),
             .stalled => store.put(err_buf, err_len, "no response before the data timeout ({d}s) while sending the request", .{@divTrunc(stream_guard.data_timeout_ms, 1000)}),
@@ -267,6 +268,7 @@ pub fn postSse(
         }
         if (session.isAborted()) return .ok;
         switch (guard.tripped()) {
+            .aborted => {},
             .none => store.put(err_buf, err_len, "no response: {s}", .{@errorName(err)}),
             .idle => store.put(err_buf, err_len, "no response headers before the idle timeout ({d}s)", .{@divTrunc(stream_guard.idle_timeout_ms, 1000)}),
             .stalled => store.put(err_buf, err_len, "no response headers before the data timeout ({d}s)", .{@divTrunc(stream_guard.data_timeout_ms, 1000)}),
@@ -357,6 +359,7 @@ pub fn postSse(
                 std.debug.print("error: SSE stream idle for {d}s (no bytes) — aborting stream\n", .{@divTrunc(stream_guard.idle_timeout_ms, 1000)});
                 store.put(err_buf, err_len, "stream idle: no bytes for {d}s", .{@divTrunc(stream_guard.idle_timeout_ms, 1000)});
             },
+            .aborted => {},
             .none => {
                 if (read_err_name) |name| store.put(err_buf, err_len, "stream ended without a completion marker: {s}", .{name})
                 else store.put(err_buf, err_len, "stream ended without a completion marker (connection dropped)", .{});
