@@ -6940,31 +6940,25 @@ pub const TUI = struct {
         // Drop any unread terminal replies (a DSR cursor report racing the
         // exit). Raw mode is still on: nothing echoes yet.
         terminal.flushInput();
-        // A query may still be unanswered: the reply can land LONG after
-        // the last frame (a busy/background window answers late; the
-        // foreground answers in <1 ms). While a query is in flight, READ
-        // the reply off the tty — raw mode is still on, so cooked echo can
-        // never see it — and end the wait the moment it arrives. Bounded
-        // at ~720 ms: 24 × 30 ms polls; every gap flushes too, so a reply
-        // that slips past is dropped, not echoed. Gated on cpr_ever: a
-        // terminal that never answered a DSR exits with zero pause. A
-        // dropped stale CPR is harmless (the app is exiting; nobody
-        // compares it against a parked cursor anymore).
-        {
-            // Wait for a QUIET window after the last query, regardless of
-            // the in-flight flag: the flag is cleared by paths that do not
-            // retract the query already on the wire (the clamp stop, the
-            // age cap), and a reply to THAT query still comes. Measured in
-            // a real Ghostty: the reply lands within 1 ms, but a busy
-            // window answers late — give it 300 ms of silence, cap 2 s.
+        // A query may still be unanswered: the reply can land after the
+        // last frame (a busy/background window answers late; the
+        // foreground answers in <1 ms). READ the reply off the tty while
+        // raw mode is still on, so cooked echo can never see it. Gated on
+        // cpr_ever: a terminal that never answered a DSR (and
+        // never sends Kitty acks worth waiting for) exits with zero
+        // pause. Measured in a real Ghostty the reply lands within 1 ms,
+        // so 100 ms of silence (cap 500 ms) is enough — the pre-root-
+        // cause 300 ms / 2 s unconditional window made every exit feel
+        // sluggish for nothing.
+        if (self.cpr_ever.load(.acquire)) {
             var quiet_ms: i32 = 0;
             var waited: i32 = 0;
-            while (waited < 2000 and quiet_ms < 300) {
+            while (waited < 500 and quiet_ms < 100) {
                 var buf: [64]u8 = undefined;
-                const n = pollInput(&buf, 30);
-                waited += 30;
+                const n = pollInput(&buf, 25);
+                waited += 25;
                 if (n == 0) {
-                    quiet_ms += 30;
+                    quiet_ms += 25;
                     continue;
                 }
                 // Anything arrived (a CPR, a split reply tail): drop it and
@@ -7006,25 +7000,14 @@ pub const TUI = struct {
         // Cooked mode LAST: from here the tty belongs to the shell.
         terminal.leaveRawMode();
         tty_log.log(self.io, "RESTORE-COOKED", "");
-        // A DSR reply can land in the tcsetattr→exit window (past every
-        // drain above) and, with ECHO now on, the kernel hands it to the
-        // shell as literal input — the observed "^[[37;1R" at the prompt
-        // after choosing Trust and quitting immediately. A single flush
-        // misses replies that arrive milliseconds AFTER it, so poll-drain:
-        // keep flushing until ~400ms pass with nothing arriving (a real
-        // keystroke typed blindly during exit gets dropped too — acceptable
-        // at exit). The tty queue is ours until this process exits.
-        var quiet_ms: i32 = 0;
-        while (quiet_ms < 1500) : (quiet_ms += 50) {
-            if (pollInput(&[_]u8{}, 50) == 0) continue;
-            // Anything arrived: drop it (a late DSR reply) and restart the
-            // quiet window — a busy terminal's answer can lag the query by
-            // 500ms+ (iTerm2, after a heavy repaint like the first-trust
-            // reload frame).
-            terminal.flushInput();
-            quiet_ms = 0;
-        }
-        terminal.flushInput();
+        // The pre-cooked quiet window above already proved the terminal
+        // idle (100 ms silence) while ECHO was still off, so nothing the
+        // terminal would answer is in flight here. One short grace poll
+        // catches a reply slipping through the tcsetattr boundary; the old
+        // unconditional 1.5 s poll-drain made every exit feel dead slow
+        // and guarded against a leak that the source fix (no DSR before
+        // the alt screen, no DSR after /quit) eliminated.
+        drainInputGrace();
         self.term_restored = true;
     }
 
