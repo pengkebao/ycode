@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>快速开始 · YCODE Wiki</title>
+<meta name="description" content="ycode 安装、第一次使用、命令行参数、非交互模式。">
+<link rel="icon" type="image/svg+xml" href="/icons/favicon.svg">
+<link rel="stylesheet" href="wiki.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/"><img class="brand-logo-img" src="/logo-icon.png" alt="" width="28" height="28" style="border-radius:7px;vertical-align:middle"> <span style="font-weight:700;letter-spacing:0.04em">YCODE</span></a>
+  <nav>
+    <a href="/">首页</a>
+    <a href="/#install">安装</a>
+    <a href="/wiki/index.html" class="on">Wiki</a>
+    <a href="https://github.com/pengkebao/ycode">GitHub</a>
+  </nav>
+</header>
+<div class="wrap">
+<aside class="side">
+  <div class="grp">入门</div>
+  <a href="start.html" class="on">快速开始</a>
+  <a href="commands.html">命令与快捷键</a>
+  <div class="grp">配置</div>
+  <a href="config.html">配置详解</a>
+  <a href="permissions.html">权限门</a>
+  <a href="security.html">信任与安全模型</a>
+  <div class="grp">扩展</div>
+  <a href="mcp.html">MCP 服务器</a>
+  <a href="subagents.html">Subagent 与 Skills</a>
+  <div class="grp">其他</div>
+  <a href="troubleshooting.html">故障排查</a>
+</aside>
+<main class="content">
+<h1>快速开始</h1>
+<p class="lede">从下载到第一次对话，通常不超过两分钟。</p>
+
+<h2>安装</h2>
+<h3>一键安装（推荐）</h3>
+<pre><code>curl -fsSL https://ycode.yumakeji.cn/install.sh | sh        <span class="cm"># macOS / Linux</span></code></pre>
+<pre><code>irm https://ycode.yumakeji.cn/install.ps1 | iex              <span class="cm"># Windows PowerShell</span></code></pre>
+<p>校验 SHA256 后装到 <code>~/.local/bin/ycode</code>。主源不可达时自动切 GitHub Releases 镜像。</p>
+<p>环境变量：<code>YCODE_VERSION=0.4.2</code> 指定版本、<code>YCODE_VARIANT=musl</code> 用 Linux musl 版、<code>YCODE_INSTALL_DIR=…</code> 改安装目录。</p>
+
+<h3>离线安装</h3>
+<p>二进制本身就是安装器——从官网或 GitHub Releases 拿到任意一个可执行文件：</p>
+<pre><code>./ycode-macos-arm64 --install        <span class="cm"># 把自己拷到 ~/.local/bin/ycode</span></code></pre>
+<p>目的地已有旧版会自动替换，全程离线。</p>
+
+<h3>升级</h3>
+<pre><code>ycode --update            <span class="cm"># 最新版</span>
+ycode --update v0.4.2     <span class="cm"># 指定版本</span></code></pre>
+
+<h3>从源码构建</h3>
+<pre><code>git clone https://github.com/pengkebao/ycode && cd ycode
+zig build                                        <span class="cm"># Zig 0.17，无其它依赖</span>
+./zig-out/bin/ycode</code></pre>
+
+<h2>第一次使用</h2>
+<p>不需要任何初始化。启动时自动创建 <code>~/.ycode/</code>，内置 34 个 provider / 1295 个模型的目录，<strong>只显示已配置凭据的 provider</strong>：</p>
+<ul>
+  <li><strong>已有 API key 环境变量</strong>（<code>OPENAI_API_KEY</code> / <code>ANTHROPIC_API_KEY</code> / <code>DEEPSEEK_API_KEY</code> / <code>GEMINI_API_KEY</code> …）：直接可用，模型自动出现。</li>
+  <li><strong>什么都没有</strong>：TUI 照常启动；输入 <code>/login</code> 选 provider → 粘贴 key → 写入 <code>auth.json</code> 并切到该 provider 的默认模型，立刻能对话。</li>
+  <li><strong>自定义 / 兼容 OpenAI 的服务</strong>：写到 <code>~/.ycode/models.json</code>（<a href="config.html">配置详解</a>）。</li>
+</ul>
+<p>首次在某个目录使用会提示<strong>信任确认</strong>——这是安全门，不是报错（<a href="security.html">信任与安全模型</a>）。</p>
+
+<h2>三种运行模式</h2>
+<table>
+<tr><th>模式</th><th>命令</th><th>用途</th></tr>
+<tr><td>交互 TUI</td><td><code>ycode</code></td><td>日常使用，全屏终端界面</td></tr>
+<tr><td>单条模式</td><td><code>ycode -p "问题"</code></td><td>脚本/CI 里跑一次，输出到 stdout</td></tr>
+<tr><td>JSON / RPC</td><td><code>ycode --mode json|rpc</code></td><td>程序化集成（事件流 / 双向控制）</td></tr>
+</table>
+
+<h2>常用命令行参数</h2>
+<table>
+<tr><th>参数</th><th>说明</th></tr>
+<tr><td><code>-p / --print</code></td><td>单条模式：参数是 prompt，跑完退出</td></tr>
+<tr><td><code>-m / --model</code></td><td>指定模型（<code>provider/model</code>，同名模型多提供方时用前缀）</td></tr>
+<tr><td><code>--provider</code> / <code>--api-key</code></td><td>指定提供方 / 临时 key（不写入 auth.json）</td></tr>
+<tr><td><code>-c / --continue</code></td><td>继续当前目录最近的会话</td></tr>
+<tr><td><code>-r / --resume</code></td><td>恢复指定会话（不带值列出会话选择）</td></tr>
+<tr><td><code>--fork</code> / <code>--name</code></td><td>从已有会话分叉 / 给会话命名</td></tr>
+<tr><td><code>-t / --tools</code> / <code>-xt</code> / <code>-nt</code></td><td>限定 / 排除 / 禁用工具集</td></tr>
+<tr><td><code>-a / --approve</code> / <code>-na</code></td><td>自动批准 / 关闭自动批准（<a href="permissions.html">权限门</a>）</td></tr>
+<tr><td><code>--thinking</code></td><td>思考档位 off/low/medium/high/max</td></tr>
+<tr><td><code>--cwd</code></td><td>指定工作目录（会话按目录隔离）</td></tr>
+<tr><td><code>--no-mcp</code> / <code>--no-context-files</code></td><td>跳过 MCP 加载 / 跳过 AGENTS.md 注入</td></tr>
+<tr><td><code>--list-models</code> / <code>--list-sessions</code></td><td>列出可用模型 / 会话</td></tr>
+<tr><td><code>@file</code></td><td>把文件内容附加到 prompt</td></tr>
+<tr><td><code>ycode mcp …</code></td><td>MCP 子命令：<code>add|remove|list|login|logout</code></td></tr>
+</table>
+<p class="lede">完整清单见 <code>ycode --help</code>。诊断开关：<code>--verbose</code>（stderr 输出传输/重试诊断）、<code>--quiet</code>（抑制提示）。</p>
+
+  <div class="pn">
+    <a href="index.html"><span class="dir">← 上一页</span>Wiki 目录</a>
+    <a href="commands.html"><span class="dir">下一页 →</span>命令与快捷键</a>
+  </div>
+</main>
+</div>
+</body>
+</html>

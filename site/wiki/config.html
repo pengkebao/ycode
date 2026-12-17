@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>配置详解 · YCODE Wiki</title>
+<meta name="description" content="ycode settings.json、models.json、项目级配置、CLI 工具绑定。">
+<link rel="icon" type="image/svg+xml" href="/icons/favicon.svg">
+<link rel="stylesheet" href="wiki.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/"><img class="brand-logo-img" src="/logo-icon.png" alt="" width="28" height="28" style="border-radius:7px;vertical-align:middle"> <span style="font-weight:700;letter-spacing:0.04em">YCODE</span></a>
+  <nav>
+    <a href="/">首页</a>
+    <a href="/#install">安装</a>
+    <a href="/wiki/index.html" class="on">Wiki</a>
+    <a href="https://github.com/pengkebao/ycode">GitHub</a>
+  </nav>
+</header>
+<div class="wrap">
+<aside class="side">
+  <div class="grp">入门</div>
+  <a href="start.html">快速开始</a>
+  <a href="commands.html">命令与快捷键</a>
+  <div class="grp">配置</div>
+  <a href="config.html" class="on">配置详解</a>
+  <a href="permissions.html">权限门</a>
+  <a href="security.html">信任与安全模型</a>
+  <div class="grp">扩展</div>
+  <a href="mcp.html">MCP 服务器</a>
+  <a href="subagents.html">Subagent 与 Skills</a>
+  <div class="grp">其他</div>
+  <a href="troubleshooting.html">故障排查</a>
+</aside>
+<main class="content">
+<h1>配置详解</h1>
+<p class="lede">所有配置都在智能体目录 <code>~/.ycode/</code>（环境变量 <code>YCODE_AGENT_DIR</code> 可改位置）。TUI 里 <code>/settings</code> 的每一项都会写回 <code>settings.json</code>——只写非默认值的键，文件保持精简。</p>
+
+<h2>文件一览</h2>
+<table>
+<tr><th>文件</th><th>作用</th></tr>
+<tr><td><code>settings.json</code></td><td>默认模型、主题、行为开关（35 项）</td></tr>
+<tr><td><code>models.json</code></td><td>自定义 provider / 模型</td></tr>
+<tr><td><code>auth.json</code></td><td>provider 凭据（<code>/login</code> 写入）</td></tr>
+<tr><td><code>mcp.json</code></td><td>MCP 服务器（<a href="mcp.html">MCP</a>）</td></tr>
+<tr><td><code>trust.json</code></td><td>项目信任决定（<a href="security.html">信任</a>）</td></tr>
+<tr><td><code>themes/*.json</code></td><td>自定义主题</td></tr>
+<tr><td><code>skills/</code>、<code>prompts/</code>、<code>agents/</code></td><td>技能 / prompt 模板 / 子代理（<a href="subagents.html">扩展</a>）</td></tr>
+<tr><td><code>SYSTEM.md</code></td><td>整替换内置系统提示词</td></tr>
+<tr><td><code>APPEND_SYSTEM.md</code></td><td>在系统提示词后追加一段</td></tr>
+</table>
+
+<h2>settings.json</h2>
+<pre><code>{
+  <span class="kw">"defaultProvider"</span>: "my-provider",
+  <span class="kw">"defaultModel"</span>: "my-model",
+  <span class="kw">"theme"</span>: "dark",                    <span class="cm">// dark | light | 自定义主题名</span>
+  <span class="kw">"tuiMode"</span>: "fullscreen",            <span class="cm">// auto | regular | fullscreen</span>
+  <span class="kw">"permissionMode"</span>: "custom",         <span class="cm">// off | strict | custom（见权限门）</span>
+  <span class="kw">"compaction"</span>: { <span class="kw">"enabled"</span>: true, <span class="kw">"reserveTokens"</span>: 16384, <span class="kw">"keepRecentTokens"</span>: 20000 },
+  <span class="kw">"retry"</span>: { <span class="kw">"enabled"</span>: true, <span class="kw">"max_retries"</span>: 3, <span class="kw">"base_delay_ms"</span>: 2000 },
+  <span class="kw">"webSearch"</span>: { <span class="kw">"provider"</span>: "auto", <span class="kw">"tavilyKey"</span>: "..." },
+  <span class="kw">"memory"</span>: { <span class="kw">"useProject"</span>: true }    <span class="cm">// 启用项目级记忆库</span>
+}</code></pre>
+<p>常用键速查：</p>
+<table>
+<tr><th>键</th><th>说明</th></tr>
+<tr><td><code>theme</code></td><td>主题名；自定义主题放 <code>themes/&lt;name&gt;.json</code></td></tr>
+<tr><td><code>tuiMode</code></td><td><code>fullscreen</code>（默认，备用屏）/ <code>regular</code>（普通滚动）</td></tr>
+<tr><td><code>defaultThinkingLevel</code></td><td>默认思考档位；每模型可单独设（<code>/settings</code> 子菜单）</td></tr>
+<tr><td><code>enabledModels</code></td><td>模型过滤模式（<code>provider/id</code> 或通配）</td></tr>
+<tr><td><code>showImages</code> / <code>imageWidthCells</code></td><td>工具结果图片渲染开关 / 宽度（默认 60 列）</td></tr>
+<tr><td><code>steeringMode</code> / <code>followUpMode</code></td><td>运行中排队消息的处理方式（one-at-a-time / all）</td></tr>
+<tr><td><code>defaultProjectTrust</code></td><td>新项目默认信任行为：ask（默认）/ always / never</td></tr>
+<tr><td><code>contextFiles</code></td><td>是否注入 AGENTS.md / CLAUDE.md（默认 true）</td></tr>
+<tr><td><code>hideThinkingBlock</code></td><td>隐藏思考块</td></tr>
+</table>
+
+<h2>models.json — 自定义 provider</h2>
+<pre><code>{
+  <span class="kw">"providers"</span>: {
+    <span class="kw">"my-provider"</span>: {
+      <span class="kw">"baseUrl"</span>: "https://api.example.com/v1",
+      <span class="kw">"api"</span>: "openai-completions",
+      <span class="kw">"apiKey"</span>: "sk-...",
+      <span class="kw">"models"</span>: [{
+        <span class="kw">"id"</span>: "my-model",
+        <span class="kw">"name"</span>: "My Model",
+        <span class="kw">"contextWindow"</span>: 128000,
+        <span class="kw">"maxTokens"</span>: 8192,
+        <span class="kw">"reasoning"</span>: true
+      }]
+    }
+  }
+}</code></pre>
+<p><code>apiKey</code> 支持三种写法：字面量、<code>$ENV_VAR</code>（从环境变量取）、<code>!command</code>（命令输出）。凭据回退顺序：models.json apiKey → auth.json → 内置环境变量。</p>
+
+<h2>项目级配置（&lt;项目&gt;/.ycode/）</h2>
+<p>受信任的项目可以放一组项目级资源，<strong>未信任的项目一律跳过</strong>：</p>
+<table>
+<tr><th>文件/目录</th><th>作用</th></tr>
+<tr><td><code>settings.json</code></td><td>覆盖全局同名键（<code>permission</code> / <code>commandTools</code> 是追加合并）</td></tr>
+<tr><td><code>mcp.json</code></td><td>项目 MCP 服务器（同名覆盖全局）</td></tr>
+<tr><td><code>skills/</code> <code>prompts/</code> <code>agents/</code></td><td>项目技能 / 模板 / 子代理（同名 shadow 用户级）</td></tr>
+<tr><td><code>SYSTEM.md</code></td><td>整替换系统提示词（项目优先，全局兜底）</td></tr>
+<tr><td><code>themes/*.json</code></td><td>项目主题</td></tr>
+<tr><td><code>memory/</code></td><td>项目记忆库（需全局 <code>"memory": {"useProject": true}</code>）</td></tr>
+</table>
+<p>项目根（及祖先目录）的 <code>AGENTS.md</code> / <code>CLAUDE.md</code> 自动注入为项目指令；<code>contextFiles: false</code> 或 <code>--no-context-files</code> 关闭。</p>
+
+<h2>commandTools — 绑定 CLI 工具</h2>
+<p>把 shell 命令注册成模型可直接调用的工具，不用写代码：</p>
+<pre><code>{
+  <span class="kw">"commandTools"</span>: [{
+    <span class="kw">"name"</span>: "release",
+    <span class="kw">"command"</span>: "bash tools/release.sh ${version}",
+    <span class="kw">"description"</span>: "Build a release. version: semver like 0.4.2",
+    <span class="kw">"argsStyle"</span>: "argv",
+    <span class="kw">"timeoutSec"</span>: 600,
+    <span class="kw">"schema"</span>: {
+      <span class="kw">"type"</span>: "object",
+      <span class="kw">"properties"</span>: { <span class="kw">"version"</span>: { <span class="kw">"type"</span>: "string" } },
+      <span class="kw">"required"</span>: ["version"]
+    }
+  }]
+}</code></pre>
+<table>
+<tr><th>字段</th><th>说明</th></tr>
+<tr><td><code>name</code></td><td>仅 <code>[A-Za-z0-9_]</code>；同名后者覆盖前者</td></tr>
+<tr><td><code>command</code></td><td>经 <code>/bin/sh -c</code> 执行，工作目录为当前项目</td></tr>
+<tr><td><code>argsStyle</code></td><td><code>argv</code>：<code>${key}</code> 替换为 shell-quoted 参数（schema 未声明的 key 直接拒绝，防注入）；缺省 <code>stdin</code>：JSON 参数整体从 stdin 管入</td></tr>
+<tr><td><code>schema</code></td><td>JSON Schema，声明模型可传的参数（argv 模式必须声明）</td></tr>
+<tr><td><code>timeoutSec</code></td><td>默认 120，上限 3600</td></tr>
+<tr><td><code>maxOutputBytes</code></td><td>stdout 捕获上限，默认 4KiB，上限 8MiB</td></tr>
+</table>
+<p>结果协议：stdout 是结果文本；非零退出码 → 工具报错并附 stderr。同文件 <code>"env": { "KEY": "..." }</code> 注入环境变量（支持字面量 / <code>$ENV</code> / <code>!cmd</code>）。保存后 <code>/reload</code> 或重启生效。commandTools 与 bash 一样受<a href="permissions.html">权限规则</a>约束。</p>
+
+  <div class="pn">
+    <a href="commands.html"><span class="dir">← 上一页</span>命令与快捷键</a>
+    <a href="permissions.html"><span class="dir">下一页 →</span>权限门</a>
+  </div>
+</main>
+</div>
+</body>
+</html>

@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>故障排查 · YCODE Wiki</title>
+<meta name="description" content="ycode 常见问题：连接、权限、终端显示、会话。">
+<link rel="icon" type="image/svg+xml" href="/icons/favicon.svg">
+<link rel="stylesheet" href="wiki.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/"><img class="brand-logo-img" src="/logo-icon.png" alt="" width="28" height="28" style="border-radius:7px;vertical-align:middle"> <span style="font-weight:700;letter-spacing:0.04em">YCODE</span></a>
+  <nav>
+    <a href="/">首页</a>
+    <a href="/#install">安装</a>
+    <a href="/wiki/index.html" class="on">Wiki</a>
+    <a href="https://github.com/pengkebao/ycode">GitHub</a>
+  </nav>
+</header>
+<div class="wrap">
+<aside class="side">
+  <div class="grp">入门</div>
+  <a href="start.html">快速开始</a>
+  <a href="commands.html">命令与快捷键</a>
+  <div class="grp">配置</div>
+  <a href="config.html">配置详解</a>
+  <a href="permissions.html">权限门</a>
+  <a href="security.html">信任与安全模型</a>
+  <div class="grp">扩展</div>
+  <a href="mcp.html">MCP 服务器</a>
+  <a href="subagents.html">Subagent 与 Skills</a>
+  <div class="grp">其他</div>
+  <a href="troubleshooting.html" class="on">故障排查</a>
+</aside>
+<main class="content">
+<h1>故障排查</h1>
+<p class="lede">按症状找答案。多数问题先看 <code>/debug</code> 和 <code>--verbose</code> 输出。</p>
+
+<h2>连接与模型</h2>
+<ul>
+  <li><strong>footer 显示 unknown / 没有模型</strong>——没有已配置的凭据。<code>/login</code> 选 provider 粘贴 key，或设 <code>OPENAI_API_KEY</code> 等环境变量后重启。</li>
+  <li><strong>请求超时 / 卡住</strong>——<code>--verbose</code> 看传输诊断；代理环境检查 <code>https_proxy</code>；<code>/settings</code> 里调 HTTP idle timeout。TCP 连接阶段（SYN 黑洞，常见于国内访问部分 API）会等系统超时（~75s），期间 ESC 只中断读阶段。</li>
+  <li><strong>重试不停</strong>——<code>esc</code> 可取消自动重试；<code>settings.json</code> 的 <code>retry.max_retries</code> 调小或 <code>"retry": {"enabled": false}</code> 关闭。</li>
+  <li><strong>自定义服务 401/404</strong>——检查 <code>models.json</code> 的 <code>baseUrl</code>（要不要带 <code>/v1</code>）、<code>api</code> 类型、apiKey 写法（<code>$ENV_VAR</code> 要环境变量真的存在）。</li>
+</ul>
+
+<h2>权限与信任</h2>
+<ul>
+  <li><strong>每次写文件都问</strong>——权限规则把 <code>edit</code> 设成了 ask；<a href="permissions.html">权限门</a>里改 allow，或 <code>-a</code> 启动。</li>
+  <li><strong>headless（-p）静默放行了不该放行的</strong>——非交互模式 ask 默认降级 allow。要「宁拒勿放」用 <code>"permissionMode": "strict"</code>。</li>
+  <li><strong>项目配置不生效</strong>——项目未信任。进项目跑 <code>/trust</code> 信任它；或检查 <code>defaultProjectTrust</code>。</li>
+  <li><strong>commandTools 没出现</strong>——保存后需 <code>/reload</code> 或重启；项目级条目要求项目已信任；<code>name</code> 只能 <code>[A-Za-z0-9_]</code>。</li>
+</ul>
+
+<h2>终端显示</h2>
+<ul>
+  <li><strong>退出后残留面板/乱码</strong>——旧版本问题，<code>ycode --update</code>。v0.4.2 已修复 trust 面板残留与 CPR 泄露。</li>
+  <li><strong>中文宽度不对（边框错位）</strong>——确认终端支持 Unicode 宽度 9（Noto Sans Mono CJK / 等宽中文字体）；Ghostty / iTerm2 / Windows Terminal 均可。</li>
+  <li><strong>Windows 上颜色/光标异常</strong>——conhost 需 VT 模式（ycode 自动开启）；建议 Windows Terminal。</li>
+  <li><strong>图片不显示</strong>——<code>/settings</code> 的 Show images 是否开着；宽度 <code>imageWidthCells</code> 调小。</li>
+  <li><strong>字体缺 braille 点（spinner 变方块）</strong>——换字体，或旧版 conhost 会自动降级为条状 spinner。</li>
+</ul>
+
+<h2>会话</h2>
+<ul>
+  <li><strong>恢复不了之前的会话</strong>——会话按工作目录隔离：<code>-r</code> 在<strong>原目录</code>下跑；<code>--list-sessions</code> 看有哪些。会话存在 <code>~/.ycode/sessions/</code>。</li>
+  <li><strong>上下文太长想瘦身</strong>——<code>/compact</code> 手动压缩；自动压缩在接近窗口上限时触发（<code>compaction.reserveTokens</code> 可调）。</li>
+  <li><strong>想回到改动前的代码</strong>——<code>/rewind</code> 列检查点，<code>/rewind 1</code> 回滚最新。检查点是代码快照，独立于会话树。</li>
+  <li><strong>分叉实验</strong>——<code>/tree</code> 切分支、<code>/fork</code> 从历史消息分叉，原分支不受影响。</li>
+</ul>
+
+<h2>性能</h2>
+<ul>
+  <li><strong>启动慢</strong>——MCP 服务器握手占大头：<code>--no-mcp</code> 验证；给慢服务器调 <code>timeout</code>。</li>
+  <li><strong>退出慢</strong>——旧版本无条件排水 300ms+；v0.4.2 起只在发生过 CPR 时等 100ms。</li>
+  <li><strong>大仓库 read 慢</strong>——read 工具默认截断 2000 行 / 50KB，用 offset/limit 分段读。</li>
+</ul>
+
+<h2>求助</h2>
+<p><code>/bug</code> 生成带环境信息的报告 → <a href="https://github.com/pengkebao/ycode/issues">GitHub Issues</a>。报告里别贴 API key（<code>auth.json</code> 内容会自动脱敏）。</p>
+
+  <div class="pn">
+    <a href="subagents.html"><span class="dir">← 上一页</span>Subagent 与 Skills</a>
+    <span></span>
+  </div>
+</main>
+</div>
+</body>
+</html>

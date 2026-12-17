@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>权限门 · YCODE Wiki</title>
+<meta name="description" content="ycode 权限系统：allow/ask/deny 规则、permissionMode 三种模式。">
+<link rel="icon" type="image/svg+xml" href="/icons/favicon.svg">
+<link rel="stylesheet" href="wiki.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/"><img class="brand-logo-img" src="/logo-icon.png" alt="" width="28" height="28" style="border-radius:7px;vertical-align:middle"> <span style="font-weight:700;letter-spacing:0.04em">YCODE</span></a>
+  <nav>
+    <a href="/">首页</a>
+    <a href="/#install">安装</a>
+    <a href="/wiki/index.html" class="on">Wiki</a>
+    <a href="https://github.com/pengkebao/ycode">GitHub</a>
+  </nav>
+</header>
+<div class="wrap">
+<aside class="side">
+  <div class="grp">入门</div>
+  <a href="start.html">快速开始</a>
+  <a href="commands.html">命令与快捷键</a>
+  <div class="grp">配置</div>
+  <a href="config.html">配置详解</a>
+  <a href="permissions.html" class="on">权限门</a>
+  <a href="security.html">信任与安全模型</a>
+  <div class="grp">扩展</div>
+  <a href="mcp.html">MCP 服务器</a>
+  <a href="subagents.html">Subagent 与 Skills</a>
+  <div class="grp">其他</div>
+  <a href="troubleshooting.html">故障排查</a>
+</aside>
+<main class="content">
+<h1>权限门</h1>
+<p class="lede">ycode 的每个工具调用（写文件、跑命令、联网）都先过权限规则。规则写在 <code>settings.json</code> 的 <code>permission</code> 键里（全局 <code>~/.ycode/settings.json</code> 或项目 <code>.ycode/settings.json</code>）。</p>
+
+<h2>三种动作</h2>
+<table>
+<tr><th>动作</th><th>行为</th></tr>
+<tr><td><code>allow</code></td><td>静默执行</td></tr>
+<tr><td><code>ask</code></td><td>弹出批准面板，等你确认（GUI 用审批 Gate；TUI 内联确认）</td></tr>
+<tr><td><code>deny</code></td><td>拒绝，并把错误反馈给模型（模型知道被拒了，会换思路）</td></tr>
+</table>
+
+<h2>规则写法</h2>
+<pre><code>{
+  <span class="kw">"permission"</span>: {
+    <span class="kw">"tools"</span>: {
+      <span class="kw">"read"</span>: "allow",
+      <span class="kw">"edit"</span>: "ask",
+      <span class="kw">"rm"</span>: "deny",
+      <span class="kw">"web_*"</span>: "ask"
+    },
+    <span class="kw">"bash"</span>: {
+      <span class="kw">"git push*"</span>: "ask",
+      <span class="kw">"npm install*"</span>: "ask",
+      <span class="kw">"rm *"</span>: "deny",
+      <span class="kw">"git status*"</span>: "allow",
+      <span class="kw">"*"</span>: "allow"
+    },
+    <span class="kw">"default"</span>: "allow"
+  }
+}</code></pre>
+<ul>
+  <li><code>tools</code>：按工具名匹配，支持 <code>*</code> 通配（<code>web_*</code> 命中 <code>web_search</code> / <code>web_fetch</code>）。</li>
+  <li><code>bash</code>：按命令前缀通配匹配整条 shell 命令。<code>"*"</code> 是兜底规则。</li>
+  <li><strong>匹配顺序：具体规则优先于通配</strong>——<code>git status*</code> 的 allow 会盖过 <code>*</code> 的 ask。</li>
+  <li>没匹配到任何规则 → 用 <code>default</code>（默认 <code>allow</code>）。</li>
+</ul>
+
+<h2>permissionMode 三种模式</h2>
+<table>
+<tr><th>模式</th><th>settings.json</th><th>行为</th></tr>
+<tr><td>off（默认）</td><td>不写或 <code>"off"</code></td><td>只用 <code>permission</code> 规则；没规则就默认放行</td></tr>
+<tr><td>strict</td><td><code>"strict"</code></td><td>所有 <code>ask</code> 降级为 <code>deny</code>——没有交互批准渠道时（headless <code>-p</code>、TUI 无审批通道）ask 直接拒绝，而不是放行</td></tr>
+<tr><td>custom</td><td><code>"custom"</code></td><td>显式启用 <code>permission</code> 规则集（规则行为与 off 相同，此值用于标记"我在用自定义规则"）</td></tr>
+</table>
+<div class="note warn"><span class="tag">注意</span>非交互模式（<code>-p</code>）没有交互批准渠道：<code>ask</code> 默认<strong>降级为 allow</strong>（放行）。headless 场景建议 <code>--strict-permissions</code> 语义（<code>permissionMode: "strict"</code>）——宁可拒绝也不静默放行。</div>
+
+<h2>CLI 开关</h2>
+<table>
+<tr><th>参数</th><th>效果</th></tr>
+<tr><td><code>-a / --approve</code></td><td>自动批准所有 ask（yolo 模式）</td></tr>
+<tr><td><code>-na / --no-approve</code></td><td>关闭自动批准</td></tr>
+<tr><td><code>-t / --tools</code></td><td>只启用指定工具（限定工具集，规则仍生效）</td></tr>
+<tr><td><code>-xt / --exclude-tools</code></td><td>排除指定工具</td></tr>
+<tr><td><code>-nt / --no-tools</code></td><td>禁用全部工具（纯对话）</td></tr>
+</table>
+
+<h2>典型配方</h2>
+<h3>只读分析（安全）</h3>
+<pre><code>{ <span class="kw">"permission"</span>: { <span class="kw">"tools"</span>: { <span class="kw">"*"</span>: "deny", <span class="kw">"read"</span>: "allow", <span class="kw">"grep"</span>: "allow", <span class="kw">"find"</span>: "allow", <span class="kw">"ls"</span>: "allow" }, <span class="kw">"default"</span>: "deny" } }</code></pre>
+<h3>开发流（写放行、危险命令确认）</h3>
+<pre><code>{
+  <span class="kw">"permission"</span>: {
+    <span class="kw">"tools"</span>: { <span class="kw">"web_*"</span>: "ask" },
+    <span class="kw">"bash"</span>: { <span class="kw">"git push*"</span>: "ask", <span class="kw">"rm *"</span>: "deny", <span class="kw">"sudo *"</span>: "deny", <span class="kw">"*"</span>: "allow" },
+    <span class="kw">"default"</span>: "allow"
+  }
+}</code></pre>
+<h3>CI / headless（拒绝一切需确认的）</h3>
+<pre><code><span class="cm">// settings.json</span>
+{ <span class="kw">"permissionMode"</span>: "strict" }</code></pre>
+
+  <div class="pn">
+    <a href="config.html"><span class="dir">← 上一页</span>配置详解</a>
+    <a href="security.html"><span class="dir">下一页 →</span>信任与安全模型</a>
+  </div>
+</main>
+</div>
+</body>
+</html>

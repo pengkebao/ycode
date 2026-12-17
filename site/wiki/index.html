@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wiki · YCODE</title>
+<meta name="description" content="ycode 使用文档：快速开始、命令、配置、权限门、安全模型、MCP、subagent、故障排查。">
+<link rel="icon" type="image/svg+xml" href="/icons/favicon.svg">
+<link rel="stylesheet" href="wiki.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/"><img class="brand-logo-img" src="/logo-icon.png" alt="" width="28" height="28" style="border-radius:7px;vertical-align:middle"> <span style="font-weight:700;letter-spacing:0.04em">YCODE</span></a>
+  <nav>
+    <a href="/">首页</a>
+    <a href="/#install">安装</a>
+    <a href="/wiki/index.html" class="on">Wiki</a>
+    <a href="https://github.com/pengkebao/ycode">GitHub</a>
+  </nav>
+</header>
+<div class="wrap">
+<aside class="side">
+  <div class="grp">入门</div>
+  <a href="start.html">快速开始</a>
+  <a href="commands.html">命令与快捷键</a>
+  <div class="grp">配置</div>
+  <a href="config.html">配置详解</a>
+  <a href="permissions.html">权限门</a>
+  <a href="security.html">信任与安全模型</a>
+  <div class="grp">扩展</div>
+  <a href="mcp.html">MCP 服务器</a>
+  <a href="subagents.html">Subagent 与 Skills</a>
+  <div class="grp">其他</div>
+  <a href="troubleshooting.html">故障排查</a>
+</aside>
+<main class="content">
+  <h1>ycode Wiki</h1>
+  <p class="lede">ycode 是 Zig 编写的终端 AI 编程助手。这里收录它的全部用法：从安装到权限门、MCP、子代理——照着配，不用翻源码。</p>
+  <div class="cards">
+    <a class="card" href="start.html"><div class="t">快速开始</div><div class="d">安装、第一次使用、命令行参数、非交互模式。</div></a>
+    <a class="card" href="commands.html"><div class="t">命令与快捷键</div><div class="d">全部 26 个斜杠命令 + 快捷键，逐个说明。</div></a>
+    <a class="card" href="config.html"><div class="t">配置详解</div><div class="d">settings.json、models.json、项目级配置、CLI 工具绑定。</div></a>
+    <a class="card" href="permissions.html"><div class="t">权限门</div><div class="d">allow / ask / deny 规则怎么写，permissionMode 三种模式的区别。</div></a>
+    <a class="card" href="security.html"><div class="t">信任与安全模型</div><div class="d">项目信任（/trust）是什么、保护什么、什么时候会提示。</div></a>
+    <a class="card" href="mcp.html"><div class="t">MCP 服务器</div><div class="d">mcp.json 格式、stdio/HTTP 两种传输、工具暴露策略。</div></a>
+    <a class="card" href="subagents.html"><div class="t">Subagent 与 Skills</div><div class="d">自定义子代理（agents/*.md）和技能包（SKILL.md）。</div></a>
+    <a class="card" href="troubleshooting.html"><div class="t">故障排查</div><div class="d">常见问题：连不上、权限卡住、终端显示异常、会话管理。</div></a>
+  </div>
+  <h2>文档约定</h2>
+  <ul>
+    <li>所有配置都在 <code>~/.ycode/</code>（智能体目录，可用环境变量 <code>YCODE_AGENT_DIR</code> 覆盖）。</li>
+    <li>项目级配置在 <code>&lt;项目&gt;/.ycode/</code>，受信任门控——未信任的项目一律跳过（详见<a href="security.html">信任与安全模型</a>）。</li>
+    <li>代码块里的 <code>#</code> 是注释，JSON 里不写。</li>
+    <li>本 wiki 对应 v0.4.2；行为变化见 <a href="https://github.com/pengkebao/ycode/releases">GitHub Releases</a>。</li>
+  </ul>
+  <div class="pn">
+    <a href="/#install"><span class="dir">← 返回</span>官网首页</a>
+    <a href="start.html"><span class="dir">开始 →</span>快速开始</a>
+  </div>
+</main>
+</div>
+</body>
+</html>

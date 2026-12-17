@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Subagent 与 Skills · YCODE Wiki</title>
+<meta name="description" content="ycode 自定义子代理（agents/*.md）与技能包（SKILL.md）。">
+<link rel="icon" type="image/svg+xml" href="/icons/favicon.svg">
+<link rel="stylesheet" href="wiki.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/"><img class="brand-logo-img" src="/logo-icon.png" alt="" width="28" height="28" style="border-radius:7px;vertical-align:middle"> <span style="font-weight:700;letter-spacing:0.04em">YCODE</span></a>
+  <nav>
+    <a href="/">首页</a>
+    <a href="/#install">安装</a>
+    <a href="/wiki/index.html" class="on">Wiki</a>
+    <a href="https://github.com/pengkebao/ycode">GitHub</a>
+  </nav>
+</header>
+<div class="wrap">
+<aside class="side">
+  <div class="grp">入门</div>
+  <a href="start.html">快速开始</a>
+  <a href="commands.html">命令与快捷键</a>
+  <div class="grp">配置</div>
+  <a href="config.html">配置详解</a>
+  <a href="permissions.html">权限门</a>
+  <a href="security.html">信任与安全模型</a>
+  <div class="grp">扩展</div>
+  <a href="mcp.html">MCP 服务器</a>
+  <a href="subagents.html" class="on">Subagent 与 Skills</a>
+  <div class="grp">其他</div>
+  <a href="troubleshooting.html">故障排查</a>
+</aside>
+<main class="content">
+<h1>Subagent 与 Skills</h1>
+<p class="lede">两种扩展机制：subagent 是「派给专家的分身」（独立上下文、独立工具集、可换模型）；skill 是「按需加载的说明书」（模型自己决定何时读）。</p>
+
+<h2>Subagent（子代理）</h2>
+<p>定义在 <code>~/.ycode/agents/&lt;name&gt;.md</code>（全局）或 <code>&lt;项目&gt;/.ycode/agents/&lt;name&gt;.md</code>（项目，同名覆盖全局）。格式：frontmatter + 系统提示词正文：</p>
+<pre><code>---
+name: reviewer
+description: 代码审查专家——审 diff、计划、方案，用证据说话
+tools: read, grep, find, ls        <span class="cm"># 省略 = 继承父会话默认工具集</span>
+model: glm-4.6                     <span class="cm"># 省略 = 用父会话模型</span>
+thinking: high                     <span class="cm"># off/low/medium/high/max，可选</span>
+---
+你是代码审查专家。审查时：
+1. 只基于 diff 和实际文件下结论，引用文件:行号
+2. 按严重度分级：blocker / major / minor
+3. 给出可执行的修改建议，不要空泛评价</code></pre>
+<p>模型通过 <code>subagent</code> 工具调用它：<code>subagent({ agent: "reviewer", task: "review this diff" })</code>。子代理在<strong>独立上下文</strong>里跑——不污染主会话窗口，适合长任务（全库扫描、深度审查）。</p>
+<p>内置 agent 见 <code>src/tools/subagent.zig</code>；<code>/settings</code> 的 subagent 相关项可控制并发（todo-parallel）。</p>
+
+<h2>Skills（技能包）</h2>
+<p>一个 skill 是一个目录：<code>SKILL.md</code>（frontmatter + 指令）+ 可选的辅助文件（scripts/、references/、assets/）。发现位置（同名先发现者胜）：</p>
+<table>
+<tr><th>位置</th><th>作用域</th></tr>
+<tr><td><code>~/.ycode/skills/</code></td><td>用户级</td></tr>
+<tr><td><code>~/.agents/skills/</code></td><td>用户级（跨工具共享目录）</td></tr>
+<tr><td><code>&lt;项目&gt;/.ycode/skills/</code></td><td>项目级（受信任门控）</td></tr>
+<tr><td><code>&lt;项目&gt;/.agents/skills/</code></td><td>项目级</td></tr>
+</table>
+<p><code>SKILL.md</code> 格式（YAML 子集，单层 key: value）：</p>
+<pre><code>---
+name: pdf
+description: 处理 PDF 文件——读取、创建、审查，渲染优先
+disable-model-invocation: false    <span class="cm"># true = 模型不能主动用，只能 /skill:name 强制</span>
+---
+（正文：给模型的详细指令，模型按需 read 这个文件）</code></pre>
+<p>工作机制：</p>
+<ul>
+  <li>启动时只把每个 skill 的 <strong>name + description</strong> 放进系统提示词（省上下文）。</li>
+  <li>模型判断任务匹配时，自己用 <code>read</code> 工具读完整 <code>SKILL.md</code> 再干活。</li>
+  <li>你也可以 <code>/skill:pdf</code> 强制加载（<code>/settings</code> 的 Skill commands 开关控制）。</li>
+</ul>
+<div class="note"><span class="tag">subagent vs skill</span>subagent = 换一个人干（独立上下文/模型/工具）；skill = 给当前的人一份说明书（同上下文，按需展开）。长而独立的任务用 subagent，领域知识/操作规范用 skill。</div>
+
+<h2>Prompt 模板</h2>
+<p><code>~/.ycode/prompts/&lt;name&gt;.md</code> 是纯文本模板，<code>/&lt;name&gt;</code> 调用（类似 skill 但无 frontmatter、直接展开为消息）。项目级 <code>.ycode/prompts/</code> 同名覆盖。</p>
+
+  <div class="pn">
+    <a href="mcp.html"><span class="dir">← 上一页</span>MCP 服务器</a>
+    <a href="troubleshooting.html"><span class="dir">下一页 →</span>故障排查</a>
+  </div>
+</main>
+</div>
+</body>
+</html>

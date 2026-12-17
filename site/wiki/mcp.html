@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MCP 服务器 · YCODE Wiki</title>
+<meta name="description" content="ycode MCP 配置：mcp.json 格式、stdio/HTTP 传输、工具暴露策略。">
+<link rel="icon" type="image/svg+xml" href="/icons/favicon.svg">
+<link rel="stylesheet" href="wiki.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/"><img class="brand-logo-img" src="/logo-icon.png" alt="" width="28" height="28" style="border-radius:7px;vertical-align:middle"> <span style="font-weight:700;letter-spacing:0.04em">YCODE</span></a>
+  <nav>
+    <a href="/">首页</a>
+    <a href="/#install">安装</a>
+    <a href="/wiki/index.html" class="on">Wiki</a>
+    <a href="https://github.com/pengkebao/ycode">GitHub</a>
+  </nav>
+</header>
+<div class="wrap">
+<aside class="side">
+  <div class="grp">入门</div>
+  <a href="start.html">快速开始</a>
+  <a href="commands.html">命令与快捷键</a>
+  <div class="grp">配置</div>
+  <a href="config.html">配置详解</a>
+  <a href="permissions.html">权限门</a>
+  <a href="security.html">信任与安全模型</a>
+  <div class="grp">扩展</div>
+  <a href="mcp.html" class="on">MCP 服务器</a>
+  <a href="subagents.html">Subagent 与 Skills</a>
+  <div class="grp">其他</div>
+  <a href="troubleshooting.html">故障排查</a>
+</aside>
+<main class="content">
+<h1>MCP 服务器</h1>
+<p class="lede">MCP（Model Context Protocol）让 ycode 接入外部工具服务器——数据库、浏览器、内部 API。配置在 <code>mcp.json</code>，TUI 里 <code>/mcp</code> 管理，命令行 <code>ycode mcp add|remove|list|login|logout</code>。</p>
+
+<h2>配置文件</h2>
+<table>
+<tr><th>位置</th><th>作用域</th></tr>
+<tr><td><code>~/.ycode/mcp.json</code></td><td>全局（所有项目可用）</td></tr>
+<tr><td><code>&lt;项目&gt;/.ycode/mcp.json</code></td><td>项目级（受<a href="security.html">信任</a>门控，同名覆盖全局）</td></tr>
+</table>
+
+<h2>格式（stdio 服务器）</h2>
+<pre><code>{
+  <span class="kw">"servers"</span>: {
+    <span class="kw">"filesystem"</span>: {
+      <span class="kw">"command"</span>: "npx",
+      <span class="kw">"args"</span>: ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/dir"],
+      <span class="kw">"env"</span>: { <span class="kw">"SOME_KEY"</span>: "value" },
+      <span class="kw">"cwd"</span>: "/path/to/dir",
+      <span class="kw">"enabled"</span>: true,
+      <span class="kw">"timeout"</span>: 60
+    }
+  }
+}</code></pre>
+
+<h2>格式（HTTP 服务器）</h2>
+<pre><code>{
+  <span class="kw">"servers"</span>: {
+    <span class="kw">"my-api"</span>: {
+      <span class="kw">"kind"</span>: "http",
+      <span class="kw">"url"</span>: "https://mcp.example.com/sse",
+      <span class="kw">"headers"</span>: { <span class="kw">"Authorization"</span>: "Bearer $MCP_TOKEN" }
+    }
+  }
+}</code></pre>
+
+<h3>字段说明</h3>
+<table>
+<tr><th>字段</th><th>说明</th></tr>
+<tr><td><code>kind</code></td><td><code>stdio</code>（默认，起子进程走 stdin/stdout）或 <code>http</code>（Streamable HTTP）</td></tr>
+<tr><td><code>command</code> / <code>args</code></td><td>stdio 模式：要启动的程序与参数</td></tr>
+<tr><td><code>env</code></td><td>注入的环境变量（支持字面量 / <code>$ENV_VAR</code> / <code>!command</code>）</td></tr>
+<tr><td><code>url</code> / <code>headers</code></td><td>http 模式：端点与请求头</td></tr>
+<tr><td><code>cwd</code></td><td>子进程工作目录（默认当前项目）</td></tr>
+<tr><td><code>enabled</code></td><td>false = 跳过（保留配置）</td></tr>
+<tr><td><code>timeout</code></td><td>单请求超时秒数（默认 60），也约束连接握手</td></tr>
+<tr><td><code>protocol</code></td><td><code>auto</code>（默认，先试新版协议，被拒回退）或 <code>2026-07-28</code>（仅 stateless）</td></tr>
+<tr><td><code>exposure</code></td><td>工具暴露策略，见下</td></tr>
+</table>
+
+<h2>工具注册与暴露策略</h2>
+<p>服务器握手成功后，它的每个工具注册为 <code>mcp__&lt;server&gt;__&lt;tool&gt;</code>（例如 <code>mcp__filesystem__read_file</code>）。<code>exposure</code> 控制这些工具怎么呈现给模型：</p>
+<table>
+<tr><th>值</th><th>行为</th></tr>
+<tr><td><code>codemode</code>（默认）</td><td>不预先声明，模型用 <code>tool_search</code> 按需发现并激活</td></tr>
+<tr><td><code>deferred</code></td><td>同上（延迟发现）</td></tr>
+<tr><td><code>direct</code></td><td>启动即声明，模型直接可见（工具少时用这个）</td></tr>
+<tr><td><code>hidden</code></td><td>完全不注册</td></tr>
+</table>
+<p>per-tool 覆盖：<code>toolExposure</code> 字段，键是工具名或 <code>*</code> 模式，精确名优先。</p>
+<div class="note"><span class="tag">怎么选</span>工具多（&gt;10）用默认 codemode——省上下文窗口；小服务器（2-3 个工具）用 direct，模型不用多一步搜索。</div>
+
+<h2>命令行管理</h2>
+<pre><code>ycode mcp list                    <span class="cm"># 列出服务器与状态</span>
+ycode mcp add fs -- npx -y @modelcontextprotocol/server-filesystem /data
+ycode mcp remove fs
+ycode mcp login &lt;server&gt;          <span class="cm"># http 服务器凭据</span>
+ycode mcp logout &lt;server&gt;</code></pre>
+<p>TUI 里 <code>/mcp</code>：看每个服务器的连接状态、浏览它提供的工具、重连、切换全局/项目配置。</p>
+
+<h2>排错</h2>
+<ul>
+  <li><strong>服务器一直 connecting</strong>：手动跑 <code>command + args</code> 确认能启动并输出 JSON-RPC；<code>--verbose</code> 看握手日志。</li>
+  <li><strong>工具没出现</strong>：<code>/mcp</code> 里看该服务器是否 connected；exposure 是 codemode 时要用 <code>tool_search</code> 才能看到。</li>
+  <li><strong>项目服务器不加载</strong>：项目未信任（<a href="security.html">信任</a>）。</li>
+  <li><strong>想临时跳过全部 MCP</strong>：<code>--no-mcp</code>。</li>
+</ul>
+
+  <div class="pn">
+    <a href="security.html"><span class="dir">← 上一页</span>信任与安全模型</a>
+    <a href="subagents.html"><span class="dir">下一页 →</span>Subagent 与 Skills</a>
+  </div>
+</main>
+</div>
+</body>
+</html>
