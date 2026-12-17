@@ -43,6 +43,11 @@ const PAD_X = 1;
 const BASH_PREVIEW_ROWS = 5; // visual rows, kept from the end
 const READ_PREVIEW_LINES = 10;
 const WRITE_PREVIEW_LINES = 10;
+/// edit 的 diff 预览上限：收起时只给 6 行（pi DIFF_PREVIEW_LINES），展开后
+/// 也只提到 40 行（pi DIFF_LINE_CAP）——几十行的 diff 默认全量倾倒会淹没
+/// 会话，展开态同样封顶，提示翻转为 "to collapse"。
+const DIFF_PREVIEW_LINES = 6;
+const DIFF_EXPANDED_LINES = 40;
 const GREP_PREVIEW_LINES = 15;
 const LIST_PREVIEW_LINES = 20; // find, ls
 const FALLBACK_PREVIEW_LINES = 10;
@@ -313,7 +318,15 @@ fn renderEdit(b: *Builder, view: ToolView, args: Args) !void {
     // renderIntraLineDiff (jsdiff word-level inverse) for 1:1 hunks; ycode
     // skips it — with CJK table rows the scattered inverse fragments read
     // as noise, and plain row colors convey the same information.
-    for (lines) |l| try b.text(diffStyle(l), l);
+    // pi render_diff: collapsed shows a small preview (DIFF_PREVIEW_LINES)
+    // with a "ctrl+o to expand" hint; expanded lifts the cap to
+    // DIFF_EXPANDED_LINES (still capped) and the hint flips to collapse.
+    const cap: usize = if (b.opts.expanded) DIFF_EXPANDED_LINES else DIFF_PREVIEW_LINES;
+    const shown = @min(lines.len, cap);
+    for (lines[0..shown]) |l| try b.text(diffStyle(l), l);
+    if (lines.len > shown) {
+        try b.hint(try std.fmt.allocPrint(b.arena, "{d} more diff lines", .{lines.len - shown}));
+    }
 }
 
 // (pi: renderIntraLineDiff with jsdiff.diffWords) — intentionally not
@@ -481,13 +494,15 @@ const Builder = struct {
         try self.line(&[_]Span{.{ .style = style, .text = s }});
     }
 
-    /// `... (<what>, <key> to expand)`. pi's keyHint: the key dim, the rest muted.
+    /// `... (<what>, <key> to expand|collapse)`. pi's keyHint: the key dim, the
+    /// rest muted. The direction follows the panel state: a still-truncated
+    /// expanded panel (edit's DIFF_EXPANDED_LINES cap) points at collapse.
     fn hint(self: *Builder, what: []const u8) !void {
         try self.line(&[_]Span{
             .{ .style = FG_MUTED, .text = try std.fmt.allocPrint(self.arena, "... ({s},", .{what}) },
             .{ .text = " " },
             .{ .style = FG_DIM, .text = self.opts.expand_key },
-            .{ .style = FG_MUTED, .text = " to expand)" },
+            .{ .style = FG_MUTED, .text = if (self.opts.expanded) " to collapse)" else " to expand)" },
         });
     }
 
@@ -1544,6 +1559,54 @@ test "diffStyle follows the diff line format" {
     try t.expectEqualStrings(FG_DIFF_CONTEXT, diffStyle(" 12 same"));
     try t.expectEqualStrings(FG_DIFF_CONTEXT, diffStyle("+++ b/file")); // not a numbered diff row
     try t.expectEqualStrings(FG_DIFF_CONTEXT, diffStyle("   ..."));
+}
+
+test "edit diff: collapsed previews 6 rows with an expand hint, expanded lifts the cap to 40" {
+    // 20 diff rows: collapsed shows 6 + hint; expanded shows all 20 and the
+    // hint flips to collapse only when still truncated (pi DIFF_LINE_CAP).
+    var diff_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer diff_buf.deinit(t.allocator);
+    try diff_buf.appendSlice(t.allocator, "Successfully applied 1 edit.\n\n");
+    for (0..20) |i| {
+        try diff_buf.appendSlice(t.allocator, "+12 new line here\n");
+        _ = i;
+    }
+    const args = "{\"path\":\"x.md\"}";
+
+    const collapsed = try render(t.allocator, .{ .name = "edit", .args = args, .result = diff_buf.items }, .{ .width = 60 });
+    defer t.allocator.free(collapsed);
+    const crows = try plainRows(t.allocator, collapsed);
+    defer freeRows(t.allocator, crows);
+    var added_rows: usize = 0;
+    var saw_expand = false;
+    for (crows) |r| {
+        if (std.mem.startsWith(u8, std.mem.trim(u8, r, " "), "+12")) added_rows += 1;
+        if (std.mem.indexOf(u8, r, "to expand)") != null) saw_expand = true;
+    }
+    try t.expectEqual(@as(usize, 6), added_rows);
+    try t.expect(saw_expand);
+    try t.expect(std.mem.indexOf(u8, collapsed, "14 more diff lines") != null);
+
+    const expanded = try render(t.allocator, .{ .name = "edit", .args = args, .result = diff_buf.items }, .{ .width = 60, .expanded = true });
+    defer t.allocator.free(expanded);
+    const erows = try plainRows(t.allocator, expanded);
+    defer freeRows(t.allocator, erows);
+    added_rows = 0;
+    for (erows) |r| {
+        if (std.mem.startsWith(u8, std.mem.trim(u8, r, " "), "+12")) added_rows += 1;
+        try t.expect(std.mem.indexOf(u8, r, "to collapse)") == null); // all 20 fit: no collapse hint
+    }
+    try t.expectEqual(@as(usize, 20), added_rows);
+
+    // Over the expanded cap: hint flips to collapse (pi DIFF_LINE_CAP = 40).
+    var big_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer big_buf.deinit(t.allocator);
+    try big_buf.appendSlice(t.allocator, "Successfully applied 1 edit.\n\n");
+    for (0..50) |_| try big_buf.appendSlice(t.allocator, "+12 x\n");
+    const big = try render(t.allocator, .{ .name = "edit", .args = args, .result = big_buf.items }, .{ .width = 60, .expanded = true });
+    defer t.allocator.free(big);
+    try t.expect(std.mem.indexOf(u8, big, "10 more diff lines") != null);
+    try t.expect(std.mem.indexOf(u8, big, "to collapse)") != null);
 }
 
 test "edit diff: wrap never breaks inside ANSI sequences or CJK chars" {

@@ -10058,7 +10058,7 @@ pub const TUI = struct {
                     .name = st.name,
                     .args = st.args,
                     .pending = true,
-                }, .{ .width = self.width, .home = self.home_dir, .cwd = self.cwd_abs, .hyperlinks = self.image_caps.hyperlinks })) |block| {
+                }, .{ .width = self.width, .expanded = self.tools_expanded, .home = self.home_dir, .cwd = self.cwd_abs, .hyperlinks = self.image_caps.hyperlinks })) |block| {
                     defer self.alloc.free(block);
                     var rows: std.ArrayListUnmanaged([]u8) = .empty;
                     errdefer for (rows.items) |r| self.alloc.free(r);
@@ -12402,6 +12402,14 @@ pub const TUI = struct {
         self.render_mutex.lock(self.io) catch {};
         for (self.tool_calls.items) |*e| e.expanded = null;
         for (self.skill_invocations.items) |*e| e.expanded = null;
+        // The streaming tool preview (pi keeps it inside the live component
+        // and setToolsExpanded reaches it too): drop the cached rows so the
+        // next frame rebuilds them under the new expansion state.
+        {
+            self.stream_mutex.lock(self.io) catch {};
+            self.invalidateLiveToolRowsLocked();
+            self.stream_mutex.unlock(self.io);
+        }
         self.render_mutex.unlock(self.io);
         for (0..self.tool_calls.items.len) |i| self.renderToolBlockAt(i);
         for (0..self.skill_invocations.items.len) |i| self.renderSkillBlockAt(i);
