@@ -339,6 +339,9 @@ pub const Config = struct {
     // ycode agree on settings.json). Defaults are pi's SETTINGS_DEFAULTS. ----
     /// "hideThinkingBlock": hide thinking blocks (pi default false).
     hide_thinking: bool = false,
+    /// "toolOutputsExpanded": tool panels start expanded (pi default false;
+    /// Ctrl+O toggles and re-persists, pi display.tool_outputs_expanded).
+    tool_outputs_expanded: bool = false,
     /// "enableSkillCommands": register skills as /skill:name (pi default true).
     skill_commands: bool = true,
     /// "editorPaddingX" (pi default 0): input editor left padding in cells.
@@ -741,6 +744,9 @@ pub const Config = struct {
         // optional; absent keeps the pi default. ----
         if (root.get("hideThinkingBlock")) |v| {
             if (v == .bool) self.hide_thinking = v.bool;
+        }
+        if (root.get("toolOutputsExpanded")) |v| {
+            if (v == .bool) self.tool_outputs_expanded = v.bool;
         }
         if (root.get("enableSkillCommands")) |v| {
             if (v == .bool) self.skill_commands = v.bool;
@@ -1295,6 +1301,7 @@ pub const Config = struct {
             .never => "never",
         } });
         if (self.hide_thinking) try root.object.put(arena, "hideThinkingBlock", .{ .bool = true });
+        if (self.tool_outputs_expanded) try root.object.put(arena, "toolOutputsExpanded", .{ .bool = true });
         if (!self.skill_commands) try root.object.put(arena, "enableSkillCommands", .{ .bool = false });
         if (self.editor_padding_x != 0) try root.object.put(arena, "editorPaddingX", .{ .integer = self.editor_padding_x });
         if (self.output_pad != 1) try root.object.put(arena, "outputPad", .{ .integer = self.output_pad });

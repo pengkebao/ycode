@@ -823,6 +823,70 @@ test "config.splitThinkingSuffix parses provider/model:level" {
     try std.testing.expect(cfgmod.splitThinkingSuffix("m:") == null);
 }
 
+test "config: toolOutputsExpanded persists and loads (pi display.tool_outputs_expanded)" {
+    const cfgmod = @import("src/core/config.zig");
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [1024]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+
+    const root_dup = try alloc.dupe(u8, root);
+    defer alloc.free(root_dup);
+    var cfg = cfgmod.Config{
+        .base_dir = @constCast(root_dup),
+        .models = .init(alloc),
+        .special_models = .init(alloc),
+        .permission = cfgmod.permissions.Config.init(alloc),
+    };
+    // Default off (pi default false): absent key keeps it.
+    try std.testing.expect(!cfg.tool_outputs_expanded);
+
+    // A settings.json with the flag on loads it.
+    const path = try std.fmt.allocPrint(alloc, "{s}/settings.json", .{root});
+    defer alloc.free(path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data =
+        "{\"toolOutputsExpanded\":true,\"hideThinkingBlock\":true}" });
+    const data = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 20));
+    defer alloc.free(data);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    defer parsed.deinit();
+    cfg.applySettingsValuePub(alloc, parsed.value.object);
+    try std.testing.expect(cfg.tool_outputs_expanded);
+    try std.testing.expect(cfg.hide_thinking);
+
+    // persistSettings writes it back (only when non-default).
+    cfg.persistSettings(alloc, io) catch unreachable;
+    const round = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 20));
+    defer alloc.free(round);
+    try std.testing.expect(std.mem.indexOf(u8, round, "\"toolOutputsExpanded\":true") != null);
+
+    // Default-off config persists without the key (pi: only non-defaults).
+    // Fresh file: persistSettings MERGES into the existing file, so a dir
+    // that still holds the true-value file would keep the old key.
+    var root2_buf: [1024]u8 = undefined;
+    var tmp2 = std.testing.tmpDir(.{});
+    defer tmp2.cleanup();
+    const root2_len = try tmp2.dir.realPath(io, &root2_buf);
+    const root2 = root2_buf[0..root2_len];
+    const root2_dup = try alloc.dupe(u8, root2);
+    defer alloc.free(root2_dup);
+    var dflt = cfgmod.Config{
+        .base_dir = root2_dup,
+        .models = .init(alloc),
+        .special_models = .init(alloc),
+        .permission = cfgmod.permissions.Config.init(alloc),
+    };
+    dflt.persistSettings(alloc, io) catch unreachable;
+    const path2 = try std.fmt.allocPrint(alloc, "{s}/settings.json", .{root2});
+    defer alloc.free(path2);
+    const round2 = try std.Io.Dir.cwd().readFileAlloc(io, path2, alloc, .limited(1 << 20));
+    defer alloc.free(round2);
+    try std.testing.expect(std.mem.indexOf(u8, round2, "toolOutputsExpanded") == null);
+}
+
 // ---- Sessions: leafChain / branchAt / forkAt / thinking level entries ----
 
 test "session: leafChain previews + branchAt/forkAt + thinking entries" {

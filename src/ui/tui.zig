@@ -331,6 +331,7 @@ pub const TUI = struct {
         retry_attempts,
         cache_warming,
         hide_thinking,
+        tool_outputs_expanded,
         mermaid,
         collapse_changelog,
         quiet_startup,
@@ -377,6 +378,7 @@ pub const TUI = struct {
         .{ .kind = .permission_mode, .label = "Permissions", .desc = "off = everything allowed (default). strict = tool calls need approval and 'ask' rules deny without an interactive channel. custom = follow permission rules in settings.json (permission.tools / permission.bash: allow/ask/deny + * wildcards; rules written by hand or by asking the model).", .values = &.{ "off", "strict", "custom" } },
         .{ .kind = .cache_warming, .label = "Cache warming", .desc = "off; streaming while the agent runs; idle also between runs while continuation stays profitable", .values = &.{ "off", "streaming", "idle" } },
         .{ .kind = .hide_thinking, .label = "Hide thinking", .desc = "Hide thinking blocks in assistant responses", .values = &.{ "true", "false" } },
+        .{ .kind = .tool_outputs_expanded, .label = "Tool output expanded", .desc = "Tool panels start expanded (Ctrl+O toggles and re-saves; pi display.tool_outputs_expanded)", .values = &.{ "true", "false" } },
         .{ .kind = .mermaid, .label = "Mermaid diagrams", .desc = "Render Mermaid code blocks as Unicode diagrams", .values = &.{ "off", "final", "streaming" } },
         .{ .kind = .collapse_changelog, .label = "Collapse changelog", .desc = "Show condensed changelog after updates", .values = &.{ "true", "false" } },
         .{ .kind = .quiet_startup, .label = "Quiet startup", .desc = "Disable verbose printing at startup (header: keep only the startup header)", .values = &.{ "true", "header", "false" } },
@@ -4266,6 +4268,7 @@ pub const TUI = struct {
                 .idle => "idle",
             } else "idle",
             .hide_thinking => if (cfg) |c| (if (c.hide_thinking) "true" else "false") else "false",
+            .tool_outputs_expanded => if (cfg) |c| (if (c.tool_outputs_expanded) "true" else "false") else "false",
             .mermaid => if (cfg) |c| switch (c.mermaid) {
                 .off => "off",
                 .final => "final",
@@ -4454,6 +4457,10 @@ pub const TUI = struct {
                 cfg.hide_thinking = std.mem.eql(u8, next, "true");
                 self.thinking_hidden = cfg.hide_thinking;
                 self.transcript_gen +%= 1;
+            },
+            .tool_outputs_expanded => {
+                cfg.tool_outputs_expanded = std.mem.eql(u8, next, "true");
+                self.setToolsExpanded(cfg.tool_outputs_expanded);
             },
             .mermaid => cfg.mermaid = if (std.mem.eql(u8, next, "off"))
                 .off
@@ -6730,6 +6737,7 @@ pub const TUI = struct {
             t.follow_up_mode_all = c.follow_up_mode_all;
             // Settings-menu values that have a live effect from frame one.
             t.thinking_hidden = c.hide_thinking;
+            t.tools_expanded = c.tool_outputs_expanded;
             t.skill_commands = c.skill_commands;
             t.autocomplete_max = c.autocomplete_max_visible;
             t.fullscreen_copy_on_select = c.fullscreen_copy_on_select;
@@ -14284,8 +14292,14 @@ pub const TUI = struct {
             }
 
             // Ctrl+O: tool output preview <-> full. Ctrl+T: toggle thinking.
+            // The choice persists (pi display.tool_outputs_expanded, set_value
+            // on every toggle) so a later -c/-r restores it.
             if (!modal_open and self.bindings.matches(key, .toggle_tools)) {
                 self.setToolsExpanded(!self.tools_expanded);
+                if (self.cfg) |c2| {
+                    c2.tool_outputs_expanded = self.tools_expanded;
+                    c2.persistSettings(self.alloc, self.io) catch {};
+                }
                 self.redraw();
                 continue;
             }
