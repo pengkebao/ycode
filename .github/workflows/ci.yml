@@ -123,8 +123,13 @@ jobs:
           echo "$HOME/zig" >> "$GITHUB_PATH"
       - name: Build all platforms
         run: |
-          ZPI_VERSION="${GITHUB_REF_NAME#v}" tools/release.sh
+          # release.sh reads YCODE_VERSION (ZPI_VERSION is a pre-rename
+          # leftover — with it unset the build silently defaulted to 0.1.0).
+          YCODE_VERSION="${GITHUB_REF_NAME#v}" tools/release.sh
       - name: Upload to GitHub Release
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          # The upload is a SEPARATE step (env does not inherit from the
+          # build step); without this it would publish the 0.1.0 default.
+          YCODE_VERSION: ${{ github.ref_name }}
         run: tools/release.sh --github
