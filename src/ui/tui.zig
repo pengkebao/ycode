@@ -6975,14 +6975,19 @@ pub const TUI = struct {
         terminal.flushInput();
         // Cooked mode LAST: from here the tty belongs to the shell.
         terminal.leaveRawMode();
-        // One more sweep AFTER cooked mode: a DSR reply can land in the
-        // tcsetattr→exit window (past every drain above) and, with ECHO now
-        // on, the kernel would hand it to the shell as literal input — the
-        // observed "^[[37;1R" at the prompt after choosing Trust and
-        // quitting immediately. The tty queue is still ours until this
-        // process exits, so dropping it here is safe; worst case we eat a
-        // keystroke typed during the ~100 ms drain, at exit where it
-        // doesn't matter.
+        // A DSR reply can land in the tcsetattr→exit window (past every
+        // drain above) and, with ECHO now on, the kernel hands it to the
+        // shell as literal input — the observed "^[[37;1R" at the prompt
+        // after choosing Trust and quitting immediately. A single flush
+        // misses replies that arrive milliseconds AFTER it, so poll-drain:
+        // keep flushing until ~400ms pass with nothing arriving (a real
+        // keystroke typed blindly during exit gets dropped too — acceptable
+        // at exit). The tty queue is ours until this process exits.
+        var quiet_ms: i32 = 0;
+        while (quiet_ms < 400) : (quiet_ms += 30) {
+            if (pollInput(&[_]u8{}, 30) == 0) continue;
+            terminal.flushInput();
+        }
         terminal.flushInput();
         self.term_restored = true;
     }
