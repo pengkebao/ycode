@@ -8,6 +8,7 @@
 //! Ctrl/Alt combinations, and both CSI (`ESC [`) and SS3 (`ESC O`) sequences.
 
 const std = @import("std");
+const tty_log = @import("tty_log.zig");
 const builtin = @import("builtin");
 const keys_windows = if (builtin.os.tag == .windows) @import("keys_windows.zig") else struct {};
 
@@ -741,6 +742,7 @@ pub const KeyReader = struct {
     /// Allocator for paste chunks (set at construction; falls back to the
     /// page allocator for default-initialized readers).
     paste_alloc: std.mem.Allocator = std.heap.page_allocator,
+    io: std.Io = .failing,
     /// Whether the Kitty protocol is known-active (flags reply != 0). Legacy
     /// mappings (`\n`, `ESC CR`) depend on this.
     kitty_active: bool = false,
@@ -986,6 +988,7 @@ pub const KeyReader = struct {
         var buf: [128]u8 = undefined;
         const got = std.posix.read(0, &buf) catch return .eof;
         if (got == 0) return .eof;
+        tty_log.log(self.io, "READ", buf[0..got]);
         if (self.pending_len + got > self.pending.len) return .timeout; // overflow guard
         @memcpy(self.pending[self.pending_len..][0..got], buf[0..got]);
         self.pending_len += got;

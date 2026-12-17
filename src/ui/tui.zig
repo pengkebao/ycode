@@ -51,6 +51,7 @@ const ai = @import("../ai/openai.zig");
 const aiprovider = @import("../ai/provider.zig");
 const builtin = @import("builtin");
 const platform = @import("../platform.zig");
+const tty_log = @import("tty_log.zig");
 const terminal = @import("terminal.zig");
 const terminal_probe = @import("terminal_probe.zig");
 const keys_windows = if (builtin.os.tag == .windows) @import("keys_windows.zig") else struct {
@@ -6916,6 +6917,16 @@ pub const TUI = struct {
 
     fn restoreTerminal(self: *TUI) void {
         if (self.term_restored) return;
+        tty_log.log(self.io, "RESTORE-START", "");
+        // Join the watcher (and friends) BEFORE tearing the screen down:
+        // watchRunCommand runs handleCommand on the watcher thread and its
+        // notes/redraws write frames (+ trailing DSR queries) to stdout.
+        // The first-trust flow makes that reload LONG, so a /quit during it
+        // left the watcher writing frames after this teardown — its DSR
+        // reply then landed on the shell as literal ^[[37;1R. deinit() is
+        // too late: main's `defer t.deinit()` runs after this function.
+        self.stopWatch();
+        self.stopSpinner();
         // Close the opt-in input log (YCODE_INPUT_LOG) if one is open.
         keys_windows.dbgClose();
         // Drop any unread terminal replies (a DSR cursor report racing the
@@ -6977,8 +6988,10 @@ pub const TUI = struct {
         terminal.flushInput();
         drainInputGrace();
         terminal.flushInput();
+        tty_log.log(self.io, "RESTORE-DRAINED", "");
         // Cooked mode LAST: from here the tty belongs to the shell.
         terminal.leaveRawMode();
+        tty_log.log(self.io, "RESTORE-COOKED", "");
         // A DSR reply can land in the tcsetattr→exit window (past every
         // drain above) and, with ECHO now on, the kernel hands it to the
         // shell as literal input — the observed "^[[37;1R" at the prompt
@@ -6988,9 +7001,14 @@ pub const TUI = struct {
         // keystroke typed blindly during exit gets dropped too — acceptable
         // at exit). The tty queue is ours until this process exits.
         var quiet_ms: i32 = 0;
-        while (quiet_ms < 400) : (quiet_ms += 30) {
-            if (pollInput(&[_]u8{}, 30) == 0) continue;
+        while (quiet_ms < 1500) : (quiet_ms += 50) {
+            if (pollInput(&[_]u8{}, 50) == 0) continue;
+            // Anything arrived: drop it (a late DSR reply) and restart the
+            // quiet window — a busy terminal's answer can lag the query by
+            // 500ms+ (iTerm2, after a heavy repaint like the first-trust
+            // reload frame).
             terminal.flushInput();
+            quiet_ms = 0;
         }
         terminal.flushInput();
         self.term_restored = true;
@@ -7068,6 +7086,7 @@ pub const TUI = struct {
     }
 
     fn writeRaw(self: *TUI, data: []const u8) void {
+        tty_log.log(self.io, "WRITE", data);
         const stdout = std.Io.File.stdout();
         stdout.writeStreamingAll(self.io, data) catch {};
     }
@@ -13847,6 +13866,8 @@ pub const TUI = struct {
     }
 
     pub fn run(self: *TUI) !void {
+        tty_log.configure(platform.envGet(self.environ, "YCODE_TTY_LOG"));
+        self.key_reader.io = self.io;
         self.setupTerminal();
         defer self.restoreTerminal();
         self.setTerminalTitle();
