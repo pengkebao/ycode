@@ -1078,6 +1078,14 @@ pub const TUI = struct {
     /// loop from the reply handler — atomics keep the cross-thread access
     /// well-defined (a torn value could only cost one extra repaint).
     cpr_in_flight: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Consecutive CPR replies that disagreed with the park position. One
+    /// disagreement means the screen scrolled (repaint heals it); a SECOND
+    /// means the park position itself is unreachable — the terminal clamps
+    /// a park past its real bottom row, so the reply can never match and
+    /// repaint+requery loops forever (observed in Ghostty: 3300 CPRs in
+    /// 700 ms, park=56 vs reply=50 in a 51-row window). From then on the
+    /// reply is ignored until a reply MATCHES again.
+    cpr_mismatch_streak: u32 = 0,
     cpr_expect: std.atomic.Value(u32) = std.atomic.Value(u32).init(0), // (row<<16)|col, 1-based
     cpr_age: u32 = 0, // frames since the query (render_mutex held)
     /// This terminal actually answered a DSR at least once. Gates the
@@ -7244,6 +7252,8 @@ pub const TUI = struct {
         // against, and no painted scrollbar cells either.
         self.prev_transcript_h = 0;
         self.rendered_scroll_top = null;
+        // New geometry: the park row may be reachable again — re-arm CPR.
+        self.cpr_mismatch_streak = 0;
         if (self.scroll_glyphs.len > 0) {
             self.alloc.free(self.scroll_glyphs);
             self.scroll_glyphs = &.{};
@@ -9880,7 +9890,7 @@ pub const TUI = struct {
         // teardown drains and can land on the shell as literal input (the
         // first-trust-then-quit "^[[37;1R" report — the reload repaint is
         // heavy, a busy terminal answers the last DSR late).
-        if (!cursor_hidden and !self.cpr_in_flight.load(.acquire) and !self.cmd_exit_requested) {
+        if (!cursor_hidden and !self.cpr_in_flight.load(.acquire) and !self.cmd_exit_requested and self.cpr_mismatch_streak < 2) {
             frame_out.appendSlice(self.alloc, "\x1b[6n") catch return;
             self.cpr_in_flight.store(true, .release);
             self.cpr_age = 0;
@@ -13967,9 +13977,23 @@ pub const TUI = struct {
                 const exp_row: u16 = @intCast(expect >> 16);
                 const exp_col: u16 = @intCast(expect & 0xFFFF);
                 if (expect != 0 and (cpr.row != exp_row or cpr.col != exp_col)) {
-                    self.force_full_repaint = true;
-                    self.redraw();
-                    continue;
+                    self.cpr_mismatch_streak += 1;
+                    if (self.cpr_mismatch_streak == 1) {
+                        // First disagreement: a real scroll — heal once.
+                        self.force_full_repaint = true;
+                        self.redraw();
+                        continue;
+                    }
+                    // Repeated disagreement: the park position is unreachable
+                    // (the terminal clamps a park past its real bottom row —
+                    // ycode's height can exceed the window's, e.g. a resized
+                    // Ghostty whose SIGWINCH has not landed yet). Repainting
+                    // can never fix that, so stop querying: with no query in
+                    // flight there is no reply to race the exit drain. A
+                    // resize (refreshSize) re-arms the check.
+                    self.cpr_in_flight.store(false, .release);
+                } else {
+                    self.cpr_mismatch_streak = 0;
                 }
             }
             // Modal dialogs swallow the global bindings (scroll, search,
