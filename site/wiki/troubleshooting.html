@@ -32,6 +32,7 @@
   <a href="subagents.html">Subagent 与 Skills</a>
   <div class="grp">其他</div>
   <a href="troubleshooting.html" class="on">故障排查</a>
+  <a href="changelog.html">更新日志</a>
 </aside>
 <main class="content">
 <h1>故障排查</h1>
@@ -40,7 +41,7 @@
 <h2>连接与模型</h2>
 <ul>
   <li><strong>footer 显示 unknown / 没有模型</strong>——没有已配置的凭据。<code>/login</code> 选 provider 粘贴 key，或设 <code>OPENAI_API_KEY</code> 等环境变量后重启。</li>
-  <li><strong>请求超时 / 卡住</strong>——<code>--verbose</code> 看传输诊断；代理环境检查 <code>https_proxy</code>；<code>/settings</code> 里调 HTTP idle timeout。TCP 连接阶段（SYN 黑洞，常见于国内访问部分 API）会等系统超时（~75s），期间 ESC 只中断读阶段。</li>
+  <li><strong>请求超时 / 卡住</strong>——<code>--verbose</code> 看传输诊断；代理环境检查 <code>https_proxy</code>；<code>/settings</code> 里调 HTTP idle timeout。v0.4.3 起 connect 阶段有 30s 预算且 ESC 可随时中断；之前版本 TCP 黑洞会等系统超时（~75s）。</li>
   <li><strong>重试不停</strong>——<code>esc</code> 可取消自动重试；<code>settings.json</code> 的 <code>retry.max_retries</code> 调小或 <code>"retry": {"enabled": false}</code> 关闭。</li>
   <li><strong>自定义服务 401/404</strong>——检查 <code>models.json</code> 的 <code>baseUrl</code>（要不要带 <code>/v1</code>）、<code>api</code> 类型、apiKey 写法（<code>$ENV_VAR</code> 要环境变量真的存在）。</li>
 </ul>
@@ -56,6 +57,8 @@
 <h2>终端显示</h2>
 <ul>
   <li><strong>退出后残留面板/乱码</strong>——旧版本问题，<code>ycode --update</code>。v0.4.2 已修复 trust 面板残留与 CPR 泄露。</li>
+  <li><strong>shell 命令超时比设置的长</strong>——v0.4.2 及之前在 macOS 上会超 ~20-30%（nanosleep 超睡 + 循环累加计时）；v0.4.3 起按真实时钟触发。</li>
+  <li><strong>工具输出面板展开/收起不生效</strong>——<code>ctrl+o</code> 全局切换、点击面板切换单个；状态持久化到 settings.json（v0.4.3 起）。write 进行中与 edit 完成后均可切换。</li>
   <li><strong>中文宽度不对（边框错位）</strong>——确认终端支持 Unicode 宽度 9（Noto Sans Mono CJK / 等宽中文字体）；Ghostty / iTerm2 / Windows Terminal 均可。</li>
   <li><strong>Windows 上颜色/光标异常</strong>——conhost 需 VT 模式（ycode 自动开启）；建议 Windows Terminal。</li>
   <li><strong>图片不显示</strong>——<code>/settings</code> 的 Show images 是否开着；宽度 <code>imageWidthCells</code> 调小。</li>
@@ -82,7 +85,7 @@
 
   <div class="pn">
     <a href="subagents.html"><span class="dir">← 上一页</span>Subagent 与 Skills</a>
-    <span></span>
+    <a href="changelog.html"><span class="dir">下一页 →</span>更新日志</a>
   </div>
 </main>
 </div>

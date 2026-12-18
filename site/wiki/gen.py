@@ -15,15 +15,17 @@ SIDEBAR = """  <div class="grp">入门</div>
   <a href="mcp.html"{s6}>MCP 服务器</a>
   <a href="subagents.html"{s7}>Subagent 与 Skills</a>
   <div class="grp">其他</div>
-  <a href="troubleshooting.html"{s8}>故障排查</a>"""
+  <a href="troubleshooting.html"{s8}>故障排查</a>
+  <a href="changelog.html"{s9}>更新日志</a>"""
 
 
 ORDER = ["start.html", "commands.html", "config.html", "permissions.html",
-         "security.html", "mcp.html", "subagents.html", "troubleshooting.html"]
+         "security.html", "mcp.html", "subagents.html", "troubleshooting.html",
+         "changelog.html"]
 
 
 def page(slug, title, desc, body, pn_prev=None, pn_next=None):
-    marks = {f"s{i+1}": '' for i in range(8)}
+    marks = {f"s{i+1}": '' for i in range(9)}
     marks[f"s{ORDER.index(slug)+1}"] = ' class="on"'
     side = SIDEBAR.format(**marks)
     prev = f'<a href="{pn_prev[0]}"><span class="dir">← 上一页</span>{pn_prev[1]}</a>' if pn_prev else '<span></span>'
@@ -625,7 +627,7 @@ PAGES["troubleshooting.html"] = page(
 <h2>连接与模型</h2>
 <ul>
   <li><strong>footer 显示 unknown / 没有模型</strong>——没有已配置的凭据。<code>/login</code> 选 provider 粘贴 key，或设 <code>OPENAI_API_KEY</code> 等环境变量后重启。</li>
-  <li><strong>请求超时 / 卡住</strong>——<code>--verbose</code> 看传输诊断；代理环境检查 <code>https_proxy</code>；<code>/settings</code> 里调 HTTP idle timeout。TCP 连接阶段（SYN 黑洞，常见于国内访问部分 API）会等系统超时（~75s），期间 ESC 只中断读阶段。</li>
+  <li><strong>请求超时 / 卡住</strong>——<code>--verbose</code> 看传输诊断；代理环境检查 <code>https_proxy</code>；<code>/settings</code> 里调 HTTP idle timeout。v0.4.3 起 connect 阶段有 30s 预算且 ESC 可随时中断；之前版本 TCP 黑洞会等系统超时（~75s）。</li>
   <li><strong>重试不停</strong>——<code>esc</code> 可取消自动重试；<code>settings.json</code> 的 <code>retry.max_retries</code> 调小或 <code>"retry": {"enabled": false}</code> 关闭。</li>
   <li><strong>自定义服务 401/404</strong>——检查 <code>models.json</code> 的 <code>baseUrl</code>（要不要带 <code>/v1</code>）、<code>api</code> 类型、apiKey 写法（<code>$ENV_VAR</code> 要环境变量真的存在）。</li>
 </ul>
@@ -641,6 +643,8 @@ PAGES["troubleshooting.html"] = page(
 <h2>终端显示</h2>
 <ul>
   <li><strong>退出后残留面板/乱码</strong>——旧版本问题，<code>ycode --update</code>。v0.4.2 已修复 trust 面板残留与 CPR 泄露。</li>
+  <li><strong>shell 命令超时比设置的长</strong>——v0.4.2 及之前在 macOS 上会超 ~20-30%（nanosleep 超睡 + 循环累加计时）；v0.4.3 起按真实时钟触发。</li>
+  <li><strong>工具输出面板展开/收起不生效</strong>——<code>ctrl+o</code> 全局切换、点击面板切换单个；状态持久化到 settings.json（v0.4.3 起）。write 进行中与 edit 完成后均可切换。</li>
   <li><strong>中文宽度不对（边框错位）</strong>——确认终端支持 Unicode 宽度 9（Noto Sans Mono CJK / 等宽中文字体）；Ghostty / iTerm2 / Windows Terminal 均可。</li>
   <li><strong>Windows 上颜色/光标异常</strong>——conhost 需 VT 模式（ycode 自动开启）；建议 Windows Terminal。</li>
   <li><strong>图片不显示</strong>——<code>/settings</code> 的 Show images 是否开着；宽度 <code>imageWidthCells</code> 调小。</li>
@@ -666,6 +670,58 @@ PAGES["troubleshooting.html"] = page(
 <p><code>/bug</code> 生成带环境信息的报告 → <a href="https://github.com/pengkebao/ycode/issues">GitHub Issues</a>。报告里别贴 API key（<code>auth.json</code> 内容会自动脱敏）。</p>
 """,
     pn_prev=("subagents.html", "Subagent 与 Skills"),
+    pn_next=("changelog.html", "更新日志"),
+)
+
+# ---------------------------------------------------- 9 changelog（解析仓库根 CHANGELOG.md）
+def md_inline(s):
+    """CHANGELOG 的行内 markdown 子集：**bold**、`code`、[link](url)。"""
+    import re
+    s = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    s = re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
+    s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
+    s = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r'<a href="\2">\1</a>', s)
+    return s
+
+def changelog_body():
+    md = (ROOT.parent.parent / "CHANGELOG.md").read_text(encoding="utf-8")
+    out = ['<h1>更新日志</h1>',
+           '<p class="lede">每个版本的变更摘要。完整提交历史见 <a href="https://github.com/pengkebao/ycode/commits/main">GitHub</a>；本页由仓库根的 CHANGELOG.md 自动生成。</p>']
+    for raw in md.splitlines():
+        line = raw.rstrip()
+        if not line or line.startswith("<!--"):
+            continue
+        if line.startswith("## "):
+            ver = line[3:].strip()
+            anchor = ver.split("]")[0].strip("[]").replace(" ", "-")
+            out.append(f'<h2 id="{anchor}">{md_inline(ver)}</h2>')
+        elif line.startswith("### "):
+            out.append(f'<h3>{md_inline(line[4:])}</h3>')
+        elif line.startswith("- "):
+            out.append(f'<li>{md_inline(line[2:])}</li>')
+        elif line.startswith("#"):
+            continue  # 文档标题 H1 跳过（页面已有自己的 h1）
+        else:
+            out.append(f'<p>{md_inline(line)}</p>')
+    # 相邻 <li> 包进 <ul>（Keep-a-Changelog 每节都是连续列表）
+    fixed, ul_open = [], False
+    for el in out:
+        if el.startswith("<li>"):
+            if not ul_open:
+                fixed.append("<ul>"); ul_open = True
+            fixed.append(el)
+        else:
+            if ul_open:
+                fixed.append("</ul>"); ul_open = False
+            fixed.append(el)
+    if ul_open:
+        fixed.append("</ul>")
+    return "\n".join(fixed)
+
+PAGES["changelog.html"] = page(
+    "changelog.html", "更新日志", "ycode 每个版本的变更摘要：修复、新增、测试。",
+    changelog_body(),
+    pn_prev=("troubleshooting.html", "故障排查"),
     pn_next=None,
 )
 

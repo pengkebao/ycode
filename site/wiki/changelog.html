@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>更新日志 · YCODE Wiki</title>
+<meta name="description" content="ycode 每个版本的变更摘要：修复、新增、测试。">
+<link rel="icon" type="image/svg+xml" href="/icons/favicon.svg">
+<link rel="stylesheet" href="wiki.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/"><img class="brand-logo-img" src="/logo-icon.png" alt="" width="28" height="28" style="border-radius:7px;vertical-align:middle"> <span style="font-weight:700;letter-spacing:0.04em">YCODE</span></a>
+  <nav>
+    <a href="/">首页</a>
+    <a href="/#install">安装</a>
+    <a href="/wiki/index.html" class="on">Wiki</a>
+    <a href="https://github.com/pengkebao/ycode">GitHub</a>
+  </nav>
+</header>
+<div class="wrap">
+<aside class="side">
+  <div class="grp">入门</div>
+  <a href="start.html">快速开始</a>
+  <a href="commands.html">命令与快捷键</a>
+  <div class="grp">配置</div>
+  <a href="config.html">配置详解</a>
+  <a href="permissions.html">权限门</a>
+  <a href="security.html">信任与安全模型</a>
+  <div class="grp">扩展</div>
+  <a href="mcp.html">MCP 服务器</a>
+  <a href="subagents.html">Subagent 与 Skills</a>
+  <div class="grp">其他</div>
+  <a href="troubleshooting.html">故障排查</a>
+  <a href="changelog.html" class="on">更新日志</a>
+</aside>
+<main class="content">
+<h1>更新日志</h1>
+<p class="lede">每个版本的变更摘要。完整提交历史见 <a href="https://github.com/pengkebao/ycode/commits/main">GitHub</a>；本页由仓库根的 CHANGELOG.md 自动生成。</p>
+<p>所有显著变更都会记录在本文件。格式基于 <a href="https://keepachangelog.com/zh-CN/1.1.0/">Keep a Changelog</a>，</p>
+<p>版本号遵循 <a href="https://semver.org/lang/zh-CN/">语义化版本</a>。</p>
+<h2 id="0.4.3">[0.4.3] - 2026-12-18</h2>
+<h3>修复</h3>
+<ul>
+<li><strong>网络黑洞时 connect 阶段 ESC 无法中断</strong>（<code>26e9fa8</code>）——DNS/TCP/TLS 卡在裸阻塞 syscall 上时，</li>
+</ul>
+<p>  working 状态按 ESC 完全无效（SYN 黑洞 ~75s，TLS 握手黑洞无限挂死）。新模块 <code>connect_guard</code>：</p>
+<p>  把 <code>client.request()</code> 丢进 <code>Io.Select</code> 竞速，主线程 50ms 轮询 abort + 30s connect 预算。</p>
+<p>  接线全部 7 处网络调用点（4 个 provider 的 SSE、web 三件套、llama watch、models_api）；</p>
+<p>  budget 超时还会短路 provider retry（原来不可达网关 3×30s+backoff=93s 静默重试 → 现在一次报错）。</p>
+<p>  实测：黑洞 + ESC → 5.1s 退出；黑洞无 ESC → 30.2s 一次明确报错。</p>
+<ul>
+<li><strong>write/edit 块展开收起与 pi 对齐</strong>（<code>c526d79</code>）——流式中的 write 块不响应 Ctrl+O（渲染时</li>
+</ul>
+<p>  没传 expanded，切换也不重建 live 行）；edit 完成后的 diff 全量渲染无法收起。对齐 pi：</p>
+<p>  live 块随全局状态渲染；edit diff 收起时预览 6 行 + <code>ctrl+o to expand</code> 提示，展开上限</p>
+<p>  40 行（pi DIFF_LINE_CAP），仍截断时提示翻转为 <code>to collapse</code>。</p>
+<ul>
+<li><strong>shell 工具超时严重滞后</strong>（<code>2abb124</code>）——timeout 90s 实际 ~2 分钟、900s 实际 ~20 分钟。</li>
+</ul>
+<p>  根因：轮询循环靠 <code>elapsed += 10ms</code> 累加计时，而 macOS 的 nanosleep 每次超睡 ~2ms</p>
+<p>  （实测 +23%）。改为读真实时钟算 deadline，5s 超时实测过冲仅 7-10ms。</p>
+<ul>
+<li><strong>fetch_content 标题分支 double-free</strong>、<strong>web 工具 ESC 中断与 segfault</strong>（0.4.2 后期，详见对应 commit）</li>
+</ul>
+<h3>新增</h3>
+<ul>
+<li><strong>Ctrl+O 展开状态持久化</strong>（<code>dcb54f3</code>）——对齐 pi <code>display.tool_outputs_expanded</code>：</li>
+</ul>
+<p>  Ctrl+O 切换时写回 settings.json，重启 / <code>-c</code> 恢复会话后保持；settings 菜单新增</p>
+<p>  "Tool output expanded" 项，切换即生效并重绘全部工具面板。</p>
+<ul>
+<li><strong>官网使用 Wiki</strong>（<code>819e843</code>）——8 页手册：快速开始 / 命令与快捷键 / 配置详解 / 权限门 /</li>
+</ul>
+<p>  信任与安全模型 / MCP 服务器 / Subagent 与 Skills / 故障排查（ycode.yumakeji.cn/wiki/）。</p>
+<h3>测试</h3>
+<ul>
+<li>新增 <code>test:connect</code> 套件（黑洞竞速 / budget / ConnectionRefused 透传），CI 同步接入。</li>
+</ul>
+<h2 id="0.4.2">[0.4.2] - 2026-12-17</h2>
+<h3>修复</h3>
+<ul>
+<li><strong>web 工具</strong>：ESC 中断卡死的 fetch_content/web_search（原来 5 分钟挂死）+ 修复 segfault（<code>b9ef4ee</code>）</li>
+<li><strong>fetch_content</strong>：<code>std 0.17 request()</code> 需要 <code>sendBodiless()</code>，此前总是失败（<code>21ed243</code>）；</li>
+</ul>
+<p>  标题分支 double-free（<code>357bdcd</code>）</p>
+<ul>
+<li><strong>TUI 退出速度</strong>：teardown 排水原本无条件等 300ms+1.5s，现按需触发（<code>1a5e555</code>）</li>
+<li><strong>trust 面板系列</strong>：启动信任提示不可见（<code>bf37277</code>）、面板残留到主屏（<code>a1a5622</code>）、</li>
+</ul>
+<p>  信任后退出 CPR 泄露（<code>f505750</code> 等）、CPR 自愈风暴（<code>4d55e96</code>）、DSR 回显泄露（<code>cae03eb</code>）</p>
+<ul>
+<li><strong>CI</strong>：修复 release 触发、权限、Windows runner 路径/解压、zig 安装目录等系列问题</li>
+</ul>
+<h2 id="0.4.1">[0.4.1]</h2>
+<ul>
+<li>早期修复版本，详见 git log。</li>
+</ul>
+<h2 id="0.4.0">[0.4.0]</h2>
+<ul>
+<li>首个公开大版本：多 provider SSE 流式、MCP、subagent、权限门、checkpoint 等。</li>
+</ul>
+  <div class="pn">
+    <a href="troubleshooting.html"><span class="dir">← 上一页</span>故障排查</a>
+    <span></span>
+  </div>
+</main>
+</div>
+</body>
+</html>
