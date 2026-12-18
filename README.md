@@ -6,7 +6,7 @@
 
 > 一个用纯 Zig 写的终端编程智能体 —— YCODE（御码网络）的自研 Agent
 
-![Zig](https://img.shields.io/badge/zig-0.17.0-orange) ![License](https://img.shields.io/badge/license-MIT-blue) ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey) ![Tests](https://img.shields.io/badge/tests-1042-brightgreen)
+![Zig](https://img.shields.io/badge/zig-0.17.0-orange) ![License](https://img.shields.io/badge/license-MIT-blue) ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey) ![Tests](https://img.shields.io/badge/tests-1379-brightgreen)
 
 **零第三方依赖 · 单二进制 · 配置在 `~/.ycode`**
 
@@ -20,7 +20,7 @@ YCODE 提供完整的终端智能体体验 —— 流式 Markdown、差分渲染
 
 - **零依赖**：仅 `std`，不引任何第三方包。所有协议解析（SSE / JSON / ANSI / MCP）均为手写实现
 - **单二进制**：`zig build` 产出一个静态倾向的可执行文件，拷贝即用
-- **性能**：ReleaseFast 构建 ~3.5MB；渲染路径为帧预算精确设计（增量 markdown 渲染、DECSTBM 原生滚动、差分帧）；无 Node 启动开销，`YCODE_DEBUG=1` 可输出分阶段启动计时
+- **性能**：ReleaseFast 构建 4.4–5.7MB；渲染路径为帧预算精确设计（增量 markdown 渲染、DECSTBM 原生滚动、差分帧）；无 Node 启动开销，`YCODE_DEBUG=1` 可输出分阶段启动计时
 - **跨平台**：macOS / Linux / Windows（conhost + Windows Terminal，VT 模式）各一个二进制，`zig build -Dtarget=x86_64-windows-gnu` 直接交叉编译出 `ycode.exe`
 
 ## 特性
@@ -295,33 +295,35 @@ src/
 └── ui/                 TUI 引擎：差分渲染、markdown、滚动视图、编辑器（字素簇感知）、搜索、补全、主题；终端层 POSIX/Windows 双实现
 ```
 
-约 5.2 万行 Zig（60 个文件），零第三方依赖。所有解析器均为手写：SSE 逐行解码、JSON、ANSI 序列与字素簇宽度、MCP stdio/HTTP 传输、PNG/JPEG 编解码、okhsl/oklch 色彩空间。
+约 7.3 万行 Zig（src 下 92 个文件，另有约 9千行根目录测试代码），零第三方依赖。所有解析器均为手写：SSE 逐行解码、JSON、ANSI 序列与字素簇宽度、MCP stdio/HTTP 传输、PNG/JPEG 编解码、okhsl/oklch 色彩空间。
 
 设计决策与完整功能审计史见 [PLAN.md](PLAN.md)。
 
 ## 测试
 
-共 **1042** 个测试，全部 `zig test` 直跑、无测试框架依赖：
+共 **1379** 个测试，全部 `zig test` 直跑、无测试框架依赖：
 
 ```bash
-zig test test_ui.zig                  # 356  UI / 编辑器 / 工具块 / markdown / 滚动 / 字素簇
-zig test leak_g2.zig                  # 265  泄漏回归（SafeAllocator 全路径）
-zig test test_pending.zig             # 254  steering / follow-up 队列
+zig test test_ui.zig                  # 453  UI / 编辑器 / 工具块 / markdown / 滚动 / 字素簇
+zig test leak_g2.zig                  # 365  泄漏回归（SafeAllocator 全路径）
+zig test test_pending.zig             # 363  steering / follow-up 队列
 zig test src/tools/image_png.zig      #  32  PNG 解码/编码
 zig test src/tools/image_jpeg.zig     #  32  JPEG 解码（含 fdct/idct 逆变换）
 zig test src/tools/image_resize.zig   #  32  缩放 + 重编码 + 尺寸注记
-zig test src/ui/keys.zig              #  20  按键 / 鼠标 / Kitty 协议序列解析
-zig test test_openai.zig              #  11  SSE 协议解析
-zig test src/ui/theme.zig             #   9  主题引擎
-zig test test_mcp.zig                 #  12  MCP 客户端（toolExposure / schema 压缩）
+zig test src/ui/keys.zig              #  21  按键 / 鼠标 / Kitty 协议序列解析
+zig test test_openai.zig              #  15  SSE 协议解析
+zig test src/ui/theme.zig             #  13  主题引擎
 zig test test_tool_search.zig         #  13  tool_search（BM25 / 按需加载 / 首句摘要）
+zig test test_mcp.zig                 #  12  MCP 客户端（toolExposure / schema 压缩）
+zig test src/ai/stream_guard.zig      #   7  流式看门狗（空闲 / data-line / 回绕）
 zig test test_ss_list.zig             #   7  会话列表
-zig test src/ai/stream_guard.zig      #   5  流式看门狗（空闲 / data-line / 回绕）
+zig test src/ai/sse.zig               #   6  SSE 错误分类
 zig test test_pt.zig                  #   4  bracketed paste
 zig test test_clip.zig                #   2  剪贴板
-zig test src/ai/sse.zig               #   2  SSE 错误分类
 zig test src/ui/oklab.zig             #   2  okhsl/oklch → sRGB
 ```
+
+另有 `zig build test:<name>` 步骤（shell / connect / sse / web / permissions 等，含 connect 阶段中断与 shell 超时精度的集成测试），CI 全部接入。
 
 渲染性能基准（改渲染路径前后对比，数字应为：滚动帧 <1ms、流式整帧 <0.5ms 且不随流长度增长）：
 
@@ -359,7 +361,7 @@ zig run -lc bench_markdown.zig   # markdown 渲染器微基准
 
 ## 发布
 
-`tools/release.sh` 一键构建 9 个目标（macOS arm64/x64、Linux x64/arm64 各 glibc 静态 + musl、Windows x64/x86/arm64），`-Dstrip=true` 后每个 3–4 MB，产出 `dist/<version>/` + `SHA256SUMS` + `version.txt`；`--github` 同时发布到 GitHub Releases（需 `GITHUB_TOKEN`）。`deploy/deploy.sh --dl` rsync 到服务器并原子切换 `dl/latest`。版本号通过 `-Dversion=` 注入，`ycode --version` 输出 `ycode v0.1.0 (commit, date)`。
+`tools/release.sh` 一键构建 8 个目标（macOS arm64/x64、Linux x64/arm64 各 glibc 静态 + musl、Windows x64/arm64；32 位 x86 因 Zig 0.17 链接问题刻意不出），每个 4.4–5.7MB，产出 `dist/<version>/` + `SHA256SUMS` + `version.txt`；`--github` 同时发布到 GitHub Releases（需 `GITHUB_TOKEN`）。`deploy/deploy.sh --dl` rsync 到服务器并原子切换 `dl/latest`。版本号通过 `-Dversion=` 注入，`ycode --version` 输出 `ycode v0.1.0 (commit, date)`。
 
 ## License
 
