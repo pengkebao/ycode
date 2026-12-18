@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const platform = @import("../platform.zig");
 const Io = std.Io;
 const File = std.Io.File;
 const process = std.process;
@@ -120,6 +121,42 @@ pub fn isDetached(command: []const u8) bool {
 }
 
 pub const ExecError = error{ SpawnFailed, NoStdout, NoStderr, OutOfMemory };
+
+/// Env vars injected into every child shell unless the caller's map already
+/// sets them: tools must never hang on an interactive credential prompt.
+/// Without these, `git push` to an unauthenticated remote (and ssh itself)
+/// open /dev/tty DIRECTLY — bypassing our stdin=.ignore — print their
+/// "Username for 'https://github.com':" prompt onto the raw terminal
+/// (it lands mid-TUI, jumbling the frame) and block forever, because the
+/// user's keyboard goes to the TUI, not the child (observed: 6m40s until
+/// ESC). With GIT_TERMINAL_PROMPT=0 git fails fast with "could not read
+/// Username"; GIT_ASKPASS=echo makes any remaining askpass call produce an
+/// empty credential instead of prompting; SSH_ASKPASS_REQUIRE=force +
+/// SSH_ASKPASS=echo does the same for ssh. CI systems set exactly these.
+const NO_PROMPT_ENV = [_][2][]const u8{
+    .{ "GIT_TERMINAL_PROMPT", "0" },
+    .{ "GIT_ASKPASS", "echo" },
+    .{ "SSH_ASKPASS", "echo" },
+    .{ "SSH_ASKPASS_REQUIRE", "force" },
+};
+
+/// Build the child env: inherit the process environment, then apply the
+/// caller's overrides (if any), then the no-prompt defaults (only when not
+/// already set — an explicit GIT_ASKPASS from settings wins). Returned map
+/// lives in `arena`.
+fn childEnv(arena: std.mem.Allocator, opts: ExecOptions) !*process.Environ.Map {
+    const map = try arena.create(process.Environ.Map);
+    map.* = .init(arena);
+    platform.copyEnvironToMap(map) catch {};
+    if (opts.env_map) |caller| {
+        var it = caller.iterator();
+        while (it.next()) |kv| map.put(kv.key_ptr.*, kv.value_ptr.*) catch {};
+    }
+    for (NO_PROMPT_ENV) |kv| {
+        if (map.get(kv[0]) == null) map.put(kv[0], kv[1]) catch {};
+    }
+    return map;
+}
 
 /// Per-exec mutable state shared with the reader threads.
 const ExecState = struct {
@@ -252,19 +289,25 @@ pub fn exec(alloc: std.mem.Allocator, io: Io, config: ShellConfig, command: []co
     // (a) pin exec() until timeout and (b) keep feeding the live-output
     // reader after the turn moved on (TUI jitter, the double-Working frame).
     const want_pipe = !detached;
+    // The no-prompt env (see NO_PROMPT_ENV): built per-call in an arena that
+    // lives across spawn() — the child copies the block during exec, so the
+    // map can go away right after.
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const env_map: ?*const process.Environ.Map = childEnv(arena_state.allocator(), opts) catch null;
     const spawn_opts: process.SpawnOptions = if (builtin.os.tag == .windows) .{
         .argv = argv,
         .stdin = .ignore,
         .stdout = if (want_pipe) .pipe else .ignore,
         .stderr = if (want_pipe) .pipe else .ignore,
-        .environ_map = opts.env_map,
+        .environ_map = env_map,
     } else .{
         .argv = argv,
         .pgid = 0,
         .stdin = .ignore,
         .stdout = if (want_pipe) .pipe else .ignore,
         .stderr = if (want_pipe) .pipe else .ignore,
-        .environ_map = opts.env_map,
+        .environ_map = env_map,
     };
     var child = process.spawn(io, spawn_opts) catch return error.SpawnFailed;
     // On Windows the process-group concept is unused (taskkill /T handles
