@@ -48,6 +48,7 @@ def page(slug, title, desc, body, pn_prev=None, pn_next=None):
     <a href="/#install">安装</a>
     <a href="/wiki/index.html" class="on">Wiki</a>
     <a href="https://github.com/pengkebao/ycode">GitHub</a>
+    <a href="https://gitee.com/pkb/ycode">Gitee</a>
   </nav>
 </header>
 <div class="wrap">
