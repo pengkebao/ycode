@@ -40,6 +40,12 @@
 <p class="lede">每个版本的变更摘要。完整提交历史见 <a href="https://github.com/pengkebao/ycode/commits/main">GitHub</a>；本页由仓库根的 CHANGELOG.md 自动生成。</p>
 <p>所有显著变更都会记录在本文件。格式基于 <a href="https://keepachangelog.com/zh-CN/1.1.0/">Keep a Changelog</a>，</p>
 <p>版本号遵循 <a href="https://semver.org/lang/zh-CN/">语义化版本</a>。</p>
+<h2 id="0.4.4">[0.4.4] - 2026-12-18</h2>
+<h3>Fixed</h3>
+<ul>
+<li><strong>Windows PowerShell 5.1 安装修复</strong>（官网 <code>irm | iex</code> 路径）：<code>?</code> 空合并运算符仅 PS7+ 支持导致 5.1 解析报错、注释 em dash 在 5.1 的 ISO-8859-1 解码下乱码、5.1 默认不加载 <code>System.Net.Http</code> 需 <code>Add-Type</code>；<code>--install</code> 现在会设置用户 PATH。</li>
+<li><strong><code>/login</code> 列表截断</strong>：<code>LOGIN_MAX</code> 32 → 64，catalog 全部 34 家 provider 都能列出（此前按名称排序后 <code>zai</code> / <code>zai-coding-cn</code>（GLM）被静默截断）。</li>
+</ul>
 <h2 id="0.4.3">[0.4.3] - 2026-12-18</h2>
 <h3>修复</h3>
 <ul>
