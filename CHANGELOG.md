@@ -3,6 +3,13 @@
 所有显著变更都会记录在本文件。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Fixed
+
+- **Windows PowerShell 5.1 安装修复**（官网 `irm | iex` 路径）：`?` 空合并运算符仅 PS7+ 支持导致 5.1 解析报错、注释 em dash 在 5.1 的 ISO-8859-1 解码下乱码、5.1 默认不加载 `System.Net.Http` 需 `Add-Type`；`--install` 现在会设置用户 PATH。
+- **`/login` 列表截断**：`LOGIN_MAX` 32 → 64，catalog 全部 34 家 provider 都能列出（此前按名称排序后 `zai` / `zai-coding-cn`（GLM）被静默截断）。
+
 ## [0.4.3] - 2026-12-18
 
 ### 修复
