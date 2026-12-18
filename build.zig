@@ -107,6 +107,10 @@ pub fn build(b: *std.Build) void {
         root.linkSystemLibrary("kernel32", .{});
         // ShellExecuteW (ycode gui → open the browser).
         root.linkSystemLibrary("shell32", .{});
+        // advapi32 (registry: --install adds the bin dir to the user PATH) and
+        // user32 (SendMessageTimeoutW to broadcast WM_SETTINGCHANGE after).
+        root.linkSystemLibrary("advapi32", .{});
+        root.linkSystemLibrary("user32", .{});
     }
     const exe = b.addExecutable(.{
         .name = "ycode",

@@ -144,6 +144,70 @@ fn windowsEnvGet(environ: std.process.Environ, name: []const u8) ?[]const u8 {
 var env_scratch: [2048]u8 = undefined;
 
 // ---------------------------------------------------------------------------
+// Per-user PATH (Windows registry only)
+// ---------------------------------------------------------------------------
+//
+// `--install` / `--update` copy the binary to %LOCALAPPDATA%\ycode but must
+// ALSO put that directory on the user PATH, or the freshly-installed `ycode`
+// is unreachable and the user has to set PATH by hand. On Windows the user
+// PATH lives in the registry (HKCU\Environment\Path); on POSIX the installers
+// print a shell-line hint instead (there is no single user-wide PATH store),
+// so both helpers are no-ops off Windows.
+
+/// Is `dir` already on the per-user PATH? Always false off Windows.
+pub fn userPathContains(dir: []const u8) bool {
+    if (!is_windows) return false;
+    return Windows.userPathContains(dir);
+}
+
+/// Add `dir` to the per-user PATH if not already present. Returns true when
+/// `dir` is on the PATH after the call (already there, or just written),
+/// false on a registry failure. No-op (false) off Windows.
+pub fn userPathAdd(dir: []const u8) bool {
+    if (!is_windows) return false;
+    return Windows.userPathAdd(dir);
+}
+
+/// Set a variable in the CALLING process's own environment block (so child
+/// processes we spawn inherit it). Does NOT touch the parent shell's env —
+/// only new terminals / child processes see it. No-op off Windows (POSIX
+/// callers use `setenv` via std where needed).
+pub fn setProcessEnvVar(name: []const u8, value: []const u8) void {
+    if (!is_windows) return;
+    Windows.setProcessEnvVar(name, value);
+}
+
+/// Pure helper: is `dir` one of the `sep`-separated entries of `list`?
+/// Entries are compared after trimming surrounding spaces. `ignore_case`
+/// mirrors the OS (Windows paths are case-insensitive; POSIX is not). Used by
+/// both the Windows registry PATH check and the POSIX shell-line hint, so the
+/// entry-matching logic lives in one testable place.
+pub fn pathListContains(list: []const u8, sep: u8, dir: []const u8, ignore_case: bool) bool {
+    const target = normPathEntry(dir);
+    var it = std.mem.tokenizeScalar(u8, list, sep);
+    while (it.next()) |entry| {
+        const e = normPathEntry(entry);
+        const match = if (ignore_case) std.ascii.eqlIgnoreCase(e, target) else std.mem.eql(u8, e, target);
+        if (match) return true;
+    }
+    return false;
+}
+
+/// Normalize a single PATH entry for comparison: trim surrounding spaces and
+/// trailing path separators. `C:\x\y\` and `C:\x\y` are the same directory
+/// (a trailing `\` is how most people hand-edit the registry), so they must
+/// compare equal or --install would append a duplicate entry.
+fn normPathEntry(entry: []const u8) []const u8 {
+    var s = std.mem.trim(u8, entry, " ");
+    while (s.len > 1 and (s[s.len - 1] == '/' or s[s.len - 1] == '\\')) {
+        // Don't reduce a drive root ("C:\") to the invalid "C:".
+        if (s.len - 1 == 2 and s[s.len - 2] == ':') return s;
+        s = s[0 .. s.len - 1];
+    }
+    return s;
+}
+
+// ---------------------------------------------------------------------------
 // Current working directory
 // ---------------------------------------------------------------------------
 
@@ -342,6 +406,225 @@ const Windows = struct {
     pub fn pid() u32 {
         return GetCurrentProcessId();
     }
+
+    // ---- per-user PATH via the registry -----------------------------------
+    // std 0.17 has no advapi32 registry bindings, so declare the four calls
+    // we need. All are per-user (HKCU) — no admin rights required.
+
+    const HKEY_LOCAL_MACHINE: u64 = 0x80000002;
+    const HKEY_CURRENT_USER: u64 = 0x80000001;
+    const KEY_READ: u32 = 0x20019;
+    const KEY_SET_VALUE: u32 = 0x2;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 4;
+    const ERROR_SUCCESS: u32 = 0;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_MORE_DATA: u32 = 234;
+    const ERROR_BUFFER_OVERFLOW: u32 = 1114;
+    const WM_SETTINGCHANGE: u32 = 0x1A;
+    const HWND_BROADCAST: u64 = 0xffff;
+
+    extern "advapi32" fn RegOpenKeyExW(
+        hKey: std.os.windows.HKEY,
+        lpSubKey: [*]const u16,
+        ulOptions: u32,
+        samDesired: u32,
+        phkResult: ?*std.os.windows.HKEY,
+    ) callconv(.winapi) u32;
+    extern "advapi32" fn RegQueryValueExW(
+        hKey: std.os.windows.HKEY,
+        lpValueName: [*]const u16,
+        lpReserved: ?*u32,
+        lpType: ?*u32,
+        lpData: ?[*]u8,
+        lpcbData: ?*u32,
+    ) callconv(.winapi) u32;
+    extern "advapi32" fn RegSetValueExW(
+        hKey: std.os.windows.HKEY,
+        lpValueName: [*]const u16,
+        Reserved: u32,
+        dwType: u32,
+        lpData: [*]const u8,
+        cbData: u32,
+    ) callconv(.winapi) u32;
+    extern "advapi32" fn RegCloseKey(hKey: std.os.windows.HKEY) callconv(.winapi) u32;
+    extern "user32" fn SendMessageTimeoutW(
+        hWnd: std.os.windows.HWND,
+        Msg: u32,
+        wParam: u64,
+        lParam: u64,
+        fuFlags: u32,
+        uTimeout: u32,
+        lpdwResult: ?*u64,
+    ) callconv(.winapi) u64;
+    extern "kernel32" fn SetEnvironmentVariableW(
+        lpName: [*]const u16,
+        lpValue: ?[*]const u16,
+    ) callconv(.winapi) c_int;
+
+    const SMTO_ABORTIFHUNG = 0x2;
+
+    /// Patch the calling process's own environment block (kernel32
+    /// SetEnvironmentVariableW). std 0.17's `std.process.Environ` is a
+    /// read-only view, so this is the only way to make a freshly-set PATH
+    /// visible to children spawned by the running ycode in THIS session.
+    pub fn setProcessEnvVar(name: []const u8, value: []const u8) void {
+        const name_w = regString(std.heap.page_allocator, name) catch return;
+        defer std.heap.page_allocator.free(name_w);
+        const value_w = regString(std.heap.page_allocator, value) catch return;
+        defer std.heap.page_allocator.free(value_w);
+        _ = SetEnvironmentVariableW(name_w.ptr, value_w.ptr);
+    }
+
+    /// Null-terminated UTF-16 for a registry string value.
+    fn regString(alloc: std.mem.Allocator, s: []const u8) ![:0]const u16 {
+        const units = std.unicode.utf8ToUtf16LeAllocZ(alloc, s) catch return error.OutOfMemory;
+        return units;
+    }
+
+    /// UTF-16LE (as returned by the registry `W` APIs) → UTF-8, dropping the
+    /// trailing NUL. The registry stores REG_SZ as UTF-16LE; reading it as
+    /// UTF-8 (or writing UTF-8 back) corrupts the value, so every crossing of
+    /// the API boundary goes through these two converters.
+    fn utf16ToUtf8Alloc(alloc: std.mem.Allocator, utf16le: []const u16) ![]u8 {
+        // Trim the trailing NUL unit(s).
+        var end: usize = utf16le.len;
+        while (end > 0 and utf16le[end - 1] == 0) end -= 1;
+        if (end == 0) return alloc.alloc(u8, 0) catch return error.OutOfMemory;
+        const out = std.unicode.utf16LeToUtf8Alloc(alloc, utf16le[0..end]) catch return error.OutOfMemory;
+        return out;
+    }
+
+    /// Raw read of HKCU\Environment\Path. The registry stores REG_SZ as
+    /// UTF-16LE, so this returns the raw code units plus the value type; the
+    /// caller decides how to decode. `state` distinguishes the three outcomes
+    /// that matter for a safe write:
+    ///   .absent  – no Path value yet (fresh profile) → safe to create one.
+    ///   .present – value read successfully (may be empty) → append to it.
+    ///   .error_  – read failed → DO NOT write (we must never clobber a value
+    ///              we could not read back intact).
+    const RawPath = struct {
+        state: enum { absent, present, error_ },
+        reg_type: u32,
+        units: []const u16,
+    };
+
+    fn readUserPathRaw(
+        alloc: std.mem.Allocator,
+        hKey: std.os.windows.HKEY,
+        name: [:0]const u16,
+    ) RawPath {
+        var reg_type: u32 = 0;
+        var size: u32 = 0;
+        const first = RegQueryValueExW(hKey, name.ptr, null, &reg_type, null, &size);
+        if (first == ERROR_FILE_NOT_FOUND) {
+            return .{ .state = .absent, .reg_type = REG_SZ, .units = &.{} };
+        }
+        if (first != ERROR_SUCCESS and first != ERROR_MORE_DATA and first != ERROR_BUFFER_OVERFLOW) {
+            return .{ .state = .error_, .reg_type = REG_SZ, .units = &.{} };
+        }
+        if (size == 0) {
+            return .{ .state = .present, .reg_type = reg_type, .units = &.{} };
+        }
+        // The value is UTF-16LE: size/2 code units.
+        const units = alloc.alloc(u16, size / 2) catch
+            return .{ .state = .error_, .reg_type = REG_SZ, .units = &.{} };
+        var byte_len: u32 = size;
+        const rc = RegQueryValueExW(hKey, name.ptr, null, &reg_type, @ptrCast(units.ptr), &byte_len);
+        if (rc != ERROR_SUCCESS) {
+            alloc.free(units);
+            return .{ .state = .error_, .reg_type = REG_SZ, .units = &.{} };
+        }
+        const used = @min(units.len, @divFloor(byte_len, 2));
+        return .{ .state = .present, .reg_type = reg_type, .units = units[0..used] };
+    }
+
+    /// True when `dir` is one of the ';' entries of the current user PATH
+    /// (case-insensitive; Windows paths are case-insensitive).
+    pub fn userPathContains(dir: []const u8) bool {
+        const alloc = std.heap.page_allocator;
+        var hKey: std.os.windows.HKEY = undefined;
+        const sub = regString(alloc, "Environment") catch return false;
+        defer alloc.free(sub);
+        const name = regString(alloc, "Path") catch return false;
+        defer alloc.free(name);
+        if (RegOpenKeyExW(@ptrFromInt(HKEY_CURRENT_USER), sub.ptr, 0, KEY_READ, &hKey) != ERROR_SUCCESS) {
+            return false;
+        }
+        defer _ = RegCloseKey(hKey);
+        const raw = readUserPathRaw(alloc, hKey, name);
+        defer if (raw.units.len > 0) alloc.free(const_cast_units(raw.units));
+        if (raw.state != .present) return false;
+        const path = utf16ToUtf8Alloc(alloc, raw.units) catch return false;
+        defer alloc.free(path);
+        return pathListContains(path, ';', dir, true);
+    }
+
+    /// Append `dir` to the user PATH (registry). Returns true when `dir` is on
+    /// the PATH after the call. Refuses to write when the existing value could
+    /// not be read back intact (state == .error_), so a corrupted or unreadable
+    /// PATH is never clobbered. The write preserves the stored type
+    /// (REG_SZ / REG_EXPAND_SZ).
+    pub fn userPathAdd(dir: []const u8) bool {
+        const alloc = std.heap.page_allocator;
+        var hKey: std.os.windows.HKEY = undefined;
+        const sub = regString(alloc, "Environment") catch return false;
+        defer alloc.free(sub);
+        const name = regString(alloc, "Path") catch return false;
+        defer alloc.free(name);
+        if (RegOpenKeyExW(@ptrFromInt(HKEY_CURRENT_USER), sub.ptr, 0, KEY_READ | KEY_SET_VALUE, &hKey) != ERROR_SUCCESS) {
+            return false;
+        }
+        defer _ = RegCloseKey(hKey);
+
+        const raw = readUserPathRaw(alloc, hKey, name);
+        if (raw.state == .error_) {
+            // We could not read the existing value back — refuse to touch it.
+            return false;
+        }
+        // Decode the existing value into owned UTF-8 ("" when absent or empty).
+        var existing: []const u8 = "";
+        if (raw.state == .present and raw.units.len > 0) {
+            existing = utf16ToUtf8Alloc(alloc, raw.units) catch {
+                alloc.free(const_cast_units(raw.units));
+                return false;
+            };
+            alloc.free(const_cast_units(raw.units));
+        }
+        defer if (existing.len > 0) alloc.free(@constCast(existing));
+
+        // Idempotence: already present (case-insensitive, trailing-separator
+        // tolerant) → nothing to do.
+        if (pathListContains(existing, ';', dir, true)) return true;
+
+        const sep: []const u8 = if (existing.len == 0 or existing[existing.len - 1] == ';') "" else ";";
+        const new_value = alloc.print("{s}{s}{s}", .{ existing, sep, dir }) catch return false;
+        defer alloc.free(new_value);
+
+        // Match the stored type: REG_EXPAND_SZ keeps %VAR% expansion working;
+        // a fresh value defaults to REG_SZ.
+        var reg_type: u32 = if (raw.state == .present) raw.reg_type else REG_SZ;
+        if (reg_type != REG_SZ and reg_type != REG_EXPAND_SZ) {
+            reg_type = REG_SZ;
+        }
+        // RegSetValueExW is a `W` (UTF-16LE) API: it must receive UTF-16LE data,
+        // NOT the UTF-8 string. Passing UTF-8 here is what corrupted the value.
+        const wide = std.unicode.utf8ToUtf16LeAlloc(alloc, new_value) catch return false;
+        defer alloc.free(wide);
+        const rc = RegSetValueExW(hKey, name.ptr, 0, reg_type, @ptrCast(wide.ptr), @intCast(wide.len * 2));
+        if (rc != ERROR_SUCCESS) return false;
+
+        // Ask running processes to re-read their environment so the new PATH
+        // is picked up without a logoff. Best-effort.
+        _ = SendMessageTimeoutW(@ptrFromInt(HWND_BROADCAST), WM_SETTINGCHANGE, 0, 0, SMTO_ABORTIFHUNG, 500, null);
+        return true;
+    }
+
+    /// The raw units are allocated as `[]u16`; the struct holds them as
+    /// `[]const u16`. Free through the mutable slice.
+    fn const_cast_units(units: []const u16) []u16 {
+        return @constCast(units);
+    }
 };
 
 /// YCODE_WEB_DEBUG: web tools print transport-level diagnostics to stderr.
@@ -364,4 +647,43 @@ pub fn webDebugImpl(environ: std.process.Environ) bool {
     if (map.get("YCODE_WEB_DEBUG")) |_| result = true;
     web_debug = result;
     return result;
+}
+
+test "pathListContains matches exact entries" {
+    const w = "C:\\Windows\\System32;C:\\Users\\me\\.local\\bin;D:\\tools";
+    try std.testing.expect(pathListContains(w, ';', "C:\\Users\\me\\.local\\bin", true));
+    try std.testing.expect(pathListContains(w, ';', "D:\\tools", true));
+    try std.testing.expect(!pathListContains(w, ';', "D:\\tool", true));
+    try std.testing.expect(!pathListContains(w, ';', "C:\\Windows\\System32\\x", true));
+}
+
+test "pathListContains trims surrounding spaces" {
+    const w = "C:\\a; C:\\b ;C:\\c";
+    try std.testing.expect(pathListContains(w, ';', "C:\\b", true));
+}
+
+test "pathListContains case sensitivity is a parameter" {
+    const w = "C:\\Users\\me";
+    try std.testing.expect(pathListContains(w, ';', "c:\\users\\me", true)); // ignore_case
+    try std.testing.expect(!pathListContains(w, ';', "c:\\users\\me", false)); // exact
+    try std.testing.expect(pathListContains(w, ';', "C:\\Users\\me", false));
+}
+
+test "pathListContains handles empty and posix separator" {
+    try std.testing.expect(!pathListContains("", ';', "C:\\a", true));
+    const posix = "/usr/bin:/home/me/.local/bin:/opt";
+    try std.testing.expect(pathListContains(posix, ':', "/home/me/.local/bin", false));
+    try std.testing.expect(!pathListContains(posix, ':', "/home/me/.local", false));
+}
+
+test "pathListContains treats trailing separator as same entry" {
+    // The user hand-edits the registry as "...\ycode\\"; --install must see
+    // that as already present and not append a duplicate.
+    const w = "C:\\Windows;C:\\Users\\me\\AppData\\Local\\ycode\\";
+    try std.testing.expect(pathListContains(w, ';', "C:\\Users\\me\\AppData\\Local\\ycode", true));
+    try std.testing.expect(pathListContains(w, ';', "C:\\Users\\ME\\AppData\\LOCAL\\ycode\\", true));
+    // Drive root is a real entry, not stripped to "C:".
+    const root = "C:\\;D:\\tools";
+    try std.testing.expect(pathListContains(root, ';', "C:\\", true));
+    try std.testing.expect(!pathListContains(root, ';', "C:", true));
 }

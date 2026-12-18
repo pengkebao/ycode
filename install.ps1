@@ -1,4 +1,4 @@
-# ycode installer for Windows — https://ycode.yumakeji.cn
+# ycode installer for Windows - https://ycode.yumakeji.cn
 #
 #   irm https://ycode.yumakeji.cn/install.ps1 | iex
 #
@@ -10,8 +10,13 @@
 #   $env:YCODE_VERSION = "0.1.0"     exact version (default: latest)
 #   $env:YCODE_INSTALL_DIR = "..."   install dir (default %LOCALAPPDATA%\ycode)
 #
-# Works in Windows PowerShell 5.1 (conhost) and PowerShell 7+ (Windows
-# Terminal). No admin rights needed: installs per-user, uses HttpClient.
+# Works in Windows PowerShell 5.1 (conhost, the Windows default) and
+# PowerShell 7+ (Windows Terminal). No admin rights needed: installs
+# per-user, uses HttpClient.
+#
+# NOTE: keep this file pure ASCII. Windows PowerShell 5.1's Invoke-RestMethod
+# decodes a text/plain response as ISO-8859-1 when no charset is declared, so
+# a UTF-8 em dash in a comment would surface as mojibake in the user's console.
 
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -23,7 +28,12 @@ function Fail($msg) { Write-Host ""; Write-Host "!! $msg" -ForegroundColor Red; 
 function Info($msg) { Write-Host "   $msg" }
 
 # ---- platform ----------------------------------------------------------------
-$arch = switch ($env:PROCESSOR_ARCHITEW6432 ?: $env:PROCESSOR_ARCHITECTURE) {
+# 32-bit PowerShell on 64-bit Windows reports the real arch in
+# PROCESSOR_ARCHITEW6432; a native 64-bit process only has PROCESSOR_ARCHITECTURE.
+# (if/else, not `?:`: the null-coalescing operator is PowerShell 7+ only and
+# breaks this script on the 5.1 that ships with Windows.)
+$ProcArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+$arch = switch ($ProcArch) {
     "AMD64" { "x64"; break }
     "ARM64" { "arm64"; break }
     "x86"   { Fail "32-bit Windows is not supported" }
@@ -37,6 +47,9 @@ Write-Host "ycode -> Windows $arch"
 # on both; SHA256SUMS is fetched from the same source as the binary.
 $Yumakeji = "https://ycode.yumakeji.cn/dl/"
 $Github   = "https://github.com/pengkebao/ycode/releases/download/v"
+# System.Net.Http is not loaded by default in Windows PowerShell 5.1; load it
+# explicitly so `New-Object Net.Http.HttpClient` works on the 5.1 default.
+try { Add-Type -AssemblyName System.Net.Http } catch {}
 $client = New-Object Net.Http.HttpClient
 $client.Timeout = [TimeSpan]::FromSeconds(60)
 $client.DefaultRequestHeaders.UserAgent.ParseAdd("ycode-install")
@@ -106,9 +119,21 @@ Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
 Info "installed -> $dest"
 
 # ---- PATH --------------------------------------------------------------------
+# Match an existing entry tolerantly: users often hand-edit the registry with a
+# trailing backslash ("...\ycode\") or different casing, and a naive -contains
+# would miss it and append a duplicate. Compare trimmed, separator-stripped,
+# case-insensitively.
+function Test-PathEntry($list, $dir) {
+    $t = $dir.TrimEnd('\','/').ToLower()
+    foreach ($e in ($list -split ';')) {
+        if ($e.Trim().TrimEnd('\','/').ToLower() -eq $t) { return $true }
+    }
+    return $false
+}
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-if (-not (($userPath -split ';') -contains $InstallDir)) {
-    [Environment]::SetEnvironmentVariable("Path", "$userPath;$InstallDir", "User")
+if (-not (Test-PathEntry $userPath $InstallDir)) {
+    $sep = if ($userPath -and -not $userPath.EndsWith(';')) { ';' } else { '' }
+    [Environment]::SetEnvironmentVariable("Path", "$userPath$sep$InstallDir", "User")
     Write-Host ""
     Write-Host "Added $InstallDir to your user PATH (new terminals will see it)."
 }

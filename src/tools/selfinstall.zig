@@ -197,6 +197,22 @@ fn finishInstall(
 
     sayf("{s} installed → {s}", .{ version, t.dest_path });
     printPathHint(alloc, environ, t.install_dir);
+    // Make `ycode` resolvable in THIS session too (the registry write above
+    // only reaches NEW processes). Best-effort: a failed patch must not fail
+    // an install that already succeeded.
+    if (platform.is_windows) {
+        if (platform.envGetAlloc(alloc, environ, "PATH")) |p| {
+            defer alloc.free(p);
+            // Only patch if install_dir is not already an entry.
+            if (!platform.pathListContains(p, ';', t.install_dir, true)) {
+                const np = alloc.print("{s};{s}", .{ t.install_dir, p }) catch null;
+                if (np) |v| {
+                    defer alloc.free(v);
+                    platform.setProcessEnvVar("PATH", v);
+                }
+            }
+        }
+    }
     say("run 'ycode' to start. First time: /login to add a provider (API key), then just talk.");
     return 0;
 }
@@ -463,13 +479,24 @@ fn installedVersionAt(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ?[
 }
 
 fn printPathHint(alloc: std.mem.Allocator, environ: std.process.Environ, install_dir: []const u8) void {
-    if (platform.is_windows) return; // install.ps1 / registry manage PATH
+    if (platform.is_windows) {
+        // The offline --install path has no install.ps1 behind it: set the
+        // user PATH ourselves (HKCU\Environment, no admin needed). The
+        // in-process env is already patched by the caller for THIS session.
+        if (platform.userPathAdd(install_dir)) {
+            sayf("{s} added to your user PATH (new terminals will find 'ycode')", .{install_dir});
+        } else {
+            say("");
+            say("could not update the user PATH automatically — add this directory to PATH by hand:");
+            say("");
+            sayf("    {s}", .{install_dir});
+            say("");
+        }
+        return;
+    }
     const path_env = platform.envGetAlloc(alloc, environ, "PATH") orelse return;
     defer alloc.free(path_env);
-    var it = std.mem.tokenizeScalar(u8, path_env, ':');
-    while (it.next()) |entry| {
-        if (std.mem.eql(u8, entry, install_dir)) return; // already on PATH
-    }
+    if (platform.pathListContains(path_env, ':', install_dir, false)) return; // already on PATH
     say("");
     say("ycode is not on your PATH. Add this line to ~/.zshrc (or ~/.bashrc):");
     say("");
