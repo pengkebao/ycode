@@ -288,7 +288,9 @@ pub const TUI = struct {
     };
     const CommandDef = struct { name: []const u8, desc: []const u8, takes_arg: bool = false };
 
-    const LOGIN_MAX = 32;
+    /// pi getLoginProviderOptions lists every provider (no cap); 64 covers
+    /// the catalog (34) + llama.cpp with headroom for growth.
+    const LOGIN_MAX = 64;
     const LoginProvider = struct {
         id: [48]u8 = undefined,
         name: [48]u8 = undefined,
