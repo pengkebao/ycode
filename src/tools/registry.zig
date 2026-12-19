@@ -490,7 +490,15 @@ fn executeBash(_: *const Tool, args_json: []const u8, ctx: *ExecutionContext) To
 
     var out = std.array_list.Managed(u8).init(ctx.alloc);
     defer out.deinit();
-    const res = shell.exec(ctx.alloc, ctx.io, shell.defaultConfig(), command, .{
+    // On Windows, defaultConfig() spawns PowerShell: wrap with the same UTF-8
+    // output prefix + 5.1 exit suffix as the powershell tool so Chinese/non-ASCII
+    // command output stays UTF-8 instead of CP936/GBK garbled bytes.
+    const exec_cmd = if (builtin.os.tag == .windows)
+        shell.buildPowerShellCommand(ctx.alloc, command) catch return err(ctx.alloc, "error: oom")
+    else
+        command;
+    defer if (builtin.os.tag == .windows) ctx.alloc.free(exec_cmd);
+    const res = shell.exec(ctx.alloc, ctx.io, shell.defaultConfig(), exec_cmd, .{
         .timeout = timeout,
         .abort_check = ctx.abort_check,
         .abort_ctx = ctx.abort_ctx,
@@ -895,47 +903,48 @@ pub fn executeEdit(_: *const Tool, args_json: []const u8, ctx: *ExecutionContext
     const path = getStr(obj, "path") orelse
         return err(ctx.alloc, "error: missing path");
 
-    // Parse edits: an array of {oldText,newText}, a JSON string of such an array,
-    // or legacy top-level oldText/newText. All edits are matched against the
-    // ORIGINAL file content (not incrementally).
+    // Parse edits (Node pi prepareEditArguments parity):
+    // - edits: array of {oldText,newText}
+    // - edits: JSON string of an array OR single {oldText,newText} object
+    // - edits: single {oldText,newText} object directly
+    // - legacy top-level oldText/newText (also merged when present alongside edits)
+    // Note: `inner_parsed` MUST stay alive until after `applyEdits` finishes —
+    // its arena owns strings parsed from a stringified `edits` payload (the old
+    // inner `defer inner.deinit()` freed them before `applyEdits` read them).
+    var inner_parsed: ?std.json.Parsed(std.json.Value) = null;
+    defer if (inner_parsed) |*p| p.deinit();
+
     var edits = std.array_list.Managed(edit_diff.Edit).init(ctx.alloc);
     defer edits.deinit();
     if (obj_map.get("edits")) |v| {
         switch (v) {
             .array => |a| {
-                for (a.items) |item| {
-                    const o = switch (item) {
-                        .object => |o| o,
-                        else => return err(ctx.alloc, "error: each edit must be an object"),
-                    };
-                    const old_t = getStr(std.json.Value{ .object = o }, "oldText") orelse return err(ctx.alloc, "error: edit missing oldText");
-                    const new_t = getStr(std.json.Value{ .object = o }, "newText") orelse return err(ctx.alloc, "error: edit missing newText");
-                    appendEdit(&edits, old_t, new_t) catch return err(ctx.alloc, "error: oom");
-                }
+                if (tryAppendEditObjects(&edits, a.items)) |msg| return err(ctx.alloc, msg);
             },
             .string => |s| {
-                var inner = parseArgs(s, ctx.alloc) orelse return err(ctx.alloc, "error: edits string is not valid JSON");
-                defer inner.deinit();
-                const arr = switch (inner.value) {
-                    .array => |a| a,
+                inner_parsed = parseArgs(s, ctx.alloc) orelse return err(ctx.alloc, "error: edits string is not valid JSON");
+                switch (inner_parsed.?.value) {
+                    .array => |a| {
+                        if (tryAppendEditObjects(&edits, a.items)) |msg| return err(ctx.alloc, msg);
+                    },
+                    .object => |o| {
+                        if (appendEditObj(&edits, o)) |msg| return err(ctx.alloc, msg);
+                    },
                     else => return err(ctx.alloc, "error: edits string must be a JSON array"),
-                };
-                for (arr.items) |item| {
-                    const o = switch (item) {
-                        .object => |o| o,
-                        else => return err(ctx.alloc, "error: each edit must be an object"),
-                    };
-                    const old_t = getStr(std.json.Value{ .object = o }, "oldText") orelse return err(ctx.alloc, "error: edit missing oldText");
-                    const new_t = getStr(std.json.Value{ .object = o }, "newText") orelse return err(ctx.alloc, "error: edit missing newText");
-                    appendEdit(&edits, old_t, new_t) catch return err(ctx.alloc, "error: oom");
                 }
+            },
+            .object => |o| {
+                if (appendEditObj(&edits, o)) |msg| return err(ctx.alloc, msg);
             },
             else => return err(ctx.alloc, "error: edits must be an array"),
         }
+        // Node pi prepareEditArguments: if legacy top-level oldText/newText were
+        // also sent alongside edits, append them rather than silently dropping.
+        if (getEditOld(obj) != null or getEditNew(obj) != null) {
+            if (appendEditObj(&edits, obj_map)) |msg| return err(ctx.alloc, msg);
+        }
     } else {
-        const old_t = getStr(obj, "oldText") orelse return err(ctx.alloc, "error: missing oldText or edits");
-        const new_t = getStr(obj, "newText") orelse return err(ctx.alloc, "error: missing newText");
-        appendEdit(&edits, old_t, new_t) catch return err(ctx.alloc, "error: oom");
+        if (appendEditObj(&edits, obj_map)) |msg| return err(ctx.alloc, msg);
     }
     if (edits.items.len == 0) return err(ctx.alloc, "error: no edits specified");
 
@@ -956,9 +965,10 @@ pub fn executeEdit(_: *const Tool, args_json: []const u8, ctx: *ExecutionContext
     defer ctx.alloc.free(lf);
 
     // Apply all edits against the original content.
-    const applied = edit_diff.applyEdits(ctx.alloc, lf, edits.items) catch |code| {
+    var err_detail: edit_diff.ErrorDetail = .{};
+    const applied = edit_diff.applyEditsDetailed(ctx.alloc, lf, edits.items, &err_detail) catch |code| {
         return .{
-            .content = editErrorMessage(ctx.alloc, path, code),
+            .content = editErrorMessage(ctx.alloc, path, code, err_detail),
             .is_error = true,
         };
     };
@@ -1076,7 +1086,10 @@ fn grepLines(
         }
         var text = hay;
         if (text.len > truncate.GREP_MAX_LINE_LENGTH) {
-            text = text[0..truncate.GREP_MAX_LINE_LENGTH];
+            // Cut on a UTF-8 codepoint boundary so long Chinese lines never
+            // end with a broken multi-byte sequence (which turns into '?' on
+            // the wire and breaks subsequent edit oldText matching).
+            text = text[0..utf8Floor(text, truncate.GREP_MAX_LINE_LENGTH)];
             lines_truncated.* = true;
         }
         const line_no: u32 = @intCast(idx + 1);
@@ -1103,21 +1116,70 @@ fn grepLines(
     return added;
 }
 
-fn appendEdit(al: *std.array_list.Managed(edit_diff.Edit), old_t: []const u8, new_t: []const u8) !void {
-    al.append(.{ .old = old_t, .new = new_t }) catch return error.OutOfMemory;
+/// Truncate `s` to at most `max_bytes` without splitting a UTF-8 sequence.
+pub fn utf8Floor(s: []const u8, max_bytes: usize) usize {
+    if (max_bytes >= s.len) return s.len;
+    var cut = max_bytes;
+    // Walk back while sitting on UTF-8 continuation bytes (10xxxxxx).
+    while (cut > 0 and (s[cut] & 0xC0) == 0x80) cut -= 1;
+    // If `cut` landed on the lead byte of a sequence extending past `max_bytes`,
+    // step back before the lead byte so the slice ends on a complete codepoint.
+    if (cut < max_bytes and cut > 0) {
+        const lead_len = std.unicode.utf8ByteSequenceLength(s[cut]) catch 1;
+        if (cut + lead_len > max_bytes) return cut;
+    }
+    return cut;
 }
 
-fn editErrorMessage(alloc: std.mem.Allocator, path: []const u8, code: edit_diff.Error) []const u8 {
-    const name = switch (code) {
-        edit_diff.Error.NoEdits => "no edits specified",
-        edit_diff.Error.EmptyOldText => "oldText is empty",
-        edit_diff.Error.NotFound => "oldText not found",
-        edit_diff.Error.Duplicate => "oldText not unique (multiple occurrences)",
-        edit_diff.Error.Overlap => "edits overlap",
-        edit_diff.Error.NoChange => "no changes made (oldText == newText)",
-        edit_diff.Error.OutOfMemory => "out of memory",
+fn getEditOld(obj: std.json.Value) ?[]const u8 {
+    return getStr(obj, "oldText") orelse getStr(obj, "old_text") orelse getStr(obj, "oldString");
+}
+
+fn getEditNew(obj: std.json.Value) ?[]const u8 {
+    return getStr(obj, "newText") orelse getStr(obj, "new_text") orelse getStr(obj, "newString");
+}
+
+fn appendEditObj(edits: *std.array_list.Managed(edit_diff.Edit), o: std.json.ObjectMap) ?[]const u8 {
+    const val = std.json.Value{ .object = o };
+    const old_t = getEditOld(val) orelse return "error: missing oldText or edits";
+    const new_t = getEditNew(val) orelse return "error: edit missing newText";
+    edits.append(.{ .old = old_t, .new = new_t }) catch return "error: oom";
+    return null;
+}
+
+fn tryAppendEditObjects(edits: *std.array_list.Managed(edit_diff.Edit), items: []const std.json.Value) ?[]const u8 {
+    for (items) |item| {
+        const o = switch (item) {
+            .object => |obj| obj,
+            else => return "error: each edit must be an object",
+        };
+        if (appendEditObj(edits, o)) |msg| return msg;
+    }
+    return null;
+}
+
+fn editErrorMessage(alloc: std.mem.Allocator, path: []const u8, code: edit_diff.Error, detail: edit_diff.ErrorDetail) []const u8 {
+    return switch (code) {
+        edit_diff.Error.NoEdits => std.fmt.allocPrint(alloc, "Edit tool input is invalid: no edits specified for {s}.", .{path}) catch "no edits specified",
+        edit_diff.Error.EmptyOldText => if (detail.total_edits == 1)
+            std.fmt.allocPrint(alloc, "oldText must not be empty in {s}.", .{path}) catch "oldText is empty"
+        else
+            std.fmt.allocPrint(alloc, "edits[{d}].oldText must not be empty in {s}.", .{ detail.edit_index, path }) catch "oldText is empty",
+        edit_diff.Error.NotFound => if (detail.total_edits == 1)
+            std.fmt.allocPrint(alloc, "Could not find the exact text in {s}. The old text must match exactly including all whitespace and newlines.", .{path}) catch "oldText not found"
+        else
+            std.fmt.allocPrint(alloc, "Could not find edits[{d}] in {s}. The oldText must match exactly including all whitespace and newlines.", .{ detail.edit_index, path }) catch "oldText not found",
+        edit_diff.Error.Duplicate => if (detail.total_edits == 1)
+            std.fmt.allocPrint(alloc, "Found {d} occurrences of the text in {s}. The text must be unique. Please provide more context to make it unique.", .{ detail.occurrences, path }) catch "oldText not unique"
+        else
+            std.fmt.allocPrint(alloc, "Found {d} occurrences of edits[{d}] in {s}. Each oldText must be unique. Please provide more context to make it unique.", .{ detail.occurrences, detail.edit_index, path }) catch "oldText not unique",
+        edit_diff.Error.Overlap => std.fmt.allocPrint(alloc, "edits[{d}] and edits[{d}] overlap in {s}. Merge them into one edit or target disjoint regions.", .{ detail.edit_index, detail.other_edit_index, path }) catch "edits overlap",
+        edit_diff.Error.NoChange => if (detail.total_edits == 1)
+            std.fmt.allocPrint(alloc, "No changes made to {s}. The replacement produced identical content.", .{path}) catch "no changes made"
+        else
+            std.fmt.allocPrint(alloc, "No changes made to {s}. The replacements produced identical content.", .{path}) catch "no changes made",
+        edit_diff.Error.OutOfMemory => "error: out of memory",
     };
-    return std.fmt.allocPrint(alloc, "error: {s} in {s}", .{ name, path }) catch name;
 }
 
 fn executeGrep(_: *const Tool, args_json: []const u8, ctx: *ExecutionContext) ToolResult {

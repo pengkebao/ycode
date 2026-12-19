@@ -43,25 +43,35 @@ pub fn visualWidth(s: []const u8) u32 {
             i += 1;
             continue;
         }
-        const n = utf8Len(b);
-        var r: u21 = 0;
-        if (b >= 0xF0) {
-            r = @as(u21, b) & 0x07;
-        } else if (b >= 0xE0) {
-            r = @as(u21, b) & 0x0F;
-        } else {
-            r = @as(u21, b) & 0x1F;
+        if (b < 0xC2 or b > 0xF4) {
+            w += 1;
+            i += 1;
+            continue;
         }
-        var ok = true;
+        const n = utf8Len(b);
+        var r: u21 = if (b >= 0xF0)
+            @as(u21, b) & 0x07
+        else if (b >= 0xE0)
+            @as(u21, b) & 0x0F
+        else
+            @as(u21, b) & 0x1F;
+        var ok = (i + n <= s.len);
         var j: usize = 1;
-        while (j < n) : (j += 1) {
-            if (i + j >= s.len) {
+        while (ok and j < n) : (j += 1) {
+            const cont = s[i + j];
+            if ((cont & 0xC0) != 0x80) {
                 ok = false;
                 break;
             }
-            r = (r << 6) | (@as(u21, s[i + j]) & 0x3F);
+            r = (r << 6) | @as(u21, cont & 0x3F);
         }
-        w += if (ok) runeWidth(r) else 1;
+        const min_cp: u21 = if (n == 2) 0x80 else if (n == 3) 0x800 else 0x10000;
+        if (!ok or r < min_cp or r > 0x10FFFF or (r >= 0xD800 and r <= 0xDFFF)) {
+            w += 1;
+            i += 1;
+            continue;
+        }
+        w += runeWidth(r);
         i += n;
     }
     return w;
@@ -351,7 +361,8 @@ fn ambigWidth(r: u21) ?u32 {
         (r >= 0x2B00 and r <= 0x2BFF)) return ambig_arrows;
     if (r == 0x2022) return ambig_bullet; // • has its own measured class
     if ((r >= 0x2000 and r <= 0x206F and r != 0x2022) or
-        r == 0x00B7 or
+        r == 0x00A7 or r == 0x00B0 or r == 0x00B1 or r == 0x00B7 or
+        r == 0x00D7 or r == 0x00F7 or
         (r >= 0x2100 and r <= 0x214F) or
         (r >= 0x2200 and r <= 0x22FF) or
         (r >= 0x2300 and r <= 0x23FF) or
@@ -471,4 +482,16 @@ pub fn visibleWidthEsc(s: []const u8) usize {
         i = end;
     }
     return total;
+}
+
+test "ambigWidth covers Windows CROSS × and Latin-1 ambiguous symbols" {
+    const old = ambig_misc;
+    defer ambig_misc = old;
+    ambig_misc = 2;
+    try std.testing.expectEqual(@as(u32, 2), visualWidth("\u{00D7}")); // ×
+    try std.testing.expectEqual(@as(u32, 2), visualWidth("\u{00B1}")); // ±
+    try std.testing.expectEqual(@as(u32, 2), visualWidth("\u{00B0}")); // °
+    try std.testing.expectEqual(@as(u32, 2), visualWidth("\u{00B7}")); // ·
+    ambig_misc = 1;
+    try std.testing.expectEqual(@as(u32, 1), visualWidth("\u{00D7}"));
 }

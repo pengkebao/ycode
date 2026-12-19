@@ -249,11 +249,7 @@ pub const ResponsesProvider = struct {
                             try body.appendSlice(",\"name\":");
                             try writeJsonStr(body, tc.name);
                             try body.appendSlice(",\"arguments\":");
-                            if (tc.arguments.len > 0) {
-                                try body.appendSlice(tc.arguments);
-                            } else {
-                                try body.appendSlice("{}");
-                            }
+                            try body.appendSlice(json.sanitizeToolArgs(self.alloc, tc.arguments));
                             try body.append('}');
                         },
                         else => {},
@@ -506,4 +502,26 @@ fn intIn(o: std.json.ObjectMap, key: []const u8) ?i64 {
 
 fn writeJsonStr(body: *std.array_list.Managed(u8), s: []const u8) !void {
     return json.writeJsonStr(body, s);
+}
+
+test "responses buildBody sanitizes truncated tool_call arguments into valid JSON" {
+    const alloc = std.testing.allocator;
+    var p = try ResponsesProvider.init(alloc, std.Io.Threaded.global_single_threaded.io(), "https://api.openai.com/v1", "sk-test", 1024);
+    defer p.deinit();
+    const blocks = [_]msg.ContentBlock{.{
+        .tool_call = .{
+            .id = @constCast("fc_1"),
+            .name = @constCast("bash"),
+            .arguments = @constCast("{\"command\":\"cd /tmp && python3 - << 'PYEOF'\\nm"),
+        },
+    }};
+    const msgs = [_]ChatMessage{.{ .role = .assistant, .blocks = &blocks }};
+    var body = std.array_list.Managed(u8).init(alloc);
+    defer body.deinit();
+    try p.buildBody(&body, "gpt-test", &msgs, "[]", false, .off);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body.items, .{});
+    defer parsed.deinit();
+    const item = parsed.value.object.get("input").?.array.items[0].object;
+    try std.testing.expect(item.get("arguments").? == .object);
+    try std.testing.expectEqual(@as(usize, 0), item.get("arguments").?.object.count());
 }

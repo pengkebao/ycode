@@ -26,13 +26,20 @@ fn unrenderable(cp: u21) bool {
     return false;
 }
 
+/// Whether displayed transcript text should drop codepoints missing from
+/// classic Windows conhost's CJK font (SimSun/NSimSun). Defaults to true on
+/// Windows; TUI.init clears this on Windows Terminal / VS Code / ConEmu where
+/// the font renders emoji, dingbats, and supplementary-plane glyphs natively.
+pub var strip_unrenderable: bool = (builtin.os.tag == .windows);
+
 /// Append `src` to `out`, dropping the codepoints the Windows console font
-/// cannot render. On non-Windows platforms this is a verbatim copy.
+/// cannot render when `strip_unrenderable` is active. On non-Windows platforms
+/// (and Windows Terminal) this is a verbatim copy.
 ///
 /// Streaming-safe: a trailing INCOMPLETE UTF-8 sequence (a delta may end
 /// mid-character) is copied through so the next chunk completes it.
 pub fn appendSanitized(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), src: []const u8) !void {
-    appendSanitizedImpl(alloc, out, src, builtin.os.tag == .windows) catch return;
+    appendSanitizedImpl(alloc, out, src, strip_unrenderable) catch return;
 }
 
 fn appendSanitizedImpl(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), src: []const u8, active: bool) !void {

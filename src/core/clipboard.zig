@@ -185,8 +185,7 @@ pub fn writeClipboardText(alloc: std.mem.Allocator, io: std.Io, environ: std.pro
 /// Pipe `text` into a /bin/sh -c command line's stdin (pbcopy/xclip/wl-copy
 /// style tools read stdin when given no file argument).
 fn runWrite(alloc: std.mem.Allocator, io: std.Io, cmd_line: []const u8, text: []const u8) bool {
-    _ = alloc;
-    var child = std.process.spawn(io, .{
+    var child = platform.spawnNoTty(alloc, io, .{
         .argv = &.{ "/bin/sh", "-c", cmd_line },
         .stdin = .pipe,
         .stdout = .ignore,
@@ -213,7 +212,7 @@ fn runPowerShellStdin(alloc: std.mem.Allocator, io: std.Io, shell_name: []const 
     // cmdlet take the pipeline... via a variable read from stdin.
     const script = std.fmt.allocPrint(alloc, "$t = [Console]::In.ReadToEnd(); {s} -Value $t", .{cmdlet}) catch return false;
     defer alloc.free(script);
-    var child = std.process.spawn(io, .{
+    var child = platform.spawnNoTty(alloc, io, .{
         .argv = &.{ shell_name, "-NoProfile", "-NonInteractive", "-Command", script },
         .stdin = .pipe,
         .stdout = .ignore,

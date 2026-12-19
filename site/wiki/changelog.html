@@ -40,6 +40,16 @@
 <p class="lede">每个版本的变更摘要。完整提交历史见 <a href="https://github.com/pengkebao/ycode/commits/main">GitHub</a>；本页由仓库根的 CHANGELOG.md 自动生成。</p>
 <p>所有显著变更都会记录在本文件。格式基于 <a href="https://keepachangelog.com/zh-CN/1.1.0/">Keep a Changelog</a>，</p>
 <p>版本号遵循 <a href="https://semver.org/lang/zh-CN/">语义化版本</a>。</p>
+<h2 id="0.4.5">[0.4.5] - 2026-12-19</h2>
+<h3>修复</h3>
+<ul>
+<li><strong>Steering 队列收尾续跑（对齐 Node pi <code>runLoop</code>）</strong>：当模型输出最终总结时，排队的 steering 消息不再只追加进上下文就提前结束，而是继续驱动下一轮执行直至队列清空（同时保持 steering 优先于 follow-up 及 one-at-a-time / all 语义）。</li>
+<li><strong><code>edit</code> 工具中文匹配修复</strong>：新增 Unicode 17.0 NFKC 规范化（<code>src/tools/nfkc.zig</code>），解决全角标点、全角空格、零宽字符导致的中文替换匹配失败；修复 <code>edit_diff.zig</code> 模糊匹配 UAF/泄漏、<code>registry.zig</code> 字符串化 <code>edits</code> 参数 UAF 及 UTF-8 边界截断越界。</li>
+<li><strong>流式工具调用中途按 ESC 打断后不再永久 HTTP 500</strong>：修复 OpenAI / Anthropic / Responses / Google 四家协议适配器与 <code>src/core/agent.zig</code> 在 ESC 中断后残留截断 JSON <code>tool_calls</code>（缺少闭合引号）导致后续请求永久 500 报错的问题。</li>
+<li><strong>子进程彻底脱离控制终端（<code>spawnNoTty</code>）</strong>：POSIX 下使用 <code>setsid()</code> 脱离控制终端（Windows 下使用 <code>CREATE_NO_WINDOW</code>），并移除 <code>GPG_TTY</code>、设置 <code>SUDO_ASKPASS=false</code>，杜绝 <code>bash</code> 后台命令（如 <code>nohup</code>、<code>sudo</code>、<code>ssh</code>、<code>git</code>）向 TUI 输入框写入 <code>Password:</code> 等原始提示。</li>
+<li><strong><code>fetch_content</code> 乱码与 TUI 界面错乱修复</strong>：请求显式携带 <code>accept-encoding: identity</code>（保留 gzip/deflate/zstd 解压兜底），新增 GBK/GB18030/Windows-1252 字符集检测转码、HTML 实体解码、UTF-8/C0/C1/bidi 清洗与 UTF-8 安全截断；同步加固 <code>tool_block.zig</code> 与 <code>width.zig</code> 的 UTF-8 校验。</li>
+<li><strong>Windows 默认 <code>cmd.exe</code>（conhost）全链路修复</strong>：<code>terminal.zig</code> 修正 22 字节 <code>CONSOLE_SCREEN_BUFFER_INFO</code> 并以可见视口 <code>srWindow</code> 替代 9001 行滚动缓冲 <code>dwSize</code>，<code>enterRawMode</code> 补齐 <code>ENABLE_EXTENDED_FLAGS | ENABLE_MOUSE_INPUT | ENABLE_WINDOW_INPUT</code>（关闭 QuickEdit 冻结并开启缩放事件），<code>probeCharWidth</code> 保存并恢复光标；<code>keys_windows.zig</code> / <code>keys.zig</code> 改用 <code>WaitForSingleObject</code> 事件驱动并排空 <code>KEY_UP</code>（ESC 延迟从 ~495ms 降至 ~20ms），修正 <code>srWindow</code> 鼠标坐标偏移、带修饰键的 <code>Delete/PgUp/PgDn/F1-F12</code> 与欧洲键盘 <code>AltGr</code>；<code>terminal_probe.zig</code> 为现代 VT conhost 开放 24-bit TrueColor；<code>width.zig</code> / <code>overlay.zig</code> 补全 <code>×/±/°</code> 歧义宽并防止 2 格宽滚动条溢出换行；<code>sanitize.zig</code> 在 Windows Terminal 中保留 Emoji；<code>registry.zig</code> / <code>shell.zig</code> / <code>platform.zig</code> 为 Windows 下 <code>bash</code> 工具补齐 PowerShell UTF-8 前缀与退出码后缀、零初始化 <code>taskkillTree</code> 的 <code>STARTUPINFOW</code> 并使用 <code>CREATE_NO_WINDOW</code>，为 <code>windowsEnvGet</code> 增加自旋锁与 8 KiB 缓冲。</li>
+</ul>
 <h2 id="0.4.4">[0.4.4] - 2026-12-18</h2>
 <h3>Fixed</h3>
 <ul>

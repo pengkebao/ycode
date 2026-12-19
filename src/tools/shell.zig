@@ -52,7 +52,7 @@ pub fn powershellConfig() ShellConfig {
 /// Prepend to every PowerShell command so native output is UTF-8 (pi
 /// `UTF8_OUTPUT_PREFIX`). Comptime-selected so it's a no-op off Windows.
 pub const POWERSHELL_UTF8_PREFIX = if (builtin.os.tag == .windows)
-    "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n"
+    "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n"
 else
     "";
 
@@ -138,16 +138,19 @@ const NO_PROMPT_ENV = [_][2][]const u8{
     .{ "GIT_ASKPASS", "echo" },
     .{ "SSH_ASKPASS", "echo" },
     .{ "SSH_ASKPASS_REQUIRE", "force" },
+    .{ "SUDO_ASKPASS", "false" },
 };
 
 /// Build the child env: inherit the process environment, then apply the
 /// caller's overrides (if any), then the no-prompt defaults (only when not
-/// already set — an explicit GIT_ASKPASS from settings wins). Returned map
-/// lives in `arena`.
+/// already set — an explicit GIT_ASKPASS from settings wins). Also strips
+/// GPG_TTY so gpg/pinentry cannot write directly to the TUI's tty device even
+/// under setsid(). Returned map lives in `arena`.
 fn childEnv(arena: std.mem.Allocator, opts: ExecOptions) !*process.Environ.Map {
     const map = try arena.create(process.Environ.Map);
     map.* = .init(arena);
     platform.copyEnvironToMap(map) catch {};
+    _ = map.orderedRemove("GPG_TTY");
     if (opts.env_map) |caller| {
         var it = caller.iterator();
         while (it.next()) |kv| map.put(kv.key_ptr.*, kv.value_ptr.*) catch {};
@@ -196,7 +199,7 @@ fn isAborted(opts: ExecOptions) bool {
 // kernel32 pieces std.os.windows lacks in 0.17. Comptime-selected so the
 // externs are only declared on Windows (same pattern as platform.zig).
 const Win = if (builtin.os.tag == .windows) struct {
-    const DETACHED_PROCESS: u32 = 0x00000008;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
     const PROCESS_INFORMATION = extern struct {
         hProcess: std.os.windows.HANDLE,
         hThread: std.os.windows.HANDLE,
@@ -226,10 +229,12 @@ const Win = if (builtin.os.tag == .windows) struct {
         var cmdline: [65]u16 = undefined;
         for (line8, 0..) |c, i| cmdline[i] = c;
         cmdline[line8.len] = 0;
-        var si: std.os.windows.STARTUPINFOW = undefined;
+        // Zero-init STARTUPINFOW so dwFlags / handles are never stack garbage,
+        // and use CREATE_NO_WINDOW so taskkill never flashes a console window.
+        var si: std.os.windows.STARTUPINFOW = std.mem.zeroes(std.os.windows.STARTUPINFOW);
         si.cb = @sizeOf(std.os.windows.STARTUPINFOW);
         var info: PROCESS_INFORMATION = undefined;
-        if (CreateProcessW(null, &cmdline, null, null, 0, DETACHED_PROCESS, null, null, &si, &info) != 0) {
+        if (CreateProcessW(null, &cmdline, null, null, 0, CREATE_NO_WINDOW, null, null, &si, &info) != 0) {
             _ = CloseHandle(info.hProcess);
             _ = CloseHandle(info.hThread);
         }
@@ -275,14 +280,14 @@ pub fn exec(alloc: std.mem.Allocator, io: Io, config: ShellConfig, command: []co
     try argv_list.append(command);
     const argv = argv_list.items;
 
-    // POSIX: put the shell in its OWN process group (setpgid(0,0) in the
-    // child before exec) so abort/timeout can kill the whole tree,
-    // pi killProcessTree: kill(-pid). Without this, killing the shell
-    // leaves grandchildren (e.g. `python script.py` -> python) alive,
-    // still holding the stdout pipes open — the readers then block on
-    // EOF and the tool call hangs until the user kills things by hand.
-    // Windows has no process groups (taskkill /T handles the tree) and its
-    // posix.pid_t has a different shape, so the option is comptime-selected.
+    // POSIX: run the child in its OWN session (setsid() via platform.spawnNoTty)
+    // so it has BOTH its own process group (pgid == child_pid, letting abort/
+    // timeout kill the whole tree via kill(-pg, SIGKILL)) AND NO controlling
+    // terminal (/dev/tty returns ENXIO in all descendants — sudo/ssh/git/go/
+    // keychain prompts can never bypass piped stdio to write "Password:" onto
+    // the TUI editor box or alter termios raw mode).
+    // Windows has no POSIX sessions (taskkill /T handles the tree); spawnNoTty
+    // sets create_no_window there.
     // Detached (`cmd &`): no pipes at all — the background job must manage
     // its own output (`>log 2>&1`); whatever it leaves unredirected goes to
     // the null device. With pipes, an orphan holding the write end would
@@ -303,13 +308,12 @@ pub fn exec(alloc: std.mem.Allocator, io: Io, config: ShellConfig, command: []co
         .environ_map = env_map,
     } else .{
         .argv = argv,
-        .pgid = 0,
         .stdin = .ignore,
         .stdout = if (want_pipe) .pipe else .ignore,
         .stderr = if (want_pipe) .pipe else .ignore,
         .environ_map = env_map,
     };
-    var child = process.spawn(io, spawn_opts) catch return error.SpawnFailed;
+    var child = platform.spawnNoTty(alloc, io, spawn_opts) catch return error.SpawnFailed;
     // On Windows the process-group concept is unused (taskkill /T handles
     // the tree) and std.posix.pid_t is void, so the whole branch is
     // comptime-selected (same pattern as platform.zig).
@@ -488,4 +492,70 @@ test "on_data callback receives every chunk in order" {
     try std.testing.expectEqualStrings("1\n2\n3\n4\n5\n", out.items);
     // At least one chunk arrived via the callback.
     try std.testing.expect(t.chunks.items.len >= 1);
+}
+
+test "spawnNoTty creates a new session without a controlling tty and killTree kills grandchildren" {
+    if (builtin.os.tag == .windows) return;
+    const alloc = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var out = std.array_list.Managed(u8).init(alloc);
+    defer out.deinit();
+
+    // 1. Child runs in its own session (setsid) with pgid == pid and no
+    //    controlling tty, so `echo Password: > /dev/tty` fails instead of
+    //    leaking onto the TUI editor box; GPG_TTY is stripped and
+    //    SUDO_ASKPASS/GIT_TERMINAL_PROMPT are injected.
+    const res = exec(
+        alloc,
+        io,
+        defaultConfig(),
+        "echo \"pid=$$\"; ps -o pid=,pgid=,tty= -p $$; if echo 'Password:' > /dev/tty 2>/dev/null; then echo LEAKED; else echo NO_TTY; fi; echo \"gpg=${GPG_TTY:-unset} sudo=${SUDO_ASKPASS:-unset}\"",
+        .{ .timeout = 5.0 },
+        &out,
+    ) catch |err| switch (err) {
+        error.SpawnFailed => return, // sandboxed test env: no child processes
+        else => return err,
+    };
+    try std.testing.expectEqual(@as(?u8, 0), res.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "NO_TTY") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "LEAKED") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "gpg=unset sudo=false") != null);
+
+    // Verify the child's pid == pgid (setsid makes it a process-group leader
+    // so killTree's kill(-pg, SIGKILL) still reaches every grandchild).
+    var lines = std.mem.splitScalar(u8, out.items, '\n');
+    var checked_ps = false;
+    while (lines.next()) |line| {
+        var toks = std.mem.tokenizeAny(u8, line, " \t\r");
+        const p_s = toks.next() orelse continue;
+        const pg_s = toks.next() orelse continue;
+        const p = std.fmt.parseInt(i32, p_s, 10) catch continue;
+        const pg = std.fmt.parseInt(i32, pg_s, 10) catch continue;
+        try std.testing.expectEqual(p, pg);
+        checked_ps = true;
+        break;
+    }
+    try std.testing.expect(checked_ps);
+
+    // 2. killTree still kills grandchild processes in the new session promptly.
+    const AbortCtx = struct {
+        io: Io,
+        started: i96,
+        fn check(ctx: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return std.Io.Timestamp.now(self.io, .real).nanoseconds - self.started >= 80_000_000;
+        }
+    };
+    var actx = AbortCtx{ .io = io, .started = std.Io.Timestamp.now(io, .real).nanoseconds };
+    var out2 = std.array_list.Managed(u8).init(alloc);
+    defer out2.deinit();
+    const res2 = try exec(alloc, io, defaultConfig(), "sleep 30 & sleep 30", .{
+        .timeout = 5.0,
+        .abort_check = AbortCtx.check,
+        .abort_ctx = &actx,
+    }, &out2);
+    try std.testing.expect(res2.aborted);
 }

@@ -538,7 +538,11 @@ fn parseCsi(params: []const u8, ss3: bool) ?Key {
             }
             return null;
         }
-        const code = std.fmt.parseInt(usize, body, 10) catch return null;
+        // Tilde keys may carry a modifier suffix (`CSI 3;5~` = Ctrl+Delete,
+        // `CSI 5;5~` = Ctrl+PgUp, as emitted by keys_windows.zig). Strip the
+        // modifier before parsing the numeric keycode.
+        const code_body = if (std.mem.indexOfScalar(u8, body, ';')) |semi| body[0..semi] else body;
+        const code = std.fmt.parseInt(usize, code_body, 10) catch return null;
         return switch (code) {
             1 => .home,
             2 => .insert,
@@ -807,14 +811,19 @@ pub const KeyReader = struct {
                 // trickle in one record per poll (ConPTY splits an SGR reply
                 // into single-key records with key-ups interleaved), so a
                 // single empty poll is not evidence of a dead fragment —
-                // retry a few times before dropping.
+                // retry a few times before dropping. On Windows, WaitForSingleObject
+                // drains complete bursts synchronously, so a short 2×10ms window
+                // collects split replies while keeping standalone Escape responsive
+                // (~20ms instead of ~500ms).
+                const stall_polls: usize = if (builtin.os.tag == .windows) 2 else SEQ_STALL_POLLS;
+                const stall_ms: u32 = if (builtin.os.tag == .windows) 10 else @intCast(FILL_POLL_MS);
                 var stall: usize = 0;
                 while (true) {
-                    switch (self.fill(true)) {
+                    switch (self.fill(true, stall_ms)) {
                         .data => break, // loop re-checks the head
                         .timeout => {
                             stall += 1;
-                            if (stall < SEQ_STALL_POLLS) continue;
+                            if (stall < stall_polls) continue;
                             if (self.pending_len == 1 and self.pending[0] == 27) {
                                 self.pending_len = 0;
                                 if (self.paste_buf != null) {
@@ -834,7 +843,7 @@ pub const KeyReader = struct {
                 }
                 continue;
             }
-            switch (self.fill(if (self.paste_buf != null) true else self.poll)) {
+            switch (self.fill(if (self.paste_buf != null) true else self.poll, @intCast(FILL_POLL_MS))) {
                 .data => {},
                 .eof => return error.EndOfStream,
                 .timeout => {
@@ -932,43 +941,33 @@ pub const KeyReader = struct {
     /// timed read is in flight. A set SIGWINCH flag wins over input so the
     /// next frame uses the new size (pi: the resize handler requestRender()s,
     /// and the render reads the live size).
-    fn fill(self: *KeyReader, timed: bool) FillResult {
+    fn fill(self: *KeyReader, timed: bool, timeout_ms: u32) FillResult {
         _ = timed;
         if (sigwinch_flag.swap(false, .acq_rel)) return .signal;
         if (builtin.os.tag == .windows) {
-            // Console input: ReadConsoleA records → terminal-style bytes
-            // (keys_windows). No poll on Windows; Sleep bounds the wait.
-            // Reada-head: ConPTY delivers a reply as SEPARATE single-char
-            // records interleaved with their key-ups (ESC [ ? 1 ; 0 c = 14
-            // records). One 128-byte read only drains part of it; the rest
-            // waits for the NEXT fill, which only happens when the head
-            // sequence is incomplete — fine, except each fill costs a full
-            // 33 ms poll. Drain everything that is queued while the records
-            // keep coming (bounded by the pending buffer) so a reply (or a
-            // paste burst) lands whole.
+            // Console input: keys_windows waits via WaitForSingleObject for up
+            // to `timeout_ms`, then we immediately drain any additional records
+            // already queued (poll_ms = 0) so multi-record replies and wheel
+            // bursts land whole without extra sleeps.
             var buf: [128]u8 = undefined;
             var got_total: usize = 0;
-            var polls: u32 = 0;
             while (got_total < self.pending.len -| self.pending_len) {
-                const got = keys_windows.readInputBytes(buf[0..], if (got_total == 0) FILL_POLL_MS else 0, 'f');
-                if (got == 0) {
-                    if (got_total > 0) break; // drained what was queued
-                    polls += 1;
-                    if (polls < 3) continue; // first char of a split sequence may still be in flight
-                    return .timeout;
-                }
+                const wait_ms: u32 = if (got_total == 0) timeout_ms else 0;
+                const got = keys_windows.readInputBytes(buf[0..], wait_ms, 'f');
+                if (got == 0) break;
                 if (self.pending_len + got_total + got > self.pending.len) break; // overflow guard
                 @memcpy(self.pending[self.pending_len..][got_total..][0..got], buf[0..got]);
                 got_total += got;
             }
-            const got = got_total;
-            if (sigwinch_flag.swap(false, .acq_rel)) return .signal;
-            if (got == 0) return .timeout;
-            self.pending_len += got;
+            if (got_total == 0) {
+                if (sigwinch_flag.swap(false, .acq_rel)) return .signal;
+                return .timeout;
+            }
+            self.pending_len += got_total;
             return .data;
         }
         var fds: [1]std.posix.pollfd = .{.{ .fd = 0, .events = std.posix.POLL.IN, .revents = 0 }};
-        const ready = std.posix.poll(&fds, FILL_POLL_MS) catch return .eof;
+        const ready = std.posix.poll(&fds, @intCast(timeout_ms)) catch return .eof;
         if (ready == 0) {
             // The handler may have fired while poll was sleeping.
             if (sigwinch_flag.swap(false, .acq_rel)) return .signal;
@@ -1047,8 +1046,11 @@ test "parseKey arrow and navigation" {
     try std.testing.expect(parseKey("\x1b[H").? == .home);
     try std.testing.expect(parseKey("\x1b[F").? == .end);
     try std.testing.expect(parseKey("\x1b[3~").? == .delete);
+    try std.testing.expect(parseKey("\x1b[3;5~").? == .delete);
     try std.testing.expect(parseKey("\x1b[5~").? == .page_up);
+    try std.testing.expect(parseKey("\x1b[5;5~").? == .page_up);
     try std.testing.expect(parseKey("\x1b[6~").? == .page_down);
+    try std.testing.expect(parseKey("\x1b[6;5~").? == .page_down);
     try std.testing.expect(parseKey("\x1b[Z").? == .shift_tab);
     // SS3 variants.
     try std.testing.expect(parseKey("\x1bOH").? == .home);

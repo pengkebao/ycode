@@ -237,7 +237,8 @@ pub fn probeFrom(in: Inputs) Report {
     // ---- colour depth -------------------------------------------------
     const colorterm = in.get("COLORTERM") orelse "";
     if (std.mem.eql(u8, colorterm, "truecolor") or std.mem.eql(u8, colorterm, "24bit") or
-        r.terminal == .windows_terminal or r.terminal == .iterm or r.terminal == .apple_terminal)
+        r.terminal == .windows_terminal or r.terminal == .iterm or r.terminal == .apple_terminal or
+        (r.terminal == .conhost and in.setup.vt))
     {
         r.color = .truecolor;
     } else if (std.mem.indexOf(u8, term, "256color") != null) {
@@ -306,12 +307,14 @@ test "probeFrom: conhost without VT → inline mode + 16-color + no-vt" {
     try std.testing.expect(hasDeg(r, .no_vt));
 }
 
-test "probeFrom: conhost WITH VT (Win10 1903+) → fullscreen, no inline" {
+test "probeFrom: conhost WITH VT (Win10 1903+) → truecolor, fullscreen, no degradations" {
     const E = TestEnv{ .kv = &.{.{ "TERM", "" }} };
     const r = probeFrom(E.inputs(.windows, .{ .vt = true, .cjk_calibrated = true }));
     try std.testing.expectEqual(Terminal.conhost, r.terminal);
+    try std.testing.expectEqual(Color.truecolor, r.color);
     try std.testing.expect(r.alt_screen);
-    try std.testing.expect(!hasDeg(r, .inline_mode));
+    try std.testing.expect(!r.degraded());
+    try std.testing.expect(!hasDeg(r, .@"16color"));
 }
 
 test "probeFrom: Windows Terminal → truecolor, fullscreen" {

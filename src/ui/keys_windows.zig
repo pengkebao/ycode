@@ -60,6 +60,19 @@ const WINDOW_BUFFER_SIZE_EVENT = extern struct {
     dwSizeX: u16,
     dwSizeY: u16,
 };
+const SMALL_RECT = extern struct {
+    Left: i16,
+    Top: i16,
+    Right: i16,
+    Bottom: i16,
+};
+const CONSOLE_SCREEN_BUFFER_INFO = extern struct {
+    dwSize: COORD,
+    dwCursorPosition: COORD,
+    wAttributes: u16,
+    srWindow: SMALL_RECT,
+    dwMaximumWindowSize: COORD,
+};
 const INPUT_RECORD = extern struct {
     EventType: u16,
     Event: extern union {
@@ -78,7 +91,8 @@ const INPUT_RECORD = extern struct {
 extern "kernel32" fn GetStdHandle(nStdHandle: u32) callconv(.winapi) windows.HANDLE;
 extern "kernel32" fn GetNumberOfConsoleInputEvents(hInputHandle: windows.HANDLE, lpNumberOfEvents: *u32) callconv(.winapi) c_int;
 extern "kernel32" fn ReadConsoleInputW(hConsoleInput: windows.HANDLE, lpBuffer: ?*INPUT_RECORD, nNumberOfElementsToRead: u32, lpNumberOfElementsRead: *u32) callconv(.winapi) c_int;
-extern "kernel32" fn Sleep(dwMilliseconds: u32) callconv(.winapi) void;
+extern "kernel32" fn GetConsoleScreenBufferInfo(hConsoleOutput: windows.HANDLE, lpConsoleScreenBufferInfo: *CONSOLE_SCREEN_BUFFER_INFO) callconv(.winapi) c_int;
+extern "kernel32" fn WaitForSingleObject(hHandle: windows.HANDLE, dwMilliseconds: u32) callconv(.winapi) u32;
 extern "kernel32" fn CreateFileW(lpFileName: [*]const u16, dwDesiredAccess: u32, dwShareMode: u32, lpSecurityAttributes: ?*const anyopaque, dwCreationDisposition: u32, dwFlagsAndAttributes: u32, hTemplateFile: ?*anyopaque) callconv(.winapi) windows.HANDLE;
 extern "kernel32" fn WriteFile(hFile: windows.HANDLE, lpBuffer: *const anyopaque, nNumberOfBytesToWrite: u32, lpNumberOfBytesWritten: *u32, lpOverlapped: ?*const anyopaque) callconv(.winapi) c_int;
 extern "kernel32" fn CloseHandle(hObject: windows.HANDLE) callconv(.winapi) c_int;
@@ -168,6 +182,8 @@ pub fn dbgClose() void {
 }
 
 const STD_INPUT_HANDLE: u32 = 0xFFFFFFF6;
+const STD_OUTPUT_HANDLE: u32 = 0xFFFFFFF4;
+const WAIT_OBJECT_0: u32 = 0x00000000;
 
 // Virtual key codes (winuser.h).
 const VK_BACK: u16 = 0x08;
@@ -256,8 +272,15 @@ fn keyEventToBytes(ke: KEY_EVENT, out: []u8) usize {
     if (ke.bKeyDown == 0) return 0;
     const vk = ke.wVirtualKeyCode;
     const uc = ke.uChar.UnicodeChar;
-    const ctrl = ke.dwControlKeyState & CTRL_PRESSED != 0;
-    const alt = ke.dwControlKeyState & ALT_PRESSED != 0;
+    // AltGr on international Windows keyboard layouts sets both LEFT_CTRL and
+    // RIGHT_ALT simultaneously; when it produces a printable character (e.g.
+    // '@', '{', '[', '\', '€'), treat it as plain UTF-8 text rather than a
+    // Ctrl/Alt shortcut.
+    const is_altgr = (ke.dwControlKeyState & LEFT_CTRL_PRESSED != 0) and
+        (ke.dwControlKeyState & RIGHT_ALT_PRESSED != 0) and
+        uc >= 0x20 and vk != VK_RETURN and vk != VK_TAB and vk != VK_BACK;
+    const ctrl = !is_altgr and (ke.dwControlKeyState & CTRL_PRESSED != 0);
+    const alt = !is_altgr and (ke.dwControlKeyState & ALT_PRESSED != 0);
     const shift = ke.dwControlKeyState & SHIFT_PRESSED != 0;
 
     // No character: a named key (arrows, F-keys, Delete, ...) or a bare
@@ -413,6 +436,16 @@ fn buttonFromState(dwButtonState: u32) u8 {
     return 3;
 }
 
+/// Convert buffer-relative console mouse coordinates into 1-based viewport SGR
+/// coordinates by subtracting `srWindow.Left`/`Top` (in alt-screen both are 0;
+/// in inline/regular mode or a scrolled cmd.exe buffer `srWindow.Top > 0`).
+pub fn viewportMouseCoords(pos_x: i16, pos_y: i16, vp_left: i16, vp_top: i16) struct { x: i32, y: i32 } {
+    return .{
+        .x = (@as(i32, pos_x) - @as(i32, vp_left)) + 1,
+        .y = (@as(i32, pos_y) - @as(i32, vp_top)) + 1,
+    };
+}
+
 fn mouseEventToBytes(me: MOUSE_EVENT, out: []u8) usize {
     const flags = me.dwEventFlags;
     // SGR: the number is the button (0..2; 3 = none) plus 32 for motion and
@@ -458,12 +491,19 @@ fn mouseEventToBytes(me: MOUSE_EVENT, out: []u8) usize {
             }
         } else return 0;
     }
-    // SGR mouse coordinates are 1-based; the console reports 0-based.
-    // 'M' = press/motion/wheel, 'm' = release.
+    // SGR mouse coordinates are 1-based viewport cells; the console reports
+    // 0-based screen-buffer cells, so subtract the visible window origin
+    // (srWindow.Left/Top). 'M' = press/motion/wheel, 'm' = release.
     const term: u8 = if (release) 'm' else 'M';
-    const x: i32 = @as(i32, me.dwMousePosition.X) + 1;
-    const y: i32 = @as(i32, me.dwMousePosition.Y) + 1;
-    const s = std.fmt.bufPrint(out, "\x1b[<{};{};{}{c}", .{ code | btn, x, y, term }) catch return 0;
+    var vp_left: i16 = 0;
+    var vp_top: i16 = 0;
+    var info: CONSOLE_SCREEN_BUFFER_INFO = undefined;
+    if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &info) != 0) {
+        vp_left = info.srWindow.Left;
+        vp_top = info.srWindow.Top;
+    }
+    const xy = viewportMouseCoords(me.dwMousePosition.X, me.dwMousePosition.Y, vp_left, vp_top);
+    const s = std.fmt.bufPrint(out, "\x1b[<{};{};{}{c}", .{ code | btn, xy.x, xy.y, term }) catch return 0;
     return s.len;
 }
 
@@ -491,48 +531,51 @@ fn utf8Encode(cp: u21, buf: *[4]u8) usize {
     return 0;
 }
 
-/// Wait for console input, never blocking longer than `poll_ms`; convert to
-/// terminal bytes in `buf`. Returns bytes read (0 = timeout/no data). `tag`
-/// labels the reader in the YCODE_INPUT_LOG log ('f' fill/main loop, 'p'
-/// pollInput, 'w' watcher, 'd' drain).
+/// Wait for console input up to `poll_ms` via `WaitForSingleObject` (wakes
+/// immediately when a key/mouse/resize record arrives instead of sleeping a
+/// fixed interval), then convert records into terminal bytes in `buf`. If a
+/// batch contains only ignored records (e.g. key-up events), keeps draining
+/// already-queued records so real input right behind them is returned without
+/// stalling. `tag` labels the reader in YCODE_INPUT_LOG ('f', 'p', 'w', 'd').
 pub fn readInputBytes(buf: []u8, poll_ms: u32, tag: u8) usize {
+    if (buf.len == 0) return 0;
     const h = GetStdHandle(STD_INPUT_HANDLE);
-    var count: u32 = 0;
-    if (GetNumberOfConsoleInputEvents(h, &count) == 0) return 0;
-    if (count == 0) {
-        Sleep(poll_ms);
-        return 0;
-    }
-    // Read only as many records as `buf` can hold (the longest sequence a
-    // record produces is an SGR mouse report, ~20 bytes). Records are
-    // consumed from the console queue by the read; asking for more than the
-    // buffer holds dropped the overflow on the floor (a wheel burst scrolled
-    // only a fraction of its notches).
-    const max_recs: u32 = @max(1, @as(u32, @intCast(buf.len / 20)));
-    var records: [64]INPUT_RECORD = undefined;
-    const want = @min(count, @min(@as(u32, 64), max_recs));
-    var got: u32 = 0;
-    if (ReadConsoleInputW(h, &records[0], want, &got) == 0) return 0;
     var out_len: usize = 0;
-    for (records[0..got]) |*rec| {
-        const before = out_len;
-        if (out_len >= buf.len) break;
-        out_len += eventToBytes(rec, buf[out_len..]);
-        dbgWrite(rec, tag, buf[before..out_len]);
+    var waited = false;
+    while (out_len < buf.len) {
+        var count: u32 = 0;
+        if (GetNumberOfConsoleInputEvents(h, &count) == 0) break;
+        if (count == 0) {
+            if (out_len > 0 or waited) break;
+            waited = true;
+            if (poll_ms > 0) {
+                if (WaitForSingleObject(h, poll_ms) != WAIT_OBJECT_0) break;
+                continue;
+            }
+            break;
+        }
+        // Read only as many records as `buf` can hold (the longest sequence a
+        // record produces is an SGR mouse report, ~20 bytes).
+        const max_recs: u32 = @max(1, @as(u32, @intCast((buf.len - out_len) / 20)));
+        var records: [64]INPUT_RECORD = undefined;
+        const want = @min(count, @min(@as(u32, 64), max_recs));
+        var got: u32 = 0;
+        if (ReadConsoleInputW(h, &records[0], want, &got) == 0 or got == 0) break;
+        for (records[0..got]) |*rec| {
+            const before = out_len;
+            if (out_len >= buf.len) break;
+            out_len += eventToBytes(rec, buf[out_len..]);
+            dbgWrite(rec, tag, buf[before..out_len]);
+        }
+        if (out_len > 0) break;
     }
     return out_len;
 }
 
 /// Timed read for the input watcher (the POSIX VMIN=0/VTIME=1 equivalent):
-/// wait up to `timeout_ms` for input, 0 bytes on timeout.
+/// wait up to `timeout_ms` via WaitForSingleObject, 0 bytes on timeout.
 pub fn timedRead(buf: []u8, timeout_ms: u32) usize {
-    var waited: u32 = 0;
-    while (waited < timeout_ms) {
-        const n = readInputBytes(buf, 10, 'w');
-        if (n > 0) return n;
-        waited += 10;
-    }
-    return 0;
+    return readInputBytes(buf, timeout_ms, 'w');
 }
 
 /// Blocking-ish drain used by teardown: read whatever is pending (no sleep).
@@ -750,6 +793,9 @@ test "modified keys parse back to the TUI's named keys" {
         .{ .rec = keyRec(0, VK_UP, LEFT_ALT_PRESSED), .key = .alt_up },
         .{ .rec = keyRec(0, VK_DOWN, SHIFT_PRESSED), .key = .down },
         .{ .rec = keyRec(0, VK_END, 0), .key = .end },
+        .{ .rec = keyRec(0, VK_DELETE, LEFT_CTRL_PRESSED), .key = .delete },
+        .{ .rec = keyRec(0, VK_PRIOR, LEFT_CTRL_PRESSED), .key = .page_up },
+        .{ .rec = keyRec(0, VK_NEXT, LEFT_CTRL_PRESSED), .key = .page_down },
         .{ .rec = keyRec(0x0D, VK_RETURN, SHIFT_PRESSED), .key = .shift_enter },
         .{ .rec = keyRec(0x09, VK_TAB, SHIFT_PRESSED), .key = .shift_tab },
         .{ .rec = keyRec(0x0D, VK_RETURN, LEFT_ALT_PRESSED), .key = .{ .char = .{ .c = '\r', .ctrl = false, .alt = true } } },
@@ -760,6 +806,25 @@ test "modified keys parse back to the TUI's named keys" {
         const k = keys.parseSequence(out[0..n], false);
         try t.expectEqual(c.key, k.?);
     }
+}
+
+test "altgr produces printable text rather than ctrl/alt codes" {
+    // European AltGr sets LEFT_CTRL_PRESSED | RIGHT_ALT_PRESSED.
+    try expectSeq(keyRec('@', 'Q', LEFT_CTRL_PRESSED | RIGHT_ALT_PRESSED), "@");
+    try expectSeq(keyRec('\\', 0, LEFT_CTRL_PRESSED | RIGHT_ALT_PRESSED), "\\");
+    // Ctrl+LeftAlt (US chord, not AltGr) still produces ctrl+letter.
+    try expectSeq(keyRec('c', 'C', LEFT_CTRL_PRESSED | LEFT_ALT_PRESSED), "\x03");
+}
+
+test "viewportMouseCoords subtracts srWindow origin" {
+    const alt = viewportMouseCoords(9, 4, 0, 0);
+    try t.expectEqual(@as(i32, 10), alt.x);
+    try t.expectEqual(@as(i32, 5), alt.y);
+
+    // Scrolled cmd.exe buffer: visible row 5 in a window starting at buffer row 250.
+    const scrolled = viewportMouseCoords(12, 255, 0, 250);
+    try t.expectEqual(@as(i32, 13), scrolled.x);
+    try t.expectEqual(@as(i32, 6), scrolled.y);
 }
 
 test "f-keys use xterm numbers" {

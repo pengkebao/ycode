@@ -232,7 +232,7 @@ pub fn execute(tool: *const registry.Tool, args_json: []const u8, ctx: *registry
         defer alloc.free(final_cmd);
 
         var argv = [_][]const u8{ "/bin/sh", "-c", final_cmd };
-        var child = std.process.spawn(io, .{
+        var child = platform.spawnNoTty(alloc, io, .{
             .argv = &argv,
             .stdin = .pipe,
             .stdout = .pipe,

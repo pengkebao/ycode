@@ -77,6 +77,23 @@ pub fn writeJsonStr(body: *std.array_list.Managed(u8), s: []const u8) !void {
     try body.append('"');
 }
 
+/// Returns true iff `s` is a syntactically valid UTF-8 JSON object (`{...}`)
+/// with no trailing bytes.
+pub fn isValidJsonObject(alloc: std.mem.Allocator, s: []const u8) bool {
+    const trimmed = std.mem.trim(u8, s, " \t\r\n");
+    if (trimmed.len < 2 or trimmed[0] != '{' or trimmed[trimmed.len - 1] != '}') return false;
+    if (!std.unicode.utf8ValidateSlice(trimmed)) return false;
+    return std.json.validate(alloc, trimmed) catch false;
+}
+
+/// Return `s` when it is a valid JSON object, otherwise `"{}"`.
+/// Used by every wire serializer so truncated or malformed tool-call arguments
+/// (e.g., after an ESC abort or in a resumed legacy session) never trigger
+/// provider HTTP 500 JSON parse errors or corrupt the outer request body.
+pub fn sanitizeToolArgs(alloc: std.mem.Allocator, s: []const u8) []const u8 {
+    return if (isValidJsonObject(alloc, s)) s else "{}";
+}
+
 test "writeJsonStr escapes basics" {
     var body = std.array_list.Managed(u8).init(std.testing.allocator);
     defer body.deinit();
@@ -99,4 +116,21 @@ test "writeJsonStr replaces ill-formed utf-8" {
     const raw = [_]u8{ 'a', 0xe2, 'b', 0x80, 'c', 0xe4, 0xb8 };
     try writeJsonStr(&body, &raw);
     try std.testing.expectEqualStrings("\"a?b?c?\"", body.items);
+}
+
+test "isValidJsonObject and sanitizeToolArgs" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(isValidJsonObject(alloc, "{}"));
+    try std.testing.expect(isValidJsonObject(alloc, " {\"cmd\":\"echo 中文 🚀\",\"n\":1} "));
+    // Truncated tool call arguments (e.g. missing closing quote after ESC abort)
+    try std.testing.expect(!isValidJsonObject(alloc, "{\"command\":\"cd /tmp && python3 - << 'PYEOF'\\nm"));
+    try std.testing.expect(!isValidJsonObject(alloc, ""));
+    try std.testing.expect(!isValidJsonObject(alloc, "[]"));
+    try std.testing.expect(!isValidJsonObject(alloc, "null"));
+    try std.testing.expect(!isValidJsonObject(alloc, "{}{}"));
+    try std.testing.expect(!isValidJsonObject(alloc, "{\"a\":\"\xff\"}"));
+
+    try std.testing.expectEqualStrings("{\"ok\":true}", sanitizeToolArgs(alloc, "{\"ok\":true}"));
+    try std.testing.expectEqualStrings("{}", sanitizeToolArgs(alloc, "{\"command\":\"truncated"));
+    try std.testing.expectEqualStrings("{}", sanitizeToolArgs(alloc, ""));
 }

@@ -3,6 +3,17 @@
 所有显著变更都会记录在本文件。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.4.5] - 2026-12-19
+
+### 修复
+
+- **Steering 队列收尾续跑（对齐 Node pi `runLoop`）**：当模型输出最终总结时，排队的 steering 消息不再只追加进上下文就提前结束，而是继续驱动下一轮执行直至队列清空（同时保持 steering 优先于 follow-up 及 one-at-a-time / all 语义）。
+- **`edit` 工具中文匹配修复**：新增 Unicode 17.0 NFKC 规范化（`src/tools/nfkc.zig`），解决全角标点、全角空格、零宽字符导致的中文替换匹配失败；修复 `edit_diff.zig` 模糊匹配 UAF/泄漏、`registry.zig` 字符串化 `edits` 参数 UAF 及 UTF-8 边界截断越界。
+- **流式工具调用中途按 ESC 打断后不再永久 HTTP 500**：修复 OpenAI / Anthropic / Responses / Google 四家协议适配器与 `src/core/agent.zig` 在 ESC 中断后残留截断 JSON `tool_calls`（缺少闭合引号）导致后续请求永久 500 报错的问题。
+- **子进程彻底脱离控制终端（`spawnNoTty`）**：POSIX 下使用 `setsid()` 脱离控制终端（Windows 下使用 `CREATE_NO_WINDOW`），并移除 `GPG_TTY`、设置 `SUDO_ASKPASS=false`，杜绝 `bash` 后台命令（如 `nohup`、`sudo`、`ssh`、`git`）向 TUI 输入框写入 `Password:` 等原始提示。
+- **`fetch_content` 乱码与 TUI 界面错乱修复**：请求显式携带 `accept-encoding: identity`（保留 gzip/deflate/zstd 解压兜底），新增 GBK/GB18030/Windows-1252 字符集检测转码、HTML 实体解码、UTF-8/C0/C1/bidi 清洗与 UTF-8 安全截断；同步加固 `tool_block.zig` 与 `width.zig` 的 UTF-8 校验。
+- **Windows 默认 `cmd.exe`（conhost）全链路修复**：`terminal.zig` 修正 22 字节 `CONSOLE_SCREEN_BUFFER_INFO` 并以可见视口 `srWindow` 替代 9001 行滚动缓冲 `dwSize`，`enterRawMode` 补齐 `ENABLE_EXTENDED_FLAGS | ENABLE_MOUSE_INPUT | ENABLE_WINDOW_INPUT`（关闭 QuickEdit 冻结并开启缩放事件），`probeCharWidth` 保存并恢复光标；`keys_windows.zig` / `keys.zig` 改用 `WaitForSingleObject` 事件驱动并排空 `KEY_UP`（ESC 延迟从 ~495ms 降至 ~20ms），修正 `srWindow` 鼠标坐标偏移、带修饰键的 `Delete/PgUp/PgDn/F1-F12` 与欧洲键盘 `AltGr`；`terminal_probe.zig` 为现代 VT conhost 开放 24-bit TrueColor；`width.zig` / `overlay.zig` 补全 `×/±/°` 歧义宽并防止 2 格宽滚动条溢出换行；`sanitize.zig` 在 Windows Terminal 中保留 Emoji；`registry.zig` / `shell.zig` / `platform.zig` 为 Windows 下 `bash` 工具补齐 PowerShell UTF-8 前缀与退出码后缀、零初始化 `taskkillTree` 的 `STARTUPINFOW` 并使用 `CREATE_NO_WINDOW`，为 `windowsEnvGet` 增加自旋锁与 8 KiB 缓冲。
+
 ## [0.4.4] - 2026-12-18
 
 ### Fixed

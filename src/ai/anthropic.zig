@@ -281,11 +281,7 @@ pub const AnthropicProvider = struct {
                             try body.appendSlice(",\"name\":");
                             try writeJsonStr(body, tc.name);
                             try body.appendSlice(",\"input\":");
-                            if (tc.arguments.len > 0) {
-                                try body.appendSlice(tc.arguments);
-                            } else {
-                                try body.appendSlice("{}");
-                            }
+                            try body.appendSlice(json.sanitizeToolArgs(self.alloc, tc.arguments));
                             try body.append('}');
                         },
                         else => {},
@@ -589,4 +585,26 @@ fn writeField(body: *std.array_list.Managed(u8), key: []const u8, value: []const
 /// Append a JSON-escaped string (with surrounding quotes).
 fn writeJsonStr(body: *std.array_list.Managed(u8), s: []const u8) !void {
     return json.writeJsonStr(body, s);
+}
+
+test "anthropic buildBody sanitizes truncated tool_call arguments into valid JSON" {
+    const alloc = std.testing.allocator;
+    var p = try AnthropicProvider.init(alloc, std.Io.Threaded.global_single_threaded.io(), "https://api.anthropic.com", "sk-test", 1024);
+    defer p.deinit();
+    const blocks = [_]msg.ContentBlock{.{
+        .tool_call = .{
+            .id = @constCast("toolu_1"),
+            .name = @constCast("bash"),
+            .arguments = @constCast("{\"command\":\"cd /tmp && python3 - << 'PYEOF'\\nm"),
+        },
+    }};
+    const msgs = [_]ChatMessage{.{ .role = .assistant, .blocks = &blocks }};
+    var body = std.array_list.Managed(u8).init(alloc);
+    defer body.deinit();
+    try p.buildBody(&body, "claude-test", &msgs, "[]", false, .off);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body.items, .{});
+    defer parsed.deinit();
+    const content = parsed.value.object.get("messages").?.array.items[0].object.get("content").?.array.items[0].object;
+    try std.testing.expect(content.get("input").? == .object);
+    try std.testing.expectEqual(@as(usize, 0), content.get("input").?.object.count());
 }

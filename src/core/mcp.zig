@@ -627,7 +627,7 @@ fn connectStdioSpawn(self: *Server, cfg: ServerConfig) !void {
         env_map.put(e.key, e.value) catch return error.SpawnFailed;
     }
 
-    var child = process.spawn(self.io, .{
+    var child = platform.spawnNoTty(self.alloc, self.io, .{
         .argv = argv.items,
         .stdin = .pipe,
         .stdout = .pipe,

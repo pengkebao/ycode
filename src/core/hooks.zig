@@ -28,6 +28,7 @@
 //! - session_start/compaction: {"hook":"session_start"} / {"hook":"compaction"}
 
 const std = @import("std");
+const platform = @import("../platform.zig");
 
 pub const HookEntry = struct {
     command: []u8,
@@ -215,7 +216,7 @@ fn runScript(
     stderr_out: *[]u8,
 ) i32 {
     var argv = [_][]const u8{ "/bin/sh", "-c", command };
-    var child = std.process.spawn(io, .{
+    var child = platform.spawnNoTty(alloc, io, .{
         .argv = &argv,
         .stdin = .pipe,
         .stdout = .pipe,

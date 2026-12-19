@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const msg = @import("message.zig");
 const ai = @import("../ai/openai.zig");
+const ai_json = @import("../ai/json.zig");
 const aiprovider = @import("../ai/provider.zig");
 const stream_guard = @import("../ai/stream_guard.zig");
 const sse = @import("../ai/sse.zig");
@@ -396,7 +397,28 @@ pub const CacheWarmer = struct {
             "[Images are blocked by settings. The image will be omitted from this request.]"
         else
             "[Current model does not support images. The image will be omitted from this request.]";
+        var skipped_tool_ids = std.StringHashMap(void).init(alloc);
+        defer skipped_tool_ids.deinit();
         for (snap.messages.items) |*m| {
+            if (Session.isSkippedAssistantTurn(m)) {
+                for (m.blocks.items) |b| switch (b) {
+                    .tool_call => |tc| skipped_tool_ids.put(tc.id, {}) catch {},
+                    else => {},
+                };
+                continue;
+            }
+            if (m.role == .tool and skipped_tool_ids.count() > 0) {
+                var has_tr = false;
+                var any_kept = false;
+                for (m.blocks.items) |b| switch (b) {
+                    .tool_result => |tr| {
+                        has_tr = true;
+                        if (!skipped_tool_ids.contains(tr.tool_call_id)) any_kept = true;
+                    },
+                    else => {},
+                };
+                if (has_tr and !any_kept) continue;
+            }
             if (m.role == .bash_execution) {
                 if (m.bash_exclude) continue;
                 const text = msg.bashExecutionToText(alloc, m.bash_command orelse "", if (m.blocks.items.len > 0) blk: {
@@ -1185,19 +1207,38 @@ pub const Session = struct {
     pub fn restoreQueued(self: *Session) ?[]u8 {
         self.queue_mutex.lock(self.io) catch return null;
         defer self.queue_mutex.unlock(self.io);
-        var texts = std.ArrayListUnmanaged([]u8).empty;
-        defer texts.deinit(self.alloc);
-        for (self.steering_queue.items) |t| texts.append(self.alloc, t) catch return null;
-        for (self.followup_queue.items) |t| texts.append(self.alloc, t) catch return null;
-        const n = texts.items.len;
-        self.steering_queue.clearRetainingCapacity();
-        self.followup_queue.clearRetainingCapacity();
-        if (n == 0) return null;
+        const total = self.steering_queue.items.len + self.followup_queue.items.len;
+        if (total == 0) return null;
+        defer {
+            for (self.steering_queue.items) |t| self.alloc.free(t);
+            self.steering_queue.clearRetainingCapacity();
+            for (self.followup_queue.items) |t| self.alloc.free(t);
+            self.followup_queue.clearRetainingCapacity();
+        }
         var joined = std.ArrayListUnmanaged(u8).empty;
-        defer joined.deinit(self.alloc);
-        for (texts.items, 0..) |t, i| {
-            if (i > 0) joined.appendSlice(self.alloc, "\n\n") catch return null;
-            joined.appendSlice(self.alloc, t) catch return null;
+        errdefer joined.deinit(self.alloc);
+        var first = true;
+        for (self.steering_queue.items) |t| {
+            if (!first) joined.appendSlice(self.alloc, "\n\n") catch {
+                joined.deinit(self.alloc);
+                return null;
+            };
+            first = false;
+            joined.appendSlice(self.alloc, t) catch {
+                joined.deinit(self.alloc);
+                return null;
+            };
+        }
+        for (self.followup_queue.items) |t| {
+            if (!first) joined.appendSlice(self.alloc, "\n\n") catch {
+                joined.deinit(self.alloc);
+                return null;
+            };
+            first = false;
+            joined.appendSlice(self.alloc, t) catch {
+                joined.deinit(self.alloc);
+                return null;
+            };
         }
         return joined.toOwnedSlice(self.alloc) catch null;
     }
@@ -1352,11 +1393,28 @@ pub const Session = struct {
         return self.followup_queue.items.len;
     }
 
-    /// Take all steering messages (agent thread; owns the returned texts).
+    fn freeTextSlice(self: *Session, texts: [][]u8) void {
+        for (texts) |t| self.alloc.free(t);
+        if (texts.len > 0) self.alloc.free(texts);
+    }
+
+    /// Drain queued steering messages according to `steering_mode_all`
+    /// (pi PendingMessageQueue.drain; agent thread owns the returned texts).
     fn drainSteering(self: *Session) ![][]u8 {
         self.queue_mutex.lock(self.io) catch return error.LockFailed;
         defer self.queue_mutex.unlock(self.io);
-        return self.steering_queue.toOwnedSlice(self.alloc);
+        if (self.steering_mode_all) {
+            return self.steering_queue.toOwnedSlice(self.alloc);
+        }
+        if (self.steering_queue.items.len == 0) return &.{};
+        const one = self.steering_queue.orderedRemove(0);
+        const out = self.alloc.alloc([]u8, 1) catch {
+            // OOM: put it back so the message is not lost
+            self.steering_queue.insert(self.alloc, 0, one) catch self.alloc.free(one);
+            return error.OutOfMemory;
+        };
+        out[0] = one;
+        return out;
     }
 
     /// Take the oldest follow-up message, or null. Public: the TUI's
@@ -1387,37 +1445,20 @@ pub const Session = struct {
         return out;
     }
 
-    /// Append queued steering messages to the context as user messages
-    /// (pi: the steering drain before each LLM request). Called on the agent
-    /// thread between tool-call rounds. Each injected message emits a
-    /// steering_injected turn event — the TUI renders the user block at THIS
-    /// moment (not at queue time), so a message dequeued with alt+up before
-    /// injection never appears in the transcript.
-    pub fn drainSteeringIntoContext(self: *Session) !void {
-        const texts = try self.drainSteering();
-        defer {
-            for (texts) |t| self.alloc.free(t);
-            self.alloc.free(texts);
-        }
-        // pi steeringMode "one-at-a-time": deliver the first message now and
-        // put the rest back (they go out after the next response).
-        var usable = texts;
-        if (!self.steering_mode_all and texts.len > 1) {
-            self.queue_mutex.lock(self.io) catch {};
-            defer self.queue_mutex.unlock(self.io);
-            var i = texts.len;
-            while (i > 1) : (i -= 1) {
-                self.steering_queue.insert(self.alloc, 0, texts[i - 1]) catch {};
-            }
-            usable = texts[0..1];
-        }
-        for (usable) |t| {
+    /// Append already-drained steering texts to the context as user messages
+    /// and emit `steering_injected` for each (TUI + Web UI upgrade their
+    /// pending row at THIS moment, not at queue time, so a message dequeued
+    /// with alt+up before injection never appears in the transcript).
+    fn injectSteeringTexts(self: *Session, texts: []const []u8) !usize {
+        var injected: usize = 0;
+        for (texts) |t| {
             var user_msg = msg.Message.init(self.alloc);
             defer user_msg.deinit();
             user_msg.role = .user;
             user_msg.timestamp_ms = ss.nowMs(self.io);
             try user_msg.blocks.append(.{ .text = try self.alloc.dupe(u8, t) });
             try self.appendAndRecord(&user_msg);
+            injected += 1;
             const ev_copy = self.alloc.dupe(u8, t) catch continue;
             self.pushTurnEvent(.{ .steering_injected = ev_copy });
             // Live web clients upgrade their dim "Steering:" pending row to
@@ -1427,6 +1468,16 @@ pub const Session = struct {
             defer self.alloc.free(esc);
             self.jsonEvent("{{\"type\":\"steering_injected\",\"text\":\"{s}\",\"role\":\"user\"}}", .{esc});
         }
+        return injected;
+    }
+
+    /// Drain and inject queued steering messages into the context as user
+    /// messages (pi: the steering drain before each LLM request). Returns the
+    /// number of messages injected.
+    pub fn drainSteeringIntoContext(self: *Session) !usize {
+        const texts = try self.drainSteering();
+        defer self.freeTextSlice(texts);
+        return self.injectSteeringTexts(texts);
     }
 
     /// Hand the recorded turn events to the caller, oldest first. The caller
@@ -2647,14 +2698,26 @@ pub const Session = struct {
             self.commitCheckpoint();
         }
 
-        // pi: after a turn ends, queued follow-up messages run as new turns
-        // (the outer loop below). Steering messages are injected BEFORE each
-        // LLM request (drainSteeringIntoContext, between tool-call rounds).
-        var current_prompt: []u8 = self.alloc.dupe(u8, prompt) catch return error.OutOfMemory;
-        defer self.alloc.free(current_prompt);
-        var follow_up = true;
-        while (follow_up) {
-            follow_up = false;
+        // pi agent-loop.js runLoop:
+        //   Inner loop: processes the active prompt, tool rounds, and any
+        //   steering messages (polled after each assistant response; if any
+        //   are present, they continue ahead of follow-ups).
+        //   Outer loop: continues when the inner loop stops with steering
+        //   pending, or when queued follow-up messages arrive after steering
+        //   is also empty.
+        //
+        // `pending_prompt` owns the next user prompt (initial or follow-up);
+        // `pending_steering` owns steering messages already drained from
+        // `steering_queue` at the previous turn end (pi `pendingMessages`),
+        // injected AFTER `maybeAutoCompact` (pi `prepareNextTurn`) so a new
+        // steering message is not compacted away and `one-at-a-time` never
+        // double-delivers if another message arrives during compaction.
+        var pending_prompt: ?[]u8 = self.alloc.dupe(u8, prompt) catch return error.OutOfMemory;
+        defer if (pending_prompt) |p| self.alloc.free(p);
+        var pending_steering: [][]u8 = &.{};
+        defer self.freeTextSlice(pending_steering);
+
+        while (true) {
             // Per-turn recovery budgets (reset on every new turn, not every
             // tool round: a stall nudge is at most one per user turn, and the
             // empty-retry budget must not be carried over from a turn that
@@ -2663,56 +2726,80 @@ pub const Session = struct {
             self.length_recovered = false;
             self.retry_attempt = 0;
 
-        // Add user message (context.append deep-copies; we own user_msg)
-        var user_msg = msg.Message.init(self.alloc);
-        defer user_msg.deinit();
-        user_msg.role = .user;
-        const prompt_copy = self.alloc.dupe(u8, current_prompt) catch return error.OutOfMemory;
-        try user_msg.blocks.append(.{ .text = prompt_copy });
-        if (self.pending_images) |imgs| {
-            for (imgs) |img| {
-                try user_msg.blocks.append(.{ .image = .{
-                    .data = self.alloc.dupe(u8, img.data) catch break,
-                    .mime = self.alloc.dupe(u8, img.mime) catch break,
-                } });
-            }
-        }
-        try self.appendAndRecord(&user_msg);
+            // One overflow-recovery attempt per turn (pi _overflowRecoveryAttempted).
+            var overflow_recovered = false;
+            // Bounded retries when the model emits truncated/malformed tool-call
+            // JSON without a user abort (e.g. finish_reason=length).
+            var invalid_tool_args_count: usize = 0;
+            // pi agent-loop: unbounded — the inner loop runs until the model
+            // stops calling tools (or the user aborts). There is NO round limit:
+            // a model that keeps making progress must never be cut off.
+            while (true) {
+                // Round boundary: install any model swap staged by a mid-turn
+                // set_model (the previous round finished on its original model),
+                // then capture THIS round's (provider, model, thinking) under the
+                // swap mutex. Every LLM call below uses the captured pair, so a
+                // later swap never changes a round in flight.
+                _ = self.applyPendingModelSwap();
+                var round_provider: aiprovider.AnyProvider = blk: {
+                    self.model_mutex.lock(self.io) catch break :blk self.provider;
+                    defer self.model_mutex.unlock(self.io);
+                    break :blk self.provider;
+                };
+                const round_model: *const config.Config.Model = blk: {
+                    self.model_mutex.lock(self.io) catch break :blk self.model;
+                    defer self.model_mutex.unlock(self.io);
+                    break :blk self.model;
+                };
+                const round_thinking: config.ThinkingLevel = blk: {
+                    self.model_mutex.lock(self.io) catch break :blk self.thinking_level;
+                    defer self.model_mutex.unlock(self.io);
+                    break :blk self.thinking_level;
+                };
 
-        // One overflow-recovery attempt per run (pi _overflowRecoveryAttempted).
-        var overflow_recovered = false;
-        // pi agent-loop: unbounded — the round loop runs until the model
-        // stops calling tools (or the user aborts). There is NO round limit:
-        // a model that keeps making progress must never be cut off.
-        while (true) {
-            // Round boundary: install any model swap staged by a mid-turn
-            // set_model (the previous round finished on its original model),
-            // then capture THIS round's (provider, model, thinking) under the
-            // swap mutex. Every LLM call below uses the captured pair, so a
-            // later swap never changes a round in flight.
-            _ = self.applyPendingModelSwap();
-            var round_provider: aiprovider.AnyProvider = blk: {
-                self.model_mutex.lock(self.io) catch break :blk self.provider;
-                defer self.model_mutex.unlock(self.io);
-                break :blk self.provider;
-            };
-            const round_model: *const config.Config.Model = blk: {
-                self.model_mutex.lock(self.io) catch break :blk self.model;
-                defer self.model_mutex.unlock(self.io);
-                break :blk self.model;
-            };
-            const round_thinking: config.ThinkingLevel = blk: {
-                self.model_mutex.lock(self.io) catch break :blk self.thinking_level;
-                defer self.model_mutex.unlock(self.io);
-                break :blk self.thinking_level;
-            };
+                // Auto-compact before building the request if context is large
+                // (pi prepareNextTurn runs before pushing pendingMessages).
+                try self.maybeAutoCompact();
 
-            // Auto-compact before building the request if context is large.
-            try self.maybeAutoCompact();
+                // Append the turn's user prompt (initial prompt or follow-up).
+                if (pending_prompt) |p| {
+                    pending_prompt = null;
+                    defer self.alloc.free(p);
+                    // Add user message (context.append deep-copies; we own user_msg)
+                    var user_msg = msg.Message.init(self.alloc);
+                    defer user_msg.deinit();
+                    user_msg.role = .user;
+                    user_msg.timestamp_ms = ss.nowMs(self.io);
+                    const prompt_copy = self.alloc.dupe(u8, p) catch return error.OutOfMemory;
+                    try user_msg.blocks.append(.{ .text = prompt_copy });
+                    if (self.pending_images) |imgs| {
+                        for (imgs) |img| {
+                            try user_msg.blocks.append(.{ .image = .{
+                                .data = self.alloc.dupe(u8, img.data) catch break,
+                                .mime = self.alloc.dupe(u8, img.mime) catch break,
+                            } });
+                        }
+                        // Attach initial images to the first prompt only; never
+                        // duplicate them onto steering/follow-up turns.
+                        self.pending_images = null;
+                    }
+                    try self.appendAndRecord(&user_msg);
+                }
 
-            // pi: queued steering messages join the context before the next
-            // LLM request, so the user can redirect the run mid-flight.
-            try self.drainSteeringIntoContext();
+                // pi: queued steering messages join the context before the next
+                // LLM request, so the user can redirect the run mid-flight.
+                // If steering was already pre-polled at the previous round end,
+                // inject only that batch (do NOT poll again here — otherwise
+                // one-at-a-time mode would deliver two messages in one round if
+                // another steer arrived during maybeAutoCompact).
+                if (pending_steering.len > 0) {
+                    const steers = pending_steering;
+                    pending_steering = &.{};
+                    defer self.freeTextSlice(steers);
+                    _ = try self.injectSteeringTexts(steers);
+                } else {
+                    _ = try self.drainSteeringIntoContext();
+                }
 
             // Build wire messages
             var wire_msgs = std.array_list.Managed(ai.OpenAiProvider.ChatMessage).init(self.alloc);
@@ -2882,6 +2969,25 @@ pub const Session = struct {
             tool_calls.deinit();
 
             const aborted = self.isAborted();
+            if (aborted) {
+                // The SSE loop returns cleanly on ESC (sse.zig / openai.zig),
+                // so we arrive here with partially streamed text and/or
+                // truncated tool-call JSON. Always record stop_reason="aborted"
+                // (never "toolUse") so buildWireMessages skips this incomplete
+                // turn on replay (pi transform-messages.js parity) instead of
+                // sending broken tool-call JSON that triggers HTTP 500 forever.
+                if (assistant_msg.blocks.items.len > 0) {
+                    assistant_msg.stop_reason = msg.Message.allocStr(self.alloc, "aborted");
+                    try self.appendAndRecord(&assistant_msg);
+                    self.jsonAssistantEnd(&assistant_msg);
+                    if (n_tool_calls_pending(&assistant_msg) > 0) {
+                        self.appendAbortedToolResults(&assistant_msg);
+                    }
+                }
+                self.emit(.tool_info, "\n[interrupted]\n");
+                outcome_ptr.* = "aborted";
+                return;
+            }
             if (assistant_msg.blocks.items.len == 0) {
                 // The provider "succeeded" but produced nothing (truncated
                 // stream, gateway hiccup). pi auto-retries transient provider
@@ -2915,6 +3021,22 @@ pub const Session = struct {
                 _ = self.runCompactionReasoned(null, "length") catch {};
                 continue;
             }
+            // Validate every tool call's arguments before persisting or running:
+            // a truncated response (finish_reason=length or gateway cut-off) can
+            // leave incomplete JSON (e.g. missing closing quote). Never execute
+            // truncated calls and never store malformed JSON that would break
+            // every subsequent request with HTTP 500.
+            var has_invalid_tool_args = false;
+            for (assistant_msg.blocks.items) |*b| {
+                if (b.* == .tool_call) {
+                    if (!ai_json.isValidJsonObject(self.alloc, b.tool_call.arguments)) {
+                        has_invalid_tool_args = true;
+                        const empty_args = try self.alloc.dupe(u8, "{}");
+                        if (b.tool_call.arguments.len > 0) self.alloc.free(b.tool_call.arguments);
+                        b.tool_call.arguments = empty_args;
+                    }
+                }
+            }
             const sr: []const u8 = if (n_tool_calls_pending(&assistant_msg) > 0) "toolUse" else "stop";
             assistant_msg.stop_reason = msg.Message.allocStr(self.alloc, sr);
             try self.appendAndRecord(&assistant_msg);
@@ -2944,78 +3066,24 @@ pub const Session = struct {
                     try self.appendAndRecord(&nudge);
                     continue;
                 }
-                // Turn complete. Queued follow-up messages start new turns
-                // (pi: the outer loop continues with followUpQueue.drain();
-                // mode "all" takes them all at once, "one-at-a-time" the
-                // oldest).
-                // pi parity (runLoop): remaining STEERING messages also
-                // start a new turn — a steer queued during a single-round
-                // turn (no tool rounds, no injection point) would otherwise
-                // hang until the next manual prompt. They join the context
-                // as REAL user blocks (appendAndRecord + steering_injected
-                // event), exactly like a mid-round injection, so both
-                // transcript and pending-row display stay consistent.
-                self.drainSteeringIntoContext() catch {};
-                const fus = self.drainFollowUpAll() catch &.{};
-                // Ownership: this defer releases every fu AND the outer slice.
-                // The follow-up prompt handed to the next turn is a fresh
-                // COPY (joined), so nothing here is aliased. The old code
-                // did `prompt2 = fus[0]` and still freed fus[0] in the
-                // defer — current_prompt became a dangling pointer and the
-                // next round's free/use crashed with "pointer being freed
-                // was not allocated" (hit in one-at-a-time mode, where
-                // exactly ONE follow-up is taken).
-                defer {
-                    for (fus) |fu| self.alloc.free(fu);
-                    self.alloc.free(fus);
-                }
-                if (fus.len > 0) {
-                    // Build the follow-up prompt as a fresh COPY (never alias
-                    // a drained fu — the defer frees them all). Multiple
-                    // follow-ups (mode "all") join with "\n\n" (pi). Any OOM
-                    // while joining falls back to a copy of the first one.
-                    var joined = std.ArrayListUnmanaged(u8).empty;
-                    var join_ok = true;
-                    for (fus, 0..) |fu, i| {
-                        if (i > 0) joined.appendSlice(self.alloc, "\n\n") catch {
-                            join_ok = false;
-                            break;
-                        };
-                        joined.appendSlice(self.alloc, fu) catch {
-                            join_ok = false;
-                            break;
-                        };
-                    }
-                    var prompt2: []u8 = &.{};
-                    if (join_ok and joined.items.len > 0) {
-                        prompt2 = joined.toOwnedSlice(self.alloc) catch &.{};
-                    } else {
-                        joined.deinit(self.alloc);
-                    }
-                    if (prompt2.len == 0 and fus[0].len > 0) prompt2 = self.alloc.dupe(u8, fus[0]) catch &.{};
-                    if (prompt2.len > 0 or fus[0].len == 0) {
-                        self.alloc.free(current_prompt);
-                        current_prompt = prompt2;
-                        follow_up = true;
-                        // Live web clients: the queued follow-up just became a
-                        // REAL turn — upgrade its dim pending row to a user
-                        // block now (the first prompt is appended client-side
-                        // at send time; nothing else announces this one).
-                        const esc = self.jsonEscaped(current_prompt) catch "";
-                        defer if (esc.len > 0) self.alloc.free(esc);
-                        self.jsonEvent("{{\"type\":\"follow_up_started\",\"text\":\"{s}\",\"role\":\"user\"}}", .{esc});
-                    } else {
-                        self.alloc.free(prompt2);
-                    }
-                }
+                // pi runLoop (agent-loop.js:191-195): ALWAYS poll steering
+                // when the model stops calling tools (including right after a
+                // final summary / single-round turn). Any queued steering
+                // message keeps the loop running ahead of follow-ups so it
+                // gets a real assistant response instead of being appended
+                // and left unanswered.
+                pending_steering = self.drainSteering() catch @as([][]u8, &.{});
                 break;
             }
 
-            if (aborted) {
-                // Keep the conversation wire-valid: every tool call needs a
-                // result, unexecuted calls get an "aborted" marker.
-                self.appendAbortedToolResults(&assistant_msg);
-                outcome_ptr.* = "aborted";
+            if (has_invalid_tool_args) {
+                // pi failToolCallsFromTruncatedMessage: never execute truncated
+                // tool calls; fail each with an error tool result so the model
+                // can re-issue complete arguments while keeping wire JSON valid.
+                self.appendInvalidArgsToolResults(&assistant_msg);
+                invalid_tool_args_count += 1;
+                if (invalid_tool_args_count <= 2) continue;
+                self.emit(.tool_info, "\n[tool call arguments remained truncated/incomplete — stopping turn]\n");
                 break;
             }
 
@@ -3118,8 +3186,65 @@ pub const Session = struct {
                 }
             }
 
-            if (self.isAborted()) break;
+            if (self.isAborted()) {
+                outcome_ptr.* = "aborted";
+                return;
+            }
         }
+
+            // Steering polled at the end of the last round continues the
+            // outer loop BEFORE follow-up messages are checked (pi runLoop:
+            // follow-ups run only when there are no more tool calls or
+            // steering messages).
+            if (pending_steering.len > 0) continue;
+
+            // Agent would stop here. Check for queued follow-up messages
+            // (pi: agent-loop.js:197; mode "all" joins them with "\n\n",
+            // "one-at-a-time" takes the oldest).
+            const fus = self.drainFollowUpAll() catch @as([][]u8, &.{});
+            // Ownership: this defer releases every fu AND the outer slice.
+            // The follow-up prompt handed to the next turn is a fresh COPY
+            // (joined), so nothing here is aliased.
+            defer self.freeTextSlice(fus);
+            if (fus.len > 0) {
+                // Build the follow-up prompt as a fresh COPY (never alias
+                // a drained fu — the defer frees them all). Multiple
+                // follow-ups (mode "all") join with "\n\n" (pi). Any OOM
+                // while joining falls back to a copy of the first one.
+                var joined = std.ArrayListUnmanaged(u8).empty;
+                var join_ok = true;
+                for (fus, 0..) |fu, i| {
+                    if (i > 0) joined.appendSlice(self.alloc, "\n\n") catch {
+                        join_ok = false;
+                        break;
+                    };
+                    joined.appendSlice(self.alloc, fu) catch {
+                        join_ok = false;
+                        break;
+                    };
+                }
+                var prompt2: []u8 = &.{};
+                if (join_ok and joined.items.len > 0) {
+                    prompt2 = joined.toOwnedSlice(self.alloc) catch &.{};
+                } else {
+                    joined.deinit(self.alloc);
+                }
+                if (prompt2.len == 0 and fus[0].len > 0) prompt2 = self.alloc.dupe(u8, fus[0]) catch &.{};
+                if (prompt2.len > 0 or fus[0].len == 0) {
+                    pending_prompt = prompt2;
+                    // Live web clients: the queued follow-up just became a
+                    // REAL turn — upgrade its dim pending row to a user
+                    // block now (the first prompt is appended client-side
+                    // at send time; nothing else announces this one).
+                    const esc = self.jsonEscaped(pending_prompt.?) catch "";
+                    defer if (esc.len > 0) self.alloc.free(esc);
+                    self.jsonEvent("{{\"type\":\"follow_up_started\",\"text\":\"{s}\",\"role\":\"user\"}}", .{esc});
+                    continue;
+                } else {
+                    self.alloc.free(prompt2);
+                }
+            }
+            break;
         }
     }
 
@@ -3164,14 +3289,64 @@ pub const Session = struct {
             const t = text_buf.toOwnedSlice() catch return;
             assistant_msg.blocks.append(.{ .text = t }) catch return;
         }
-        for (tool_calls.items) |tc| {
-            assistant_msg.blocks.append(.{ .tool_call = tc }) catch return;
+        while (tool_calls.items.len > 0) {
+            const tc = tool_calls.orderedRemove(0);
+            assistant_msg.blocks.append(.{ .tool_call = tc }) catch {
+                if (tc.id.len > 0) self.alloc.free(tc.id);
+                if (tc.name.len > 0) self.alloc.free(tc.name);
+                if (tc.arguments.len > 0) self.alloc.free(tc.arguments);
+                for (tool_calls.items) |rem| {
+                    if (rem.id.len > 0) self.alloc.free(rem.id);
+                    if (rem.name.len > 0) self.alloc.free(rem.name);
+                    if (rem.arguments.len > 0) self.alloc.free(rem.arguments);
+                }
+                tool_calls.clearRetainingCapacity();
+                return;
+            };
         }
         if (assistant_msg.blocks.items.len > 0) {
             self.appendAndRecord(&assistant_msg) catch return;
             self.appendAbortedToolResults(&assistant_msg);
         }
         self.emit(.tool_info, "\n[interrupted]\n");
+    }
+
+    /// Record is_error tool results for tool calls whose streamed arguments were
+    /// truncated or invalid JSON, without executing them (pi failToolCallsFromTruncatedMessage).
+    fn appendInvalidArgsToolResults(self: *Session, assistant_msg: *msg.Message) void {
+        const err_text = "Tool call was not executed: its arguments were truncated or invalid JSON. Re-issue the tool call with complete arguments.";
+        for (assistant_msg.blocks.items) |b| {
+            switch (b) {
+                .tool_call => |tc| {
+                    self.recordToolStart(tc);
+                    self.recordToolResult(tc.id, err_text, true, 0, null, null);
+
+                    var tr_msg = msg.Message.init(self.alloc);
+                    defer tr_msg.deinit();
+                    tr_msg.role = .tool;
+                    tr_msg.timestamp_ms = ss.nowMs(self.io);
+                    const tc_id_copy = self.alloc.dupe(u8, tc.id) catch continue;
+                    const content_copy = self.alloc.dupe(u8, err_text) catch {
+                        self.alloc.free(tc_id_copy);
+                        continue;
+                    };
+                    const tn_copy = self.alloc.dupe(u8, tc.name) catch null;
+                    tr_msg.blocks.append(.{ .tool_result = .{
+                        .tool_call_id = tc_id_copy,
+                        .content = content_copy,
+                        .is_error = true,
+                        .tool_name = tn_copy,
+                    } }) catch {
+                        self.alloc.free(tc_id_copy);
+                        self.alloc.free(content_copy);
+                        if (tn_copy) |tn| self.alloc.free(tn);
+                        continue;
+                    };
+                    self.appendAndRecord(&tr_msg) catch continue;
+                },
+                else => {},
+            }
+        }
     }
 
     /// Record a user-initiated `!cmd` execution (pi recordBashResult):
@@ -3206,14 +3381,22 @@ pub const Session = struct {
                     tr_msg.role = .tool;
                     tr_msg.timestamp_ms = ss.nowMs(self.io);
                     const tc_id_copy = self.alloc.dupe(u8, tc.id) catch continue;
-                    const content_copy = self.alloc.dupe(u8, "aborted by user") catch continue;
+                    const content_copy = self.alloc.dupe(u8, "aborted by user") catch {
+                        self.alloc.free(tc_id_copy);
+                        continue;
+                    };
                     const tn_copy = self.alloc.dupe(u8, tc.name) catch null;
                     tr_msg.blocks.append(.{ .tool_result = .{
                         .tool_call_id = tc_id_copy,
                         .content = content_copy,
                         .is_error = true,
                         .tool_name = tn_copy,
-                    } }) catch continue;
+                    } }) catch {
+                        self.alloc.free(tc_id_copy);
+                        self.alloc.free(content_copy);
+                        if (tn_copy) |tn| self.alloc.free(tn);
+                        continue;
+                    };
                     self.appendAndRecord(&tr_msg) catch continue;
                 },
                 else => {},
@@ -3309,6 +3492,15 @@ pub const Session = struct {
 
     const plan_mode_directive = "[PLAN MODE ACTIVE]\n\nYou are in plan mode. This is a PLANNING PHASE only.\n\nAvailable tools:\n- read: Read files to understand the codebase\n- bash: Run commands for exploration (safe read-only commands only)\n- web_search / fetch_content: Look up documentation and references\n\nNote: write and edit tools are disabled in plan mode.\n\nHelp the user plan what needs to be done:\n- Explore the codebase\n- Discuss the approach\n- Identify files that need changes\n- When ready, remind the user to run /plan to exit plan mode";
 
+    /// Assistant turns that ended in `aborted` or `error` are incomplete and
+    /// must not be replayed to the provider (pi transform-messages.js): they may
+    /// contain partial text or truncated tool calls that trigger API errors.
+    pub fn isSkippedAssistantTurn(m: *const msg.Message) bool {
+        if (m.role != .assistant) return false;
+        const sr = m.stop_reason orelse return false;
+        return std.mem.eql(u8, sr, "aborted") or std.mem.eql(u8, sr, "error");
+    }
+
     fn buildWireMessages(self: *Session, out: *std.array_list.Managed(ai.OpenAiProvider.ChatMessage)) !void {
         try out.append(.{ .role = .system, .blocks = &self.system_blocks });
         // Plan mode directive (pi-plan-mode: appended to the system prompt).
@@ -3317,7 +3509,31 @@ pub const Session = struct {
             plan_blocks.append(.{ .text = plan_mode_directive }) catch {};
             try out.append(.{ .role = .system, .blocks = plan_blocks.toOwnedSlice() catch &.{} });
         }
+        // Track tool_call IDs from skipped aborted/error assistant messages so
+        // their paired tool results are omitted too (preventing orphaned tool
+        // role messages on the wire).
+        var skipped_tool_ids = std.StringHashMap(void).init(self.alloc);
+        defer skipped_tool_ids.deinit();
         for (self.context.messages.items) |*m| {
+            if (isSkippedAssistantTurn(m)) {
+                for (m.blocks.items) |b| switch (b) {
+                    .tool_call => |tc| try skipped_tool_ids.put(tc.id, {}),
+                    else => {},
+                };
+                continue;
+            }
+            if (m.role == .tool and skipped_tool_ids.count() > 0) {
+                var has_tr = false;
+                var any_kept = false;
+                for (m.blocks.items) |b| switch (b) {
+                    .tool_result => |tr| {
+                        has_tr = true;
+                        if (!skipped_tool_ids.contains(tr.tool_call_id)) any_kept = true;
+                    },
+                    else => {},
+                };
+                if (has_tr and !any_kept) continue;
+            }
             if (m.role == .bash_execution) {
                 // pi convertToLlm: `!!` executions stay out of the context;
                 // others become user text (bashExecutionToText format).

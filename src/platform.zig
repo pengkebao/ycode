@@ -125,23 +125,24 @@ pub fn envGet(environ: std.process.Environ, name: []const u8) ?[]const u8 {
     return Posix.envGet(environ, name);
 }
 
+var env_scratch_lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+var env_scratch: [8192]u8 = undefined;
+
 fn windowsEnvGet(environ: std.process.Environ, name: []const u8) ?[]const u8 {
     var map = std.process.Environ.createMap(environ, std.heap.page_allocator) catch return null;
     defer map.deinit();
     const val = map.get(name) orelse return null;
-    // 0.17 has no thread_local; a single process-wide scratch buffer is fine
-    // (env reads are sequential; a second envGet on the same thread
-    // invalidates the first — call sites dup when the value outlives the
-    // current statement). It MUST be module-scope: a function-local buffer
-    // returns a slice of dead stack (every caller that survives one call
-    // between envGet and use read garbage — the YCODE_DEBUG_DUMP path never
-    // fired because of exactly that).
+    // 0.17 has no thread_local; guard the process-wide scratch buffer with a
+    // spinlock so main/spinner/watcher threads cannot race on env_scratch, and
+    // size it for long Windows PATH entries (8 KiB).
+    while (env_scratch_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+    defer env_scratch_lock.store(0, .release);
     if (val.len > env_scratch.len) return null;
     @memcpy(env_scratch[0..val.len], val);
     return env_scratch[0..val.len];
 }
-
-var env_scratch: [2048]u8 = undefined;
 
 // ---------------------------------------------------------------------------
 // Per-user PATH (Windows registry only)
@@ -175,6 +176,34 @@ pub fn userPathAdd(dir: []const u8) bool {
 pub fn setProcessEnvVar(name: []const u8, value: []const u8) void {
     if (!is_windows) return;
     Windows.setProcessEnvVar(name, value);
+}
+
+/// Spawn a non-interactive child process detached from the controlling terminal
+/// (`setsid()` on POSIX; `CREATE_NO_WINDOW` on Windows).
+///
+/// `std.process.spawn` with `.pgid = 0` only calls `setpgid(0, 0)` (or
+/// `POSIX_SPAWN_SETPGROUP`), leaving the child in the parent's controlling-tty
+/// session. Any child or grandchild that opens `/dev/tty` directly (sudo, su,
+/// ssh, git credential prompts, python getpass, macOS keychain/security, go
+/// toolchains, background daemons) bypasses piped/ignored stdio and writes
+/// straight onto the TUI at the hardware cursor (e.g. "Password:" inside the
+/// editor input box) and can even alter termios raw mode.
+///
+/// Calling `setsid()` in the child creates a brand-new session + process group
+/// (`pgid == child_pid`) with NO controlling terminal (`/dev/tty` immediately
+/// fails with `ENXIO` in all descendants), while `kill(-pg, SIGKILL)` still
+/// kills the entire process tree.
+pub fn spawnNoTty(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    options: std.process.SpawnOptions,
+) std.process.SpawnError!std.process.Child {
+    if (is_windows) {
+        var opts = options;
+        opts.create_no_window = true;
+        return std.process.spawn(io, opts);
+    }
+    return PosixSpawn.spawnNoTty(alloc, io, options);
 }
 
 /// Pure helper: is `dir` one of the `sep`-separated entries of `list`?
@@ -687,3 +716,283 @@ test "pathListContains treats trailing separator as same entry" {
     try std.testing.expect(pathListContains(root, ';', "C:\\", true));
     try std.testing.expect(!pathListContains(root, ';', "C:", true));
 }
+
+const PosixSpawn = if (!is_windows) struct {
+    fn closeFd(fd: std.posix.fd_t) void {
+        if (fd <= 2) return;
+        while (true) {
+            switch (std.posix.errno(std.c.close(fd))) {
+                .SUCCESS => return,
+                .INTR => continue,
+                else => return,
+            }
+        }
+    }
+
+    fn makeCloexecPipe() std.process.SpawnError![2]std.posix.fd_t {
+        var fds: [2]std.posix.fd_t = undefined;
+        if (@TypeOf(std.posix.system.pipe2) != void) {
+            switch (std.posix.errno(std.posix.system.pipe2(&fds, .{ .CLOEXEC = true }))) {
+                .SUCCESS => return fds,
+                .NFILE, .MFILE => return error.SystemResources,
+                else => return error.Unexpected,
+            }
+        }
+        switch (std.posix.errno(std.posix.system.pipe(&fds))) {
+            .SUCCESS => {},
+            .NFILE, .MFILE => return error.SystemResources,
+            else => return error.Unexpected,
+        }
+        inline for (fds) |fd| {
+            switch (std.posix.errno(std.posix.system.fcntl(fd, std.posix.F.SETFD, @as(usize, std.posix.FD_CLOEXEC)))) {
+                .SUCCESS => {},
+                else => {
+                    closeFd(fds[0]);
+                    closeFd(fds[1]);
+                    return error.Unexpected;
+                },
+            }
+        }
+        return fds;
+    }
+
+    fn errnoToSpawnError(e: std.posix.E) std.process.SpawnError {
+        return switch (e) {
+            .NOENT => error.FileNotFound,
+            .ACCES, .PERM => error.AccessDenied,
+            .NOTDIR => error.NotDir,
+            .NAMETOOLONG => error.NameTooLong,
+            .NOMEM, .AGAIN => error.SystemResources,
+            .LOOP => error.SymLinkLoop,
+            .ISDIR => error.IsDir,
+            .NOEXEC => error.InvalidExe,
+            .TXTBSY => error.FileBusy,
+            .@"2BIG" => error.InvalidExe,
+            else => error.Unexpected,
+        };
+    }
+
+    fn forkBail(err_fd: std.posix.fd_t, err: std.posix.E) noreturn {
+        const code: u64 = @intFromEnum(err);
+        var buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &buf, code, .little);
+        var off: usize = 0;
+        while (off < buf.len) {
+            const n = std.c.write(err_fd, buf[off..].ptr, buf.len - off);
+            if (n <= 0) break;
+            off += @intCast(n);
+        }
+        std.c._exit(1);
+    }
+
+    fn resolveExe(
+        io: std.Io,
+        arena: std.mem.Allocator,
+        argv0: []const u8,
+        environ_map: ?*const std.process.Environ.Map,
+    ) std.process.SpawnError![:0]const u8 {
+        if (std.mem.indexOfScalar(u8, argv0, '/') != null) {
+            return arena.dupeSentinel(u8, argv0, 0) catch return error.OutOfMemory;
+        }
+        const path_val: []const u8 = blk: {
+            if (environ_map) |m| {
+                if (m.get("PATH")) |p| break :blk p;
+            }
+            if (std.c.getenv("PATH")) |p| break :blk std.mem.span(p);
+            break :blk "/usr/local/bin:/usr/bin:/bin";
+        };
+        var it = std.mem.splitScalar(u8, path_val, ':');
+        var saw_eacces = false;
+        while (it.next()) |dir_raw| {
+            const dir = if (dir_raw.len == 0) "." else dir_raw;
+            const cand = std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ dir, argv0 }, 0) catch return error.OutOfMemory;
+            const st = std.Io.Dir.cwd().statFile(io, cand, .{}) catch continue;
+            if (st.kind != .file) continue;
+            if (std.c.access(cand.ptr, std.posix.X_OK) == 0) {
+                return cand;
+            }
+            saw_eacces = true;
+        }
+        return if (saw_eacces) error.AccessDenied else error.FileNotFound;
+    }
+
+    fn spawnNoTty(
+        alloc: std.mem.Allocator,
+        io: std.Io,
+        options: std.process.SpawnOptions,
+    ) std.process.SpawnError!std.process.Child {
+        if (options.argv.len == 0) return error.FileNotFound;
+
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        // Prepare ALL buffers before fork() so the child runs strictly
+        // async-signal-safe syscalls with zero allocations or mutex locks.
+        const argv_buf = arena.allocSentinel(?[*:0]const u8, options.argv.len, null) catch return error.OutOfMemory;
+        for (options.argv, 0..) |arg, i| {
+            argv_buf[i] = (arena.dupeSentinel(u8, arg, 0) catch return error.OutOfMemory).ptr;
+        }
+        const exe_z = try resolveExe(io, arena, options.argv[0], options.environ_map);
+
+        var env_map_fallback: std.process.Environ.Map = .init(arena);
+        const env_map_ptr: *const std.process.Environ.Map = if (options.environ_map) |m| m else blk: {
+            copyEnvironToMap(&env_map_fallback) catch {};
+            break :blk &env_map_fallback;
+        };
+        const env_block = env_map_ptr.createPosixBlock(arena, .{ .zig_progress_fd = -1 }) catch return error.OutOfMemory;
+
+        const cwd_z: ?[:0]const u8 = switch (options.cwd) {
+            .inherit, .dir => null,
+            .path => |p| arena.dupeSentinel(u8, p, 0) catch return error.OutOfMemory,
+        };
+
+        const stdin_pipe = if (options.stdin == .pipe) try makeCloexecPipe() else [2]std.posix.fd_t{ -1, -1 };
+        errdefer if (options.stdin == .pipe) {
+            closeFd(stdin_pipe[0]);
+            closeFd(stdin_pipe[1]);
+        };
+
+        const stdout_pipe = if (options.stdout == .pipe) try makeCloexecPipe() else [2]std.posix.fd_t{ -1, -1 };
+        errdefer if (options.stdout == .pipe) {
+            closeFd(stdout_pipe[0]);
+            closeFd(stdout_pipe[1]);
+        };
+
+        const stderr_pipe = if (options.stderr == .pipe) try makeCloexecPipe() else [2]std.posix.fd_t{ -1, -1 };
+        errdefer if (options.stderr == .pipe) {
+            closeFd(stderr_pipe[0]);
+            closeFd(stderr_pipe[1]);
+        };
+
+        const err_pipe = try makeCloexecPipe();
+        errdefer {
+            closeFd(err_pipe[0]);
+            closeFd(err_pipe[1]);
+        }
+
+        const any_ignore = (options.stdin == .ignore or options.stdout == .ignore or options.stderr == .ignore);
+        var dev_null_file: ?std.Io.File = if (any_ignore)
+            std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .read_write }) catch return error.SystemResources
+        else
+            null;
+        errdefer if (dev_null_file) |f| f.close(io);
+        const dev_null_fd: std.posix.fd_t = if (dev_null_file) |f| f.handle else -1;
+
+        const fork_rc = std.c.fork();
+        switch (std.posix.errno(fork_rc)) {
+            .SUCCESS => {},
+            .AGAIN, .NOMEM => return error.SystemResources,
+            else => return error.Unexpected,
+        }
+
+        const child_pid: std.posix.pid_t = @intCast(fork_rc);
+        if (child_pid == 0) {
+            // ── Child (strictly async-signal-safe syscalls only) ─────────
+            const ep1 = err_pipe[1];
+
+            // Detach controlling terminal: create a new session + process
+            // group (pgid == child_pid) with NO controlling tty so `/dev/tty`
+            // returns ENXIO in all descendants.
+            const sid_rc = std.c.setsid();
+            if (sid_rc == -1) {
+                forkBail(ep1, std.posix.errno(sid_rc));
+            }
+
+            switch (options.cwd) {
+                .inherit => {},
+                .path => {
+                    const rc = std.c.chdir(cwd_z.?.ptr);
+                    if (rc != 0) forkBail(ep1, std.posix.errno(rc));
+                },
+                .dir => |d| {
+                    const rc = std.c.fchdir(d.handle);
+                    if (rc != 0) forkBail(ep1, std.posix.errno(rc));
+                },
+            }
+
+            const stdios = [_]std.process.SpawnOptions.StdIo{ options.stdin, options.stdout, options.stderr };
+            const child_fds = [_]std.posix.fd_t{ stdin_pipe[0], stdout_pipe[1], stderr_pipe[1] };
+            const target_fds = [_]std.posix.fd_t{ std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO, std.posix.STDERR_FILENO };
+            for (stdios, child_fds, target_fds) |stdio, pfd, tfd| {
+                switch (stdio) {
+                    .pipe => {
+                        const rc = std.c.dup2(pfd, tfd);
+                        if (rc == -1) forkBail(ep1, std.posix.errno(rc));
+                    },
+                    .ignore => {
+                        const rc = std.c.dup2(dev_null_fd, tfd);
+                        if (rc == -1) forkBail(ep1, std.posix.errno(rc));
+                    },
+                    .file => |f| {
+                        const rc = std.c.dup2(f.handle, tfd);
+                        if (rc == -1) forkBail(ep1, std.posix.errno(rc));
+                    },
+                    .close => _ = std.c.close(tfd),
+                    .inherit => {},
+                }
+            }
+
+            // Close our local pipe/null fds (keep ep1 open with O_CLOEXEC so
+            // execve automatically closes it on success).
+            const close_list = [_]std.posix.fd_t{
+                stdin_pipe[0],  stdin_pipe[1],
+                stdout_pipe[0], stdout_pipe[1],
+                stderr_pipe[0], stderr_pipe[1],
+                dev_null_fd,
+            };
+            for (close_list) |fd| {
+                if (fd > 2 and fd != ep1) closeFd(fd);
+            }
+
+            _ = std.c.execve(exe_z.ptr, argv_buf.ptr, env_block.slice.ptr);
+            forkBail(ep1, std.posix.errno(@as(c_int, -1)));
+        }
+
+        // ── Parent ───────────────────────────────────────────────────────
+        if (options.stdin == .pipe) closeFd(stdin_pipe[0]);
+        if (options.stdout == .pipe) closeFd(stdout_pipe[1]);
+        if (options.stderr == .pipe) closeFd(stderr_pipe[1]);
+        closeFd(err_pipe[1]);
+        if (dev_null_file) |f| {
+            f.close(io);
+            dev_null_file = null;
+        }
+
+        // Read exec status from err_pipe[0]; EOF (0 bytes) means execve succeeded.
+        var err_buf: [8]u8 = undefined;
+        var got: usize = 0;
+        while (got < err_buf.len) {
+            const n = std.c.read(err_pipe[0], err_buf[got..].ptr, err_buf.len - got);
+            if (n == 0) break;
+            if (n < 0) {
+                if (std.posix.errno(@as(c_int, -1)) == .INTR) continue;
+                break;
+            }
+            got += @intCast(n);
+        }
+        closeFd(err_pipe[0]);
+
+        if (got > 0) {
+            if (options.stdin == .pipe) closeFd(stdin_pipe[1]);
+            if (options.stdout == .pipe) closeFd(stdout_pipe[0]);
+            if (options.stderr == .pipe) closeFd(stderr_pipe[0]);
+            var status: c_int = 0;
+            while (std.c.waitpid(child_pid, &status, 0) < 0) {
+                if (std.posix.errno(@as(c_int, -1)) != .INTR) break;
+            }
+            const code = std.mem.readInt(u64, &err_buf, .little);
+            const err_e: std.posix.E = @enumFromInt(@as(u16, @truncate(code)));
+            return errnoToSpawnError(err_e);
+        }
+
+        return .{
+            .id = child_pid,
+            .thread_handle = {},
+            .stdin = if (options.stdin == .pipe) .{ .handle = stdin_pipe[1], .flags = .{ .nonblocking = false } } else null,
+            .stdout = if (options.stdout == .pipe) .{ .handle = stdout_pipe[0], .flags = .{ .nonblocking = false } } else null,
+            .stderr = if (options.stderr == .pipe) .{ .handle = stderr_pipe[0], .flags = .{ .nonblocking = false } } else null,
+            .request_resource_usage_statistics = options.request_resource_usage_statistics,
+        };
+    }
+} else struct {};

@@ -1821,14 +1821,39 @@ fn readAgentFile(alloc: std.mem.Allocator, io: std.Io, dir: []const u8, name: []
 fn resolveValue(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, environ: std.process.Environ) ![]u8 {
     if (raw.len == 0) return "";
     if (raw[0] == '!') {
-        const result = std.process.run(alloc, io, .{
+        var child = platform.spawnNoTty(alloc, io, .{
             .argv = &.{ "/bin/sh", "-c", raw[1..] },
-            .stdout_limit = .limited(1 << 16),
-            .stderr_limit = .limited(1 << 12),
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .pipe,
         }) catch return "";
-        defer alloc.free(result.stdout);
-        defer alloc.free(result.stderr);
-        const trimmed = std.mem.trim(u8, result.stdout, " \t\r\n");
+        const stdout_f = child.stdout orelse {
+            child.kill(io);
+            return "";
+        };
+        const stderr_f = child.stderr orelse {
+            child.kill(io);
+            return "";
+        };
+        defer stdout_f.close(io);
+        defer stderr_f.close(io);
+        child.stdout = null;
+        child.stderr = null;
+        var mr_buf: std.Io.File.MultiReader.Buffer(2) = undefined;
+        var mr: std.Io.File.MultiReader = undefined;
+        mr.init(alloc, io, mr_buf.toStreams(), &.{ stdout_f, stderr_f });
+        defer mr.deinit();
+        _ = mr.fill(0, .{ .duration = .{ .raw = .fromSeconds(15), .clock = .real } }) catch {
+            child.kill(io);
+            mr.fill(0, .none) catch {};
+        };
+        const term = child.wait(io) catch return "";
+        switch (term) {
+            .exited => |code| if (code != 0) return "",
+            else => return "",
+        }
+        const out_slice = mr.reader(0).buffered();
+        const trimmed = std.mem.trim(u8, out_slice, " \t\r\n");
         return alloc.dupe(u8, trimmed);
     }
     if (raw[0] == '$') {

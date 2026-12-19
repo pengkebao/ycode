@@ -324,6 +324,21 @@ pub fn replaceCell(
         cur += w;
         i = ce;
     }
+    const gw: usize = wmod.visualWidth(glyph);
+    const span = target_end - target_start;
+    var pad_left = col - target_start;
+    var pad_right = target_end - col - 1;
+    var skip_after_cols: usize = 0;
+    if (gw > span) {
+        const need = gw - span;
+        const from_right = @min(pad_right, need);
+        pad_right -= from_right;
+        var rem = need - from_right;
+        const from_left = @min(pad_left, rem);
+        pad_left -= from_left;
+        rem -= from_left;
+        skip_after_cols = rem;
+    }
     if (!found and cur < col) try out.appendNTimes(alloc, ' ', col - cur);
     try out.appendSlice(alloc, RESET);
     // The background the cell had (its grapheme may start left of `col`).
@@ -332,12 +347,13 @@ pub fn replaceCell(
         try out.appendSlice(alloc, state.bg.slice());
         try out.append(alloc, 'm');
     }
-    try out.appendNTimes(alloc, ' ', col - target_start);
+    try out.appendNTimes(alloc, ' ', pad_left);
     try out.appendSlice(alloc, glyph);
-    try out.appendNTimes(alloc, ' ', target_end - col - 1);
+    try out.appendNTimes(alloc, ' ', pad_right);
     try out.appendSlice(alloc, RESET);
     // The rest of the line, with the styling it had there replayed.
     var after_started = false;
+    var after_col = target_end;
     while (i < base.len) {
         if (base[i] == 0x1b) {
             const seq_end = escapeEnd(base, i);
@@ -347,11 +363,27 @@ pub fn replaceCell(
             continue;
         }
         const ce = wmod.nextCharEnd(base, i);
+        const cw: usize = wmod.visualWidth(base[i..ce]);
+        if (skip_after_cols > 0) {
+            if (cw <= skip_after_cols) {
+                skip_after_cols -= cw;
+                after_col += cw;
+                i = ce;
+                continue;
+            }
+            // Wide glyph straddling the expanded right edge: replace with spaces.
+            try out.appendNTimes(alloc, ' ', skip_after_cols);
+            skip_after_cols = 0;
+            after_col += cw;
+            i = ce;
+            continue;
+        }
         if (!after_started) {
             after_started = true;
             try state.writeActive(&out, alloc);
         }
         try out.appendSlice(alloc, base[i..ce]);
+        after_col += cw;
         i = ce;
     }
     return out.toOwnedSlice(alloc);
@@ -399,6 +431,22 @@ pub fn cellReplacement(
         i = ce;
         if (cur > col) break;
     }
+    const gw: usize = wmod.visualWidth(glyph);
+    const span = target_end - target_start;
+    var start_col = target_start;
+    var pad_left = col - target_start;
+    const pad_right = target_end - col - 1;
+    if (gw > span) {
+        // Wide scrollbar glyph (e.g. 2-cell █/┃/│ on Chinese cmd.exe NSimSun):
+        // shift start_col leftward when possible so painting at the right edge
+        // never overflows the terminal width and wraps the row.
+        const need = gw - span;
+        const from_right = @min(pad_right, need);
+        const rem = need - from_right;
+        const shift_left = @min(start_col, rem);
+        start_col -= shift_left;
+        pad_left = rem - shift_left;
+    }
     try out.appendSlice(alloc, RESET);
     // The background the cell had (its grapheme may start left of `col`).
     if (preserve_bg and found and state.bg.len > 0) {
@@ -406,11 +454,11 @@ pub fn cellReplacement(
         try out.appendSlice(alloc, state.bg.slice());
         try out.append(alloc, 'm');
     }
-    try out.appendNTimes(alloc, ' ', col - target_start);
+    try out.appendNTimes(alloc, ' ', pad_left);
     try out.appendSlice(alloc, glyph);
-    try out.appendNTimes(alloc, ' ', target_end - col - 1);
+    try out.appendNTimes(alloc, ' ', pad_right);
     try out.appendSlice(alloc, RESET);
-    return .{ .bytes = try out.toOwnedSlice(alloc), .start_col = target_start };
+    return .{ .bytes = try out.toOwnedSlice(alloc), .start_col = start_col };
 }
 
 /// Remove every escape sequence, keeping the visible characters
@@ -629,6 +677,20 @@ test "replaceCell replaces a wide character whole" {
     const left_half = try replaceCell(alloc, "a" ++ zhong ++ "b", 1, "X", false);
     defer alloc.free(left_half);
     try std.testing.expectEqualStrings("a\x1b[0mX \x1b[0mb", left_half);
+}
+
+test "cellReplacement shifts left for 2-cell scrollbar glyph at right edge" {
+    const alloc = std.heap.page_allocator;
+    const old_block = wmod.ambig_block;
+    wmod.ambig_block = 2; // Chinese cmd.exe NSimSun draws █ as 2 cells
+    defer wmod.ambig_block = old_block;
+    const block = "\u{2588}"; // █
+    const rep = try cellReplacement(alloc, "abcd", 3, block, false);
+    defer alloc.free(rep.bytes);
+    // Instead of starting at col 3 (which would occupy cols 3..4 and overflow
+    // an 80-col line), starts at col 2 so the 2-cell glyph fits in cols 2..3.
+    try std.testing.expectEqual(@as(usize, 2), rep.start_col);
+    try std.testing.expectEqualStrings("\x1b[0m" ++ block ++ "\x1b[0m", rep.bytes);
 }
 
 test "SgrState tracks bold and colours independently" {

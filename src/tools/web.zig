@@ -143,6 +143,19 @@ pub fn httpGet(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
         &abort,
     );
     var request = cg.request catch return error.ConnectFailed;
+    // Ask servers for uncompressed identity responses: Zig 0.17's
+    // std.http.Client otherwise sends `accept-encoding: zstd, gzip, deflate`
+    // while `response.reader()` returns RAW compressed bytes (Client.zig:722),
+    // which used to feed raw gzip binary garbage straight into htmlToText and
+    // the TUI. Allow gzip/deflate/zstd in `request.accept_encoding` ONLY so
+    // that if a misbehaving server compresses anyway despite `Accept-Encoding:
+    // identity`, we decompress cleanly via `response.readerDecompressing`.
+    request.headers.accept_encoding = .{ .override = "identity" };
+    request.accept_encoding = @splat(false);
+    request.accept_encoding[@backingInt(std.http.ContentEncoding.identity)] = true;
+    request.accept_encoding[@backingInt(std.http.ContentEncoding.gzip)] = true;
+    request.accept_encoding[@backingInt(std.http.ContentEncoding.deflate)] = true;
+    request.accept_encoding[@backingInt(std.http.ContentEncoding.zstd)] = true;
     if (request.connection) |conn| conn.closing = true;
     defer request.deinit();
     if (request.connection) |conn| guard.fd = conn.stream_reader.stream.socket.handle;
@@ -163,14 +176,31 @@ pub fn httpGet(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
     if (response.head.content_type) |ct| {
         ctype = alloc.dupe(u8, ct) catch &.{};
     }
+    const encoding = response.head.content_encoding;
+
+    const decomp_buf: []u8 = switch (encoding) {
+        .identity => &.{},
+        .zstd => alloc.alloc(u8, std.compress.zstd.default_window_len) catch return error.OutOfMemory,
+        .deflate, .gzip => alloc.alloc(u8, std.compress.flate.max_window_len) catch return error.OutOfMemory,
+        .compress => return error.HttpContentEncodingUnsupported,
+    };
+    defer if (decomp_buf.len > 0) alloc.free(decomp_buf);
 
     var rbuf: [16384]u8 = undefined;
-    var reader = response.reader(&rbuf);
+    var decompress: std.http.Decompress = undefined;
+    const reader = if (encoding == .identity)
+        response.reader(&rbuf)
+    else
+        response.readerDecompressing(&rbuf, &decompress, decomp_buf);
     var body = std.array_list.Managed(u8).init(alloc);
     errdefer body.deinit();
     var tmp: [8192]u8 = undefined;
     while (body.items.len < max_bytes) {
-        const n = reader.readSliceShort(&tmp) catch break;
+        const n = reader.readSliceShort(&tmp) catch |err| {
+            if (encoding != .identity) return error.HttpContentEncodingUnsupported;
+            if (err == error.ReadFailed) break;
+            break;
+        };
         if (n == 0) break;
         // A slow-but-alive download must not trip the byte-idle watchdog:
         // every chunk resets the window (SSE parity).
@@ -260,13 +290,367 @@ fn uriHost(url: []const u8, uri: std.Uri) ?[]const u8 {
 // HTML → text
 // ---------------------------------------------------------------------------
 
-/// Strip HTML down to readable text: drop script/style/nav/footer/svg and
-/// comments entirely, tags → spaces, entities decoded, whitespace collapsed.
-/// Keeps `<title>` separately (the caller prefixes it).
+/// Encode a Unicode scalar value as UTF-8 into `out`, returning byte length (0 if invalid).
+fn encodeUtf8(cp: u21, out: *[4]u8) usize {
+    if (cp == 0 or cp > 0x10FFFF) return 0;
+    if (cp >= 0xD800 and cp <= 0xDFFF) return 0; // surrogates
+    if (cp < 0x80) {
+        out[0] = @intCast(cp);
+        return 1;
+    } else if (cp < 0x800) {
+        out[0] = @intCast(0xC0 | (cp >> 6));
+        out[1] = @intCast(0x80 | (cp & 0x3F));
+        return 2;
+    } else if (cp < 0x10000) {
+        out[0] = @intCast(0xE0 | (cp >> 12));
+        out[1] = @intCast(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = @intCast(0x80 | (cp & 0x3F));
+        return 3;
+    } else {
+        out[0] = @intCast(0xF0 | (cp >> 18));
+        out[1] = @intCast(0x80 | ((cp >> 12) & 0x3F));
+        out[2] = @intCast(0x80 | ((cp >> 6) & 0x3F));
+        out[3] = @intCast(0x80 | (cp & 0x3F));
+        return 4;
+    }
+}
+
+/// Decode one well-formed UTF-8 sequence at `s[i..]`, returning `{codepoint, byte_len}`
+/// or `null` if malformed/overlong/surrogate/truncated.
+fn decodeUtf8At(s: []const u8, i: usize) ?struct { cp: u21, len: usize } {
+    const c = s[i];
+    if (c < 0x80) return .{ .cp = c, .len = 1 };
+    if (c < 0xC2 or c > 0xF4) return null;
+    const expected_len: usize = if (c < 0xE0) 2 else if (c < 0xF0) 3 else 4;
+    if (i + expected_len > s.len) return null;
+    var cp: u21 = switch (expected_len) {
+        2 => @as(u21, c & 0x1F),
+        3 => @as(u21, c & 0x0F),
+        else => @as(u21, c & 0x07),
+    };
+    for (s[i + 1 .. i + expected_len]) |cont| {
+        if ((cont & 0xC0) != 0x80) return null;
+        cp = (cp << 6) | @as(u21, cont & 0x3F);
+    }
+    const min_cp: u21 = switch (expected_len) {
+        2 => 0x80,
+        3 => 0x800,
+        else => 0x10000,
+    };
+    if (cp < min_cp or cp > 0x10FFFF) return null;
+    if (cp >= 0xD800 and cp <= 0xDFFF) return null;
+    return .{ .cp = cp, .len = expected_len };
+}
+
+/// Step a byte slice back to a valid UTF-8 codepoint boundary so truncation
+/// never cuts a multi-byte character (Chinese, emoji) in half.
+pub fn utf8Floor(s: []const u8, max_bytes: usize) []const u8 {
+    var end = @min(s.len, max_bytes);
+    while (end > 0 and end < s.len and (s[end] & 0xC0) == 0x80) end -= 1;
+    if (end > 0) {
+        // Guard against landing right after a truncated leading byte.
+        var start = end - 1;
+        while (start > 0 and (s[start] & 0xC0) == 0x80) start -= 1;
+        if (decodeUtf8At(s, start)) |d| {
+            if (start + d.len > end) end = start;
+        } else if ((s[start] & 0x80) != 0) {
+            end = start;
+        }
+    }
+    return s[0..end];
+}
+
+/// Extract a `charset=...` value from a Content-Type header or HTML `<meta>` tag.
+pub fn detectCharset(content_type: []const u8, body: []const u8) ?[]const u8 {
+    if (extractCharsetParameter(content_type)) |cs| return cs;
+    const head = body[0..@min(body.len, 4096)];
+    if (indexOfPosIgnoreCase(head, 0, "charset")) |pos| {
+        const slice = head[pos + "charset".len ..];
+        return extractCharsetParameter(slice);
+    }
+    return null;
+}
+
+fn extractCharsetParameter(s: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (i < s.len) {
+        const rel = indexOfPosIgnoreCase(s, i, "charset") orelse return null;
+        var j = rel + "charset".len;
+        while (j < s.len and (s[j] == ' ' or s[j] == '\t')) j += 1;
+        if (j < s.len and s[j] == '=') {
+            j += 1;
+            while (j < s.len and (s[j] == ' ' or s[j] == '\t')) j += 1;
+            if (j < s.len and (s[j] == '"' or s[j] == '\'')) {
+                const q = s[j];
+                j += 1;
+                const start = j;
+                while (j < s.len and s[j] != q and s[j] != ';' and s[j] != '>' and !std.ascii.isWhitespace(s[j])) j += 1;
+                if (j > start) return s[start..j];
+            } else {
+                const start = j;
+                while (j < s.len and s[j] != ';' and s[j] != '>' and s[j] != '"' and s[j] != '\'' and !std.ascii.isWhitespace(s[j])) j += 1;
+                if (j > start) return s[start..j];
+            }
+        }
+        i = rel + "charset".len;
+    }
+    return null;
+}
+
+/// WHATWG Windows-1252 table for bytes 0x80..0x9F (also handles ISO-8859-1).
+const WIN1252_HIGH: [32]u21 = .{
+    0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+    0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+    0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+};
+
+fn transcodeLatin1ToUtf8(alloc: std.mem.Allocator, raw: []const u8) error{OutOfMemory}![]u8 {
+    var out = std.ArrayListUnmanaged(u8).empty;
+    errdefer out.deinit(alloc);
+    try out.ensureTotalCapacity(alloc, raw.len);
+    for (raw) |b| {
+        if (b < 0x80) {
+            try out.append(alloc, b);
+        } else if (b < 0xA0) {
+            var buf: [4]u8 = undefined;
+            const n = encodeUtf8(WIN1252_HIGH[b - 0x80], &buf);
+            try out.appendSlice(alloc, buf[0..n]);
+        } else {
+            var buf: [4]u8 = undefined;
+            const n = encodeUtf8(b, &buf);
+            try out.appendSlice(alloc, buf[0..n]);
+        }
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// Transcode non-UTF-8 legacy charsets (GBK, GB2312, GB18030, Big5, Shift_JIS,
+/// EUC-KR, etc.) to UTF-8 using the OS iconv (dyld shared cache on macOS, libc
+/// on Linux) without adding any build-time link dependency.
+fn transcodeIconv(alloc: std.mem.Allocator, from_charset: []const u8, raw: []const u8) ?[]u8 {
+    if (builtin.os.tag == .windows or from_charset.len == 0 or from_charset.len > 63 or raw.len == 0) return null;
+    const lib: ?*anyopaque = if (builtin.os.tag == .macos)
+        std.c.dlopen("/usr/lib/libiconv.2.dylib", .{ .LAZY = true })
+    else
+        std.c.dlopen(null, .{ .LAZY = true });
+    const handle = lib orelse return null;
+    defer _ = std.c.dlclose(handle);
+
+    const open_sym = std.c.dlsym(handle, "iconv_open") orelse return null;
+    const conv_sym = std.c.dlsym(handle, "iconv") orelse return null;
+    const close_sym = std.c.dlsym(handle, "iconv_close") orelse return null;
+    const open_fn: *const fn ([*:0]const u8, [*:0]const u8) callconv(.c) ?*anyopaque = @ptrCast(@alignCast(open_sym));
+    const conv_fn: *const fn (?*anyopaque, ?*?[*]u8, ?*usize, ?*?[*]u8, ?*usize) callconv(.c) usize = @ptrCast(@alignCast(conv_sym));
+    const close_fn: *const fn (?*anyopaque) callconv(.c) c_int = @ptrCast(@alignCast(close_sym));
+
+    var from_buf: [64]u8 = undefined;
+    @memcpy(from_buf[0..from_charset.len], from_charset);
+    from_buf[from_charset.len] = 0;
+    const from_z: [*:0]const u8 = @ptrCast(&from_buf);
+
+    const cd = open_fn("UTF-8//IGNORE", from_z) orelse open_fn("UTF-8", from_z) orelse return null;
+    defer _ = close_fn(cd);
+
+    var out = std.ArrayListUnmanaged(u8).empty;
+    errdefer out.deinit(alloc);
+    const in_copy = alloc.dupe(u8, raw) catch return null;
+    defer alloc.free(in_copy);
+
+    var in_ptr: ?[*]u8 = in_copy.ptr;
+    var in_left: usize = in_copy.len;
+    var chunk: [4096]u8 = undefined;
+    var stalled_rounds: usize = 0;
+    while (in_left > 0 and stalled_rounds < 8) {
+        var out_ptr: ?[*]u8 = &chunk;
+        var out_left: usize = chunk.len;
+        const rc = conv_fn(cd, &in_ptr, &in_left, &out_ptr, &out_left);
+        const produced = chunk.len - out_left;
+        if (produced > 0) {
+            out.appendSlice(alloc, chunk[0..produced]) catch return null;
+            stalled_rounds = 0;
+        }
+        if (rc == std.math.maxInt(usize)) {
+            const err = std.posix.errno(@as(c_int, -1));
+            if (err == .@"2BIG") continue;
+            // Skip one undecodable byte and keep going.
+            if (in_left > 0) {
+                in_ptr = in_ptr.? + 1;
+                in_left -= 1;
+            }
+            stalled_rounds += 1;
+        } else if (produced == 0) {
+            break;
+        }
+    }
+    // Flush any pending shift state.
+    var out_ptr: ?[*]u8 = &chunk;
+    var out_left: usize = chunk.len;
+    _ = conv_fn(cd, null, null, &out_ptr, &out_left);
+    const tail = chunk.len - out_left;
+    if (tail > 0) out.appendSlice(alloc, chunk[0..tail]) catch return null;
+    return out.toOwnedSlice(alloc) catch null;
+}
+
+pub const DecodedUtf8 = struct {
+    data: []const u8,
+    owned: ?[]u8 = null,
+
+    pub fn deinit(self: DecodedUtf8, alloc: std.mem.Allocator) void {
+        if (self.owned) |buf| alloc.free(buf);
+    }
+};
+
+/// Decode an HTTP response body into valid UTF-8 based on Content-Type / `<meta charset>`.
+pub fn decodeBodyToUtf8(alloc: std.mem.Allocator, content_type: []const u8, body: []const u8) error{OutOfMemory}!DecodedUtf8 {
+    const cs = detectCharset(content_type, body);
+    if (cs) |charset| {
+        if (std.ascii.eqlIgnoreCase(charset, "windows-1252") or
+            std.ascii.eqlIgnoreCase(charset, "cp1252") or
+            std.ascii.eqlIgnoreCase(charset, "iso-8859-1") or
+            std.ascii.eqlIgnoreCase(charset, "latin1") or
+            std.ascii.eqlIgnoreCase(charset, "latin-1"))
+        {
+            const converted = try transcodeLatin1ToUtf8(alloc, body);
+            return .{ .data = converted, .owned = converted };
+        }
+        const is_utf8 = charset.len == 0 or
+            std.ascii.eqlIgnoreCase(charset, "utf-8") or
+            std.ascii.eqlIgnoreCase(charset, "utf8") or
+            std.ascii.eqlIgnoreCase(charset, "us-ascii") or
+            std.ascii.eqlIgnoreCase(charset, "ascii");
+        if (!is_utf8) {
+            if (transcodeIconv(alloc, charset, body)) |converted| {
+                return .{ .data = converted, .owned = converted };
+            }
+        }
+    }
+    if (std.unicode.utf8ValidateSlice(body)) {
+        return .{ .data = body, .owned = null };
+    }
+    const cleaned = try sanitizeUtf8Text(alloc, body, true);
+    return .{ .data = cleaned, .owned = cleaned };
+}
+
+/// Sanitize arbitrary text into valid UTF-8 with C0/C1 control characters and
+/// bidi overrides removed (preserving `\n` and `\t` when `keep_newlines` is true).
+/// Never leaks invalid UTF-8 bytes or terminal control characters into tool
+/// results or the TUI.
+pub fn sanitizeUtf8Text(alloc: std.mem.Allocator, raw: []const u8, keep_newlines: bool) error{OutOfMemory}![]u8 {
+    var out = std.ArrayListUnmanaged(u8).empty;
+    errdefer out.deinit(alloc);
+    try out.ensureTotalCapacity(alloc, raw.len);
+    var i: usize = 0;
+    while (i < raw.len) {
+        const c = raw[i];
+        if (c < 0x80) {
+            if (c == '\n') {
+                if (keep_newlines) try out.append(alloc, '\n') else try out.append(alloc, ' ');
+            } else if (c == '\t') {
+                if (keep_newlines) try out.append(alloc, '\t') else try out.append(alloc, ' ');
+            } else if (c == '\r' or c == 0x1b) {
+                // Drop CR and bare ESC.
+            } else if (c >= 0x20 and c != 0x7f) {
+                try out.append(alloc, c);
+            }
+            i += 1;
+            continue;
+        }
+        if (decodeUtf8At(raw, i)) |d| {
+            i += d.len;
+            // Strip C1 controls (U+0080..U+009F, incl. 8-bit CSI U+009B) and
+            // Unicode bidi control overrides that scramble terminal rendering.
+            if (d.cp >= 0x80 and d.cp <= 0x9F) continue;
+            if (d.cp == 0x200E or d.cp == 0x200F) continue;
+            if ((d.cp >= 0x202A and d.cp <= 0x202E) or (d.cp >= 0x2066 and d.cp <= 0x2069)) continue;
+            try out.appendSlice(alloc, raw[i - d.len .. i]);
+        } else {
+            // Ill-formed UTF-8 byte: replace with '?' instead of leaking raw garbage.
+            try out.append(alloc, '?');
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// Heuristic binary-payload detector so compressed or binary bytes accidentally
+/// served as HTML/text are never dumped as mojibake into the transcript.
+pub fn looksBinary(raw: []const u8) bool {
+    const sample = raw[0..@min(raw.len, 4096)];
+    if (sample.len == 0) return false;
+    var ctrl: usize = 0;
+    for (sample) |b| {
+        if (b == 0) return true;
+        if (b < 0x20 and b != '\t' and b != '\n' and b != '\r' and b != 0x0c and b != 0x1b) {
+            ctrl += 1;
+        }
+    }
+    return sample.len >= 32 and ctrl * 10 > sample.len;
+}
+
+/// Decode an HTML entity starting at `html[i] == '&'`, returning `{cp, advance}`.
+fn decodeHtmlEntity(html: []const u8, i: usize) ?struct { cp: u21, adv: usize } {
+    const rest = html[i..];
+    if (std.mem.startsWith(u8, rest, "&amp;")) return .{ .cp = '&', .adv = 5 };
+    if (std.mem.startsWith(u8, rest, "&lt;")) return .{ .cp = '<', .adv = 4 };
+    if (std.mem.startsWith(u8, rest, "&gt;")) return .{ .cp = '>', .adv = 4 };
+    if (std.mem.startsWith(u8, rest, "&quot;")) return .{ .cp = '"', .adv = 6 };
+    if (std.mem.startsWith(u8, rest, "&#39;") or std.mem.startsWith(u8, rest, "&apos;")) return .{ .cp = '\'', .adv = 5 };
+    if (std.mem.startsWith(u8, rest, "&nbsp;")) return .{ .cp = ' ', .adv = 6 };
+    if (std.mem.startsWith(u8, rest, "&mdash;")) return .{ .cp = 0x2014, .adv = 7 };
+    if (std.mem.startsWith(u8, rest, "&ndash;")) return .{ .cp = 0x2013, .adv = 7 };
+    if (std.mem.startsWith(u8, rest, "&hellip;")) return .{ .cp = 0x2026, .adv = 8 };
+    if (std.mem.startsWith(u8, rest, "&ldquo;")) return .{ .cp = 0x201C, .adv = 7 };
+    if (std.mem.startsWith(u8, rest, "&rdquo;")) return .{ .cp = 0x201D, .adv = 7 };
+    if (std.mem.startsWith(u8, rest, "&lsquo;")) return .{ .cp = 0x2018, .adv = 7 };
+    if (std.mem.startsWith(u8, rest, "&rsquo;")) return .{ .cp = 0x2019, .adv = 7 };
+    if (std.mem.startsWith(u8, rest, "&middot;")) return .{ .cp = 0x00B7, .adv = 8 };
+    if (std.mem.startsWith(u8, rest, "&bull;")) return .{ .cp = 0x2022, .adv = 6 };
+    if (std.mem.startsWith(u8, rest, "&copy;")) return .{ .cp = 0x00A9, .adv = 6 };
+    if (std.mem.startsWith(u8, rest, "&reg;")) return .{ .cp = 0x00AE, .adv = 5 };
+    if (std.mem.startsWith(u8, rest, "&trade;")) return .{ .cp = 0x2122, .adv = 7 };
+    if (std.mem.startsWith(u8, rest, "&times;")) return .{ .cp = 0x00D7, .adv = 7 };
+    if (std.mem.startsWith(u8, rest, "&divide;")) return .{ .cp = 0x00F7, .adv = 8 };
+    if (std.mem.startsWith(u8, rest, "&laquo;")) return .{ .cp = 0x00AB, .adv = 7 };
+    if (std.mem.startsWith(u8, rest, "&raquo;")) return .{ .cp = 0x00BB, .adv = 7 };
+    if (std.mem.startsWith(u8, rest, "&rarr;")) return .{ .cp = 0x2192, .adv = 6 };
+    if (std.mem.startsWith(u8, rest, "&larr;")) return .{ .cp = 0x2190, .adv = 6 };
+
+    // Numeric character reference: &#123; or &#x1F600;
+    if (rest.len >= 4 and rest[0] == '&' and rest[1] == '#') {
+        var j: usize = 2;
+        var is_hex = false;
+        if (j < rest.len and (rest[j] == 'x' or rest[j] == 'X')) {
+            is_hex = true;
+            j += 1;
+        }
+        const digits_start = j;
+        var val: u32 = 0;
+        while (j < rest.len and j - digits_start < 8) : (j += 1) {
+            const d = rest[j];
+            const digit: u32 = if (d >= '0' and d <= '9')
+                d - '0'
+            else if (is_hex and d >= 'a' and d <= 'f')
+                10 + (d - 'a')
+            else if (is_hex and d >= 'A' and d <= 'F')
+                10 + (d - 'A')
+            else
+                break;
+            val = val * (if (is_hex) @as(u32, 16) else @as(u32, 10)) + digit;
+        }
+        if (j > digits_start and j < rest.len and rest[j] == ';') {
+            if (val >= 0x20 and val <= 0x10FFFF and val != 0x7F and !(val >= 0x80 and val <= 0x9F) and !(val >= 0xD800 and val <= 0xDFFF)) {
+                return .{ .cp = @intCast(val), .adv = j + 1 };
+            }
+        }
+    }
+    return null;
+}
+
+/// Strip HTML down to readable text: drop script/style/svg/noscript/template and
+/// comments entirely, tags → separators, entities decoded, whitespace collapsed,
+/// sanitized UTF-8 output capped on a UTF-8 boundary.
 pub fn htmlToText(alloc: std.mem.Allocator, html: []const u8, max_chars: usize) error{OutOfMemory}![]u8 {
-    // Single pass, one buffer: tags → separators, skipped blocks jumped over,
-    // entities decoded inline, whitespace collapsed as we go. Ownership is
-    // one owned list + one owned skip-tag string — freed on every exit.
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
     var skip_until: ?[]u8 = null;
@@ -300,7 +684,7 @@ pub fn htmlToText(alloc: std.mem.Allocator, html: []const u8, max_chars: usize) 
             const lo = lower[0..ln];
             const is_skip = std.mem.eql(u8, lo, "script") or std.mem.eql(u8, lo, "style") or
                 std.mem.eql(u8, lo, "svg") or std.mem.eql(u8, lo, "noscript") or
-                std.mem.eql(u8, lo, "template");
+                std.mem.eql(u8, lo, "template") or std.mem.eql(u8, lo, "title");
             if (is_skip) {
                 skip_until = std.fmt.allocPrint(alloc, "</{s}>", .{lo}) catch break;
                 i = close;
@@ -314,54 +698,64 @@ pub fn htmlToText(alloc: std.mem.Allocator, html: []const u8, max_chars: usize) 
                 std.mem.eql(u8, lo, "article");
             const sep: u8 = if (is_block) '\n' else ' ';
             if (!prev_space and sep == ' ') try out.append(alloc, ' ');
-            if (sep == '\n') try out.append(alloc, '\n');
+            if (sep == '\n') {
+                if (out.items.len > 0 and out.items[out.items.len - 1] == ' ') {
+                    out.items[out.items.len - 1] = '\n';
+                } else {
+                    try out.append(alloc, '\n');
+                }
+            }
             prev_space = true;
             i = close;
             continue;
         }
-        // Entity decode.
-        var decoded: ?u8 = null;
-        var adv: usize = 1;
         if (ch == '&') {
-            const rest = html[i..];
-            if (std.mem.startsWith(u8, rest, "&amp;")) {
-                decoded = '&';
-                adv = 5;
-            } else if (std.mem.startsWith(u8, rest, "&lt;")) {
-                decoded = '<';
-                adv = 4;
-            } else if (std.mem.startsWith(u8, rest, "&gt;")) {
-                decoded = '>';
-                adv = 4;
-            } else if (std.mem.startsWith(u8, rest, "&quot;")) {
-                decoded = '"';
-                adv = 6;
-            } else if (std.mem.startsWith(u8, rest, "&#39;") or std.mem.startsWith(u8, rest, "&apos;")) {
-                decoded = '\'';
-                adv = 5;
-            } else if (std.mem.startsWith(u8, rest, "&nbsp;")) {
-                decoded = ' ';
-                adv = 6;
+            if (decodeHtmlEntity(html, i)) |ent| {
+                var utf8_buf: [4]u8 = undefined;
+                const n = encodeUtf8(ent.cp, &utf8_buf);
+                if (n > 0) {
+                    const c = utf8_buf[0];
+                    if (n == 1 and (c == ' ' or c == '\t' or c == '\r' or c == '\n')) {
+                        if (!prev_space) try out.append(alloc, if (c == '\n') '\n' else ' ');
+                        prev_space = true;
+                    } else {
+                        try out.appendSlice(alloc, utf8_buf[0..n]);
+                        prev_space = false;
+                    }
+                }
+                i += ent.adv;
+                continue;
             }
         }
-        const emit: ?u8 = decoded orelse ch;
-        const adv_final = if (decoded != null) adv else 1;
-        if (emit) |c| {
-            const is_space = c == ' ' or c == '\t' or c == '\r' or c == '\n';
+        if (ch < 0x80) {
+            const is_space = ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n';
             if (is_space) {
-                if (!prev_space) try out.append(alloc, if (c == '\n') '\n' else ' ');
+                if (!prev_space) try out.append(alloc, if (ch == '\n') '\n' else ' ');
                 prev_space = true;
-            } else {
-                try out.append(alloc, c);
+            } else if (ch >= 0x20 and ch != 0x7f) {
+                try out.append(alloc, ch);
                 prev_space = false;
             }
+            i += 1;
+        } else if (decodeUtf8At(html, i)) |d| {
+            const start = i;
+            i += d.len;
+            if (d.cp >= 0x80 and d.cp <= 0x9F) continue;
+            if (d.cp == 0x200E or d.cp == 0x200F) continue;
+            if ((d.cp >= 0x202A and d.cp <= 0x202E) or (d.cp >= 0x2066 and d.cp <= 0x2069)) continue;
+            try out.appendSlice(alloc, html[start..i]);
+            prev_space = false;
+        } else {
+            // Drop or replace invalid UTF-8 byte cleanly (never emit raw garbage).
+            try out.append(alloc, '?');
+            prev_space = false;
+            i += 1;
         }
-        i += adv_final;
     }
     if (skip_until) |tag| alloc.free(tag);
 
     const t = std.mem.trim(u8, out.items, " \n");
-    const capped = t[0..@min(t.len, max_chars)];
+    const capped = utf8Floor(t, max_chars);
     const copy = alloc.dupe(u8, capped) catch return error.OutOfMemory;
     out.deinit(alloc);
     return copy;
@@ -372,7 +766,7 @@ pub fn htmlTitle(alloc: std.mem.Allocator, html: []const u8) ?[]u8 {
     const after = std.mem.indexOfScalarPos(u8, html, open, '>') orelse return null;
     const close = indexOfPosIgnoreCase(html, after, "</title>") orelse return null;
     const raw = std.mem.trim(u8, html[after + 1 .. close], " \t\r\n");
-    return alloc.dupe(u8, raw) catch null;
+    return htmlToText(alloc, raw, 512) catch null;
 }
 
 // ---------------------------------------------------------------------------
@@ -438,6 +832,9 @@ fn postJson(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, 
         &abort,
     );
     var request = cg.request catch return error.ConnectFailed;
+    request.headers.accept_encoding = .{ .override = "identity" };
+    request.accept_encoding = @splat(false);
+    request.accept_encoding[@backingInt(std.http.ContentEncoding.identity)] = true;
     if (request.connection) |conn| conn.closing = true;
     defer request.deinit();
     if (request.connection) |conn| guard.fd = conn.stream_reader.stream.socket.handle;
@@ -552,6 +949,9 @@ fn searchBrave(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
         setErr(e, "brave", "connect failed");
         return error.ConnectFailed;
     };
+    request.headers.accept_encoding = .{ .override = "identity" };
+    request.accept_encoding = @splat(false);
+    request.accept_encoding[@backingInt(std.http.ContentEncoding.identity)] = true;
     if (request.connection) |conn| conn.closing = true;
     defer request.deinit();
     if (request.connection) |conn| guard.fd = conn.stream_reader.stream.socket.handle;
@@ -881,16 +1281,34 @@ fn executeFetchContent(_: *const Tool, args_json: []const u8, ctx: *tools.Execut
         const msg = std.fmt.allocPrint(ctx.alloc, "error: HTTP {d} from {s}", .{ res.status, url }) catch "error: http error";
         return .{ .content = msg, .is_error = true };
     }
-    // Non-HTML content: return a placeholder instead of binary garbage.
+    // Reject binary payloads (images, archives, PDFs, etc.) instead of dumping
+    // mojibake into the model context and TUI. Textual types (HTML, plain text,
+    // markdown, JSON, XML, YAML, JS/TS) are decoded to UTF-8 and sanitized.
     const is_html = res.content_type.len == 0 or indexOfPosIgnoreCase(res.content_type, 0, "html") != null;
-    if (!is_html) {
-        const msg = std.fmt.allocPrint(ctx.alloc, "content is not HTML (content-type: {s}); text extraction skipped", .{res.content_type}) catch "content is not HTML";
+    const is_text = is_html or isTextContentType(res.content_type);
+    if (!is_text or looksBinary(res.body)) {
+        const ct_label = if (res.content_type.len > 0) res.content_type else "unknown/binary";
+        const msg = std.fmt.allocPrint(ctx.alloc, "content is not readable text/HTML (content-type: {s}); text extraction skipped", .{ct_label}) catch "content is not text/HTML";
         return .{ .content = msg, .is_error = false };
     }
 
-    const title = htmlTitle(ctx.alloc, res.body);
+    const decoded = decodeBodyToUtf8(ctx.alloc, res.content_type, res.body) catch {
+        return tools.err(ctx.alloc, "error: oom decoding response charset");
+    };
+    defer decoded.deinit(ctx.alloc);
+
+    if (!is_html) {
+        const trimmed = std.mem.trim(u8, decoded.data, " \t\r\n");
+        const capped = utf8Floor(trimmed, max_chars);
+        const sanitized = sanitizeUtf8Text(ctx.alloc, capped, true) catch {
+            return tools.err(ctx.alloc, "error: oom sanitizing text");
+        };
+        return .{ .content = sanitized, .is_error = false };
+    }
+
+    const title = htmlTitle(ctx.alloc, decoded.data);
     defer if (title) |t| ctx.alloc.free(t);
-    const text = htmlToText(ctx.alloc, res.body, max_chars) catch {
+    const text = htmlToText(ctx.alloc, decoded.data, max_chars) catch {
         return tools.err(ctx.alloc, "error: oom extracting text");
     };
 
@@ -914,6 +1332,22 @@ const platform = @import("../platform.zig");
 
 fn envGetFrom(environ: std.process.Environ, name: []const u8) ?[]const u8 {
     return platform.envGet(environ, name);
+}
+
+fn isTextContentType(ct: []const u8) bool {
+    if (ct.len == 0) return true;
+    const semi = std.mem.indexOfScalar(u8, ct, ';') orelse ct.len;
+    const mime = std.mem.trim(u8, ct[0..semi], " \t");
+    if (indexOfPosIgnoreCase(mime, 0, "text/") != null) return true;
+    if (indexOfPosIgnoreCase(mime, 0, "json") != null) return true;
+    if (indexOfPosIgnoreCase(mime, 0, "xml") != null) return true;
+    if (indexOfPosIgnoreCase(mime, 0, "javascript") != null) return true;
+    if (indexOfPosIgnoreCase(mime, 0, "ecmascript") != null) return true;
+    if (indexOfPosIgnoreCase(mime, 0, "yaml") != null) return true;
+    if (indexOfPosIgnoreCase(mime, 0, "toml") != null) return true;
+    if (indexOfPosIgnoreCase(mime, 0, "csv") != null) return true;
+    if (indexOfPosIgnoreCase(mime, 0, "markdown") != null) return true;
+    return false;
 }
 
 const Tool = tools.Tool;
@@ -986,8 +1420,45 @@ test "htmlToText: max_chars caps the output" {
 
 test "htmlTitle: extracts and trims" {
     const alloc = testing.allocator;
-    const t = htmlTitle(alloc, "<html><title>  Spaced  Out </title></html>") orelse return error.NoTitle;
+    const t = htmlTitle(alloc, "<html><title>  Spaced &amp; Out &#x4E2D;&#x6587; </title></html>") orelse return error.NoTitle;
     defer alloc.free(t);
-    try testing.expectEqualStrings("Spaced  Out", t);
+    try testing.expectEqualStrings("Spaced & Out 中文", t);
     try testing.expect(htmlTitle(alloc, "<html><body>no title</body></html>") == null);
+}
+
+test "htmlToText: decodes numeric/Unicode entities, caps on UTF-8 boundary, strips C1/invalid UTF-8" {
+    const alloc = testing.allocator;
+    const html = "<p>&#20013;&#x6587; &mdash; &ldquo;ok&rdquo; \xc2\x9b31mhi\xff!</p>";
+    const text = try htmlToText(alloc, html, 1000);
+    defer alloc.free(text);
+    try testing.expectEqualStrings("中文 — “ok” 31mhi?!", text);
+
+    // UTF-8 boundary cap: "你好世界" is 12 bytes (3 bytes each). Cap at 7 bytes => 6 bytes ("你好").
+    const capped = try htmlToText(alloc, "<p>你好世界</p>", 7);
+    defer alloc.free(capped);
+    try testing.expect(std.unicode.utf8ValidateSlice(capped));
+    try testing.expectEqualStrings("你好", capped);
+}
+
+test "decodeBodyToUtf8: GBK/GB18030, Windows-1252, and binary detection" {
+    const alloc = testing.allocator;
+    // GBK bytes for "中文测试" (D6 D0 CE C4 B2 E2 CA D4)
+    const gbk_bytes = [_]u8{ 0xD6, 0xD0, 0xCE, 0xC4, 0xB2, 0xE2, 0xCA, 0xD4 };
+    const decoded = try decodeBodyToUtf8(alloc, "text/html; charset=gbk", &gbk_bytes);
+    defer decoded.deinit(alloc);
+    try testing.expectEqualStrings("中文测试", decoded.data);
+
+    // Windows-1252 smart quotes & em-dash: “hi” — café
+    const win1252 = [_]u8{ 0x93, 'h', 'i', 0x94, ' ', 0x97, ' ', 'c', 'a', 'f', 0xE9 };
+    const wdec = try decodeBodyToUtf8(alloc, "text/html; charset=windows-1252", &win1252);
+    defer wdec.deinit(alloc);
+    try testing.expectEqualStrings("“hi” — café", wdec.data);
+
+    // Binary detection catches gzip magic / NUL bytes
+    try testing.expect(looksBinary("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03abc\x00def\x00ghi\x00jkl\x00mno\x00pqr\x00stu"));
+    try testing.expect(!looksBinary("<html><body>Hello 中文世界</body></html>"));
+    try testing.expect(isTextContentType("application/json; charset=utf-8"));
+    try testing.expect(isTextContentType("text/markdown"));
+    try testing.expect(!isTextContentType("image/png"));
+    try testing.expect(!isTextContentType("application/pdf"));
 }

@@ -713,7 +713,7 @@ pub const OpenAiProvider = struct {
                                     try body.appendSlice(",\"type\":\"function\",\"function\":{\"name\":");
                                     try writeJsonStr(body, tc.name);
                                     try body.appendSlice(",\"arguments\":");
-                                    try writeJsonStr(body, tc.arguments);
+                                    try writeJsonStr(body, json.sanitizeToolArgs(self.alloc, tc.arguments));
                                     try body.appendSlice("}}");
                                 },
                                 else => {},

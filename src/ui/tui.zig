@@ -6744,9 +6744,14 @@ pub const TUI = struct {
             t.autocomplete_max = c.autocomplete_max_visible;
             t.fullscreen_copy_on_select = c.fullscreen_copy_on_select;
         }
-        // Spinner glyphs: Windows Terminal (WT_SESSION in the environment)
-        // renders braille; classic conhost's CJK font does not.
-        t.spinner_frames = spinner.frames(builtin.os.tag != .windows or t.envGet("WT_SESSION") != null);
+        // Spinner glyphs & emoji/dingbat sanitization: Windows Terminal /
+        // ConEmu / VS Code render braille, emoji, and supplementary glyphs
+        // natively; classic conhost's CJK font (SimSun/NSimSun) does not.
+        const win_modern_host = t.envGet("WT_SESSION") != null or
+            t.envGet("ConEmuANSI") != null or
+            (if (t.envGet("TERM_PROGRAM")) |tp| std.mem.eql(u8, tp, "vscode") else false);
+        t.spinner_frames = spinner.frames(builtin.os.tag != .windows or win_modern_host);
+        sanitize.strip_unrenderable = builtin.os.tag == .windows and !win_modern_host;
         return t;
     }
 
@@ -6890,9 +6895,12 @@ pub const TUI = struct {
         }
         {
             const term = self.envTerm() orelse "";
-            const multiplexer = self.envGet("TMUX") != null or
-                self.envGet("ZELLIJ") != null or self.envGet("STY") != null or
-                std.mem.startsWith(u8, term, "tmux") or std.mem.startsWith(u8, term, "screen");
+            // Check `term` before subsequent envGet calls on Windows: envGet
+            // reuses a shared scratch buffer, so another call would overwrite it.
+            const multiplexer = std.mem.startsWith(u8, term, "tmux") or
+                std.mem.startsWith(u8, term, "screen") or
+                self.envGet("TMUX") != null or
+                self.envGet("ZELLIJ") != null or self.envGet("STY") != null;
             // Regular mode: NO mouse reporting at all (pi TuiMainScreen — the
             // mouse sequences live only in TuiAltScreen). Un-grabbing the wheel
             // is the POINT of the mode: the terminal scrolls its native
@@ -6989,6 +6997,7 @@ pub const TUI = struct {
         // answer window waited out while ECHO is off. Restoring cooked mode
         // is the LAST tty action except the trailing flushes, so no reply
         // can ever be echoed onto the prompt.
+        if (self.regular) stdout.writeStreamingAll(self.io, ansi.RESET_SCROLL_REGION) catch {};
         stdout.writeStreamingAll(self.io, ansi.SHOW_CURSOR) catch {};
         if (self.modify_other_keys) {
             stdout.writeStreamingAll(self.io, "\x1b[>4;0m") catch {};
@@ -6996,7 +7005,7 @@ pub const TUI = struct {
         }
         stdout.writeStreamingAll(self.io, "\x1b[?2004l") catch {}; // disable bracketed paste
         stdout.writeStreamingAll(self.io, "\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l") catch {}; // disable mouse
-        stdout.writeStreamingAll(self.io, "\x1b[<u") catch {}; // disable Kitty keyboard protocol
+        if (builtin.os.tag != .windows) stdout.writeStreamingAll(self.io, "\x1b[<u") catch {}; // disable Kitty keyboard protocol
         if (!self.regular) stdout.writeStreamingAll(self.io, "\x1b[?1049l") catch {}; // exit alt-screen
         stdout.writeStreamingAll(self.io, "\r\n") catch {};
         self.regular_setup_done = false;
@@ -8693,7 +8702,7 @@ pub const TUI = struct {
             .windows => &.{ "rundll32", "url.dll,FileProtocolHandler", target_z },
             else => &.{ "xdg-open", target_z },
         };
-        var child = std.process.spawn(self.io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch return;
+        var child = platform.spawnNoTty(self.alloc, self.io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch return;
         _ = child.wait(self.io) catch {};
     }
 

@@ -287,11 +287,7 @@ pub const GoogleProvider = struct {
                             try body.appendSlice("{\"functionCall\":{\"name\":");
                             try writeJsonStr(body, tc.name);
                             try body.appendSlice(",\"args\":");
-                            if (tc.arguments.len > 0) {
-                                try body.appendSlice(tc.arguments);
-                            } else {
-                                try body.appendSlice("{}");
-                            }
+                            try body.appendSlice(json.sanitizeToolArgs(self.alloc, tc.arguments));
                             try body.appendSlice("}}");
                         },
                         else => {},
@@ -542,4 +538,26 @@ fn intIn(o: std.json.ObjectMap, key: []const u8) ?i64 {
 
 fn writeJsonStr(body: *std.array_list.Managed(u8), s: []const u8) !void {
     return json.writeJsonStr(body, s);
+}
+
+test "google buildBody sanitizes truncated tool_call arguments into valid JSON" {
+    const alloc = std.testing.allocator;
+    var p = try GoogleProvider.init(alloc, std.Io.Threaded.global_single_threaded.io(), "https://generativelanguage.googleapis.com", "sk-test", 1024);
+    defer p.deinit();
+    const blocks = [_]msg.ContentBlock{.{
+        .tool_call = .{
+            .id = @constCast("g_1"),
+            .name = @constCast("bash"),
+            .arguments = @constCast("{\"command\":\"cd /tmp && python3 - << 'PYEOF'\\nm"),
+        },
+    }};
+    const msgs = [_]ChatMessage{.{ .role = .assistant, .blocks = &blocks }};
+    var body = std.array_list.Managed(u8).init(alloc);
+    defer body.deinit();
+    try p.buildBody(&body, &msgs, "[]", false, .off);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body.items, .{});
+    defer parsed.deinit();
+    const fc = parsed.value.object.get("contents").?.array.items[0].object.get("parts").?.array.items[0].object.get("functionCall").?.object;
+    try std.testing.expect(fc.get("args").? == .object);
+    try std.testing.expectEqual(@as(usize, 0), fc.get("args").?.object.count());
 }

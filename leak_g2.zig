@@ -4,6 +4,7 @@ const agent = @import("src/core/agent.zig");
 const ai = @import("src/ai/openai.zig");
 const aiprovider = @import("src/ai/provider.zig");
 const tools = @import("src/tools/registry.zig");
+const edit_diff = @import("src/tools/edit_diff.zig");
 const tui = @import("src/ui/tui.zig");
 
 test "TUI batch2 leak" {
@@ -83,6 +84,23 @@ test "TUI batch2 leak" {
     t.redraw();
     t.editor.clear() catch {};
     t.redraw();
+
+    // Steering / follow-up queues + Chinese NFKC fuzzy edit_diff path.
+    session.queueSteering("检查一下");
+    session.queueFollowUp("收尾");
+    if (session.restoreQueued()) |restored| alloc.free(restored);
+    {
+        const content = "第一行：保持原样\n注意：这里（测试），不要修改…完成\n";
+        const edits = [_]edit_diff.Edit{.{ .old = "注意:这里(测试),不要修改...完成", .new = "注意：改好了" }};
+        const applied = try edit_diff.applyEdits(alloc, content, &edits);
+        defer {
+            for (applied.matches) |m| alloc.free(m.new_text);
+            alloc.free(applied.matches);
+            alloc.free(applied.new_content);
+        }
+        const diff = try edit_diff.generateDiffString(alloc, applied.base_content, applied.new_content, applied.matches);
+        defer alloc.free(diff);
+    }
 
     // Scrolled up: the "Jump to latest" label composites onto the last
     // transcript row (an owned overlay line), then goes away again. The

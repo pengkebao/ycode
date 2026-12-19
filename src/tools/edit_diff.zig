@@ -1,4 +1,5 @@
 const std = @import("std");
+const nfkc = @import("nfkc.zig");
 
 /// One targeted replacement. `old` is matched against the original file
 /// (LF-normalized), `new` is the replacement. Both are owned by the caller.
@@ -10,6 +11,15 @@ pub const Error = error{
     Overlap,
     NoChange,
     OutOfMemory,
+};
+
+/// Diagnostic metadata when `applyEditsDetailed` fails, mirroring Node pi's
+/// `edit-diff.js` error messages (failing edit index, occurrence count, etc.).
+pub const ErrorDetail = struct {
+    edit_index: usize = 0,
+    total_edits: usize = 0,
+    occurrences: usize = 0,
+    other_edit_index: usize = 0,
 };
 
 pub const Edit = struct {
@@ -89,42 +99,61 @@ pub fn restoreLineEndings(alloc: std.mem.Allocator, text: []const u8, ending: []
     return try out.toOwnedSlice();
 }
 
-/// Normalize text for fuzzy matching, preserving the line count:
-/// - strip trailing whitespace from each line
-/// - smart quotes / dashes / special spaces → ASCII equivalents
-/// (Full NFKC is approximated by the explicit char mappings below.)
+/// Normalize text for fuzzy matching, preserving the line count (exact parity
+/// with Node pi's `normalizeForFuzzyMatch` in `edit-diff.js`):
+/// 1. Full Unicode NFKC normalization (fullwidth Chinese punctuation
+///    `，：；（）！？－＇＂．～［］｛｝＜＞…`, fullwidth alphanumerics, CJK
+///    compatibility ideographs, small form variants, etc.)
+/// 2. Strip trailing Unicode whitespace per line (including fullwidth space
+///    U+3000 `　`, NBSP U+00A0, inline BOM U+FEFF)
+/// 3. Smart quotes / Unicode dashes / special spaces → ASCII equivalents
+/// 4. Drop invisible zero-width artifacts (U+200B ZWSP, U+FEFF inline BOM)
 pub fn normalizeForFuzzyMatch(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
+    const compat = try nfkc.normalize(alloc, text);
+    defer alloc.free(compat);
+
     var out = std.array_list.Managed(u8).init(alloc);
     errdefer out.deinit();
     var line_start: usize = 0;
-    while (line_start <= text.len) {
-        // Find the end of the current line (next '\n' or end of text).
+    while (line_start <= compat.len) {
         var line_end = line_start;
-        while (line_end < text.len and text[line_end] != '\n') line_end += 1;
-        const at_end = line_end == text.len;
-        // Find the byte offset where trailing whitespace begins (end of the
-        // last non-whitespace codepoint on the line).
+        while (line_end < compat.len and compat[line_end] != '\n') line_end += 1;
+        const at_end = line_end == compat.len;
+
+        // Find where trailing Unicode whitespace begins (matches JS String.trimEnd).
         var content_end = line_start;
         var k: usize = line_start;
         while (k < line_end) {
-            const cp_len = std.unicode.utf8ByteSequenceLength(text[k]) catch 1;
-            const cp = std.unicode.utf8Decode(text[k .. k + cp_len]) catch {
+            const cp_len = std.unicode.utf8ByteSequenceLength(compat[k]) catch 1;
+            if (k + cp_len > line_end) {
+                content_end = k + 1;
+                k += 1;
+                continue;
+            }
+            const cp = std.unicode.utf8Decode(compat[k .. k + cp_len]) catch {
+                content_end = k + 1;
                 k += 1;
                 continue;
             };
             if (!isFuzzyWs(cp)) content_end = k + cp_len;
             k += cp_len;
         }
+
         // Emit normalized content for [line_start, content_end).
         var j: usize = line_start;
         while (j < content_end) {
-            const cp_len = std.unicode.utf8ByteSequenceLength(text[j]) catch 1;
-            const cp = std.unicode.utf8Decode(text[j .. j + cp_len]) catch {
-                out.appendSlice(text[j..j + 1]) catch return error.OutOfMemory;
+            const cp_len = std.unicode.utf8ByteSequenceLength(compat[j]) catch 1;
+            if (j + cp_len > content_end) {
+                out.appendSlice(compat[j .. j + 1]) catch return error.OutOfMemory;
+                j += 1;
+                continue;
+            }
+            const cp = std.unicode.utf8Decode(compat[j .. j + cp_len]) catch {
+                out.appendSlice(compat[j .. j + 1]) catch return error.OutOfMemory;
                 j += 1;
                 continue;
             };
-            const mapped = mapFuzzyChar(cp) orelse text[j .. j + cp_len];
+            const mapped = mapFuzzyChar(cp) orelse compat[j .. j + cp_len];
             out.appendSlice(mapped) catch return error.OutOfMemory;
             j += cp_len;
         }
@@ -135,11 +164,17 @@ pub fn normalizeForFuzzyMatch(alloc: std.mem.Allocator, text: []const u8) ![]u8 
     return try out.toOwnedSlice();
 }
 
+/// ECMAScript WhiteSpace + LineTerminator (minus '\n', which splits lines above).
+/// Matches JS `line.trimEnd()` in Node pi's `normalizeForFuzzyMatch`.
 fn isFuzzyWs(cp: u21) bool {
-    return cp == ' ' or cp == '\t' or cp == '\r';
+    return switch (cp) {
+        ' ', '\t', '\r', 0x000B, 0x000C, 0x00A0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF => true,
+        else => false,
+    };
 }
 
-/// Map a codepoint to its ASCII fuzzy equivalent, or null if unchanged.
+/// Map a codepoint to its ASCII fuzzy equivalent (or "" for invisible
+/// zero-width copy-paste artifacts), or null if unchanged.
 fn mapFuzzyChar(cp: u21) ?[]const u8 {
     return switch (cp) {
         // Smart single quotes → '
@@ -150,6 +185,8 @@ fn mapFuzzyChar(cp: u21) ?[]const u8 {
         0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212 => "-",
         // Special spaces → space
         0x00A0, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A, 0x202F, 0x205F, 0x3000 => " ",
+        // Invisible zero-width artifacts (copy-pasted from web / Feishu / Word)
+        0x200B, 0xFEFF => "",
         else => null,
     };
 }
@@ -159,25 +196,23 @@ pub const FindResult = struct {
     index: usize,
     match_length: usize,
     used_fuzzy: bool,
-    /// The content space the match was found in (original or fuzzy-normalized).
-    content_for_replacement: []const u8,
 };
 
-/// Find `old_text` in `content`: exact match first, then fuzzy. When fuzzy is
-/// used, the offsets are in the fuzzy-normalized space and `content_for_replacement`
-/// is that normalized content.
+/// Find `old_text` in `content`: exact match first, then fuzzy. Returned
+/// offsets are in `content` when `!used_fuzzy`, or in `normalizeForFuzzyMatch(content)`
+/// when `used_fuzzy`.
 pub fn fuzzyFindText(alloc: std.mem.Allocator, content: []const u8, old_text: []const u8) !FindResult {
     if (std.mem.indexOf(u8, content, old_text)) |idx| {
-        return .{ .found = true, .index = idx, .match_length = old_text.len, .used_fuzzy = false, .content_for_replacement = content };
+        return .{ .found = true, .index = idx, .match_length = old_text.len, .used_fuzzy = false };
     }
     const fuzzy_content = try normalizeForFuzzyMatch(alloc, content);
     defer alloc.free(fuzzy_content);
     const fuzzy_old = try normalizeForFuzzyMatch(alloc, old_text);
     defer alloc.free(fuzzy_old);
     if (std.mem.indexOf(u8, fuzzy_content, fuzzy_old)) |idx| {
-        return .{ .found = true, .index = idx, .match_length = fuzzy_old.len, .used_fuzzy = true, .content_for_replacement = fuzzy_content };
+        return .{ .found = true, .index = idx, .match_length = fuzzy_old.len, .used_fuzzy = true };
     }
-    return .{ .found = false, .index = 0, .match_length = 0, .used_fuzzy = false, .content_for_replacement = content };
+    return .{ .found = false, .index = 0, .match_length = 0, .used_fuzzy = false };
 }
 
 /// Count occurrences of `old_text` in `content` (in fuzzy-normalized space, so
@@ -197,18 +232,37 @@ pub fn countOccurrences(alloc: std.mem.Allocator, content: []const u8, old_text:
     return count;
 }
 
-/// Apply one or more edits to LF-normalized content. All edits are matched
-/// against the same base content; if any requires fuzzy matching, the operation
-/// runs in fuzzy space and overlays changed lines onto the original so untouched
-/// lines keep their original bytes.
+/// Apply one or more edits to LF-normalized content.
 pub fn applyEdits(alloc: std.mem.Allocator, normalized_content: []const u8, edits: []const Edit) Error!ApplyResult {
+    return applyEditsDetailed(alloc, normalized_content, edits, null);
+}
+
+/// Like `applyEdits`, also populating `detail` when an error occurs so callers
+/// can produce actionable Node-pi-style diagnostics (`edits[i]`, occurrence count).
+pub fn applyEditsDetailed(
+    alloc: std.mem.Allocator,
+    normalized_content: []const u8,
+    edits: []const Edit,
+    detail: ?*ErrorDetail,
+) Error!ApplyResult {
+    if (detail) |d| d.* = .{ .total_edits = edits.len };
     if (edits.len == 0) return error.NoEdits;
     // Normalize each edit's text to LF. norm_edits owns these strings; they are
     // freed after the match loop (matches keep their own new_text copies).
     var norm_edits = std.array_list.Managed(Edit).init(alloc);
-    for (edits) |e| {
+    defer {
+        for (norm_edits.items) |e| {
+            alloc.free(e.old);
+            alloc.free(e.new);
+        }
+        norm_edits.deinit();
+    }
+    for (edits, 0..) |e, i| {
+        if (detail) |d| d.edit_index = i;
         const o = try normalizeToLF(alloc, e.old);
+        errdefer alloc.free(o);
         const n = try normalizeToLF(alloc, e.new);
+        errdefer alloc.free(n);
         if (o.len == 0) {
             alloc.free(o);
             alloc.free(n);
@@ -219,13 +273,6 @@ pub fn applyEdits(alloc: std.mem.Allocator, normalized_content: []const u8, edit
             alloc.free(n);
             return error.OutOfMemory;
         }
-    }
-    defer {
-        for (norm_edits.items) |e| {
-            alloc.free(e.old);
-            alloc.free(e.new);
-        }
-        norm_edits.deinit();
     }
     // Determine whether any edit needs fuzzy matching.
     var any_fuzzy = false;
@@ -246,13 +293,21 @@ pub fn applyEdits(alloc: std.mem.Allocator, normalized_content: []const u8, edit
     // Match every edit against `base`. Each match owns a copy of new_text so it
     // outlives this function (used by the caller for diff rendering).
     var matches = std.array_list.Managed(Match).init(alloc);
-    defer matches.deinit();
+    errdefer {
+        for (matches.items) |m| alloc.free(m.new_text);
+        matches.deinit();
+    }
     for (norm_edits.items, 0..) |e, i| {
+        if (detail) |d| d.edit_index = i;
         const fr = try fuzzyFindText(alloc, base, e.old);
         if (!fr.found) return error.NotFound;
         const occ = try countOccurrences(alloc, base, e.old);
-        if (occ > 1) return error.Duplicate;
+        if (occ > 1) {
+            if (detail) |d| d.occurrences = occ;
+            return error.Duplicate;
+        }
         const new_dup = try alloc.dupe(u8, e.new);
+        errdefer alloc.free(new_dup);
         matches.append(.{ .edit_index = i, .match_index = fr.index, .match_length = fr.match_length, .new_text = new_dup }) catch return error.OutOfMemory;
     }
     // Sort by position and check for overlaps.
@@ -260,7 +315,13 @@ pub fn applyEdits(alloc: std.mem.Allocator, normalized_content: []const u8, edit
     for (matches.items, 0..) |m, i| {
         if (i == 0) continue;
         const prev = matches.items[i - 1];
-        if (prev.match_index + prev.match_length > m.match_index) return error.Overlap;
+        if (prev.match_index + prev.match_length > m.match_index) {
+            if (detail) |d| {
+                d.edit_index = prev.edit_index;
+                d.other_edit_index = m.edit_index;
+            }
+            return error.Overlap;
+        }
     }
 
     // Apply.
@@ -281,6 +342,8 @@ pub fn applyEdits(alloc: std.mem.Allocator, normalized_content: []const u8, edit
     }
     if (std.mem.eql(u8, normalized_content, new_content)) {
         alloc.free(new_content);
+        for (matches.items) |m| alloc.free(m.new_text);
+        matches.deinit();
         return error.NoChange;
     }
     const matches_owned = try matches.toOwnedSlice();
@@ -497,7 +560,9 @@ pub fn generateDiffString(alloc: std.mem.Allocator, base_content: []const u8, ne
             old_num += 1;
         }
         // Added lines.
-        for (splitLines(m.new_text)) |nl| {
+        const added_lines = splitLines(m.new_text);
+        defer std.heap.page_allocator.free(added_lines);
+        for (added_lines) |nl| {
             appendNumLine(&out, "+", new_num, num_width, nl) catch return error.OutOfMemory;
             new_num += 1;
         }
@@ -688,4 +753,71 @@ test "applyEditsNotFound" {
     const content = "a\nb\n";
     const edits = [_]Edit{.{ .old = "zzz", .new = "y" }};
     try std.testing.expectError(error.NotFound, applyEdits(alloc, content, &edits));
+}
+
+test "applyEdits Chinese NFKC fullwidth punctuation, trailing fullwidth space, ZWSP & untouched preservation" {
+    const alloc = std.testing.allocator;
+
+    // 1. File uses Chinese fullwidth punctuation (：（），！…); model sends ASCII equivalents.
+    //    Untouched lines MUST keep their original fullwidth Chinese bytes.
+    {
+        const content = "第一行：保持原样（勿动）\n注意：这里（测试），不要修改…完成\n第三行：保持原样！\n";
+        const edits = [_]Edit{.{ .old = "注意:这里(测试),不要修改...完成", .new = "注意：已修改（完成）" }};
+        const r = try applyEdits(alloc, content, &edits);
+        defer {
+            for (r.matches) |m| alloc.free(m.new_text);
+            alloc.free(r.matches);
+            alloc.free(r.new_content);
+        }
+        try std.testing.expectEqualStrings(
+            "第一行：保持原样（勿动）\n注意：已修改（完成）\n第三行：保持原样！\n",
+            r.new_content,
+        );
+    }
+
+    // 2. Reverse direction: file uses ASCII punctuation; model sends fullwidth Chinese punctuation.
+    {
+        const content = "标题:测试(1),完成!\n其它行\n";
+        const edits = [_]Edit{.{ .old = "标题：测试（1），完成！", .new = "标题：测试（2），完成！" }};
+        const r = try applyEdits(alloc, content, &edits);
+        defer {
+            for (r.matches) |m| alloc.free(m.new_text);
+            alloc.free(r.matches);
+            alloc.free(r.new_content);
+        }
+        try std.testing.expectEqualStrings("标题：测试（2），完成！\n其它行\n", r.new_content);
+    }
+
+    // 3. Trailing fullwidth ideographic space (U+3000) + NBSP (U+00A0) + inline ZWSP/BOM.
+    {
+        const content = "你好\u{200B}世界\u{3000}\u{00A0}\n保持\u{FEFF}不变\n";
+        const edits = [_]Edit{.{ .old = "你好世界", .new = "你好新世界" }};
+        const r = try applyEdits(alloc, content, &edits);
+        defer {
+            for (r.matches) |m| alloc.free(m.new_text);
+            alloc.free(r.matches);
+            alloc.free(r.new_content);
+        }
+        try std.testing.expectEqualStrings("你好新世界\n保持\u{FEFF}不变\n", r.new_content);
+    }
+
+    // 4. Error paths in applyEditsDetailed must not leak and must fill ErrorDetail.
+    {
+        var detail: ErrorDetail = .{};
+        const dup_content = "重复中文\n重复中文\n";
+        const dup_edits = [_]Edit{.{ .old = "重复中文", .new = "改" }};
+        try std.testing.expectError(error.Duplicate, applyEditsDetailed(alloc, dup_content, &dup_edits, &detail));
+        try std.testing.expectEqual(@as(usize, 2), detail.occurrences);
+    }
+    {
+        var detail: ErrorDetail = .{};
+        const ov_content = "一二三四五\n";
+        const ov_edits = [_]Edit{
+            .{ .old = "一二三", .new = "A" },
+            .{ .old = "二三四", .new = "B" },
+        };
+        try std.testing.expectError(error.Overlap, applyEditsDetailed(alloc, ov_content, &ov_edits, &detail));
+        try std.testing.expectEqual(@as(usize, 0), detail.edit_index);
+        try std.testing.expectEqual(@as(usize, 1), detail.other_edit_index);
+    }
 }

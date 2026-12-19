@@ -110,7 +110,13 @@ pub fn truncateTailWith(alloc: std.mem.Allocator, content: []const u8, max_lines
     var first = true;
     for (lines.items[start..total_lines], 0..) |line, offset| {
         var slice = line;
-        if (offset == 0 and partial) slice = line[line.len - partial_take ..];
+        if (offset == 0 and partial) {
+            var cut = line.len - partial_take;
+            // Never start a tail-truncated slice inside a multi-byte UTF-8
+            // sequence (Chinese/emoji): advance past continuation bytes 10xxxxxx.
+            while (cut < line.len and (line[cut] & 0xC0) == 0x80) cut += 1;
+            slice = line[cut..];
+        }
         if (!first) try joined.append('\n');
         first = false;
         try joined.appendSlice(slice);
@@ -225,4 +231,17 @@ test "truncateTail bytes" {
     try std.testing.expect(res.truncated);
     try std.testing.expectEqual(@as(usize, 100), res.total_lines);
     try std.testing.expect(res.output_bytes <= 25);
+}
+
+test "truncateTail partial Chinese line preserves valid UTF-8" {
+    const alloc = std.testing.allocator;
+    // 10 Chinese chars = 30 bytes; truncating to 10 bytes would land mid-char
+    // at byte 20 (byte 2 of char 7) without UTF-8 alignment.
+    const line = "一二三四五六七八九十";
+    const res = try truncateTailWith(alloc, line, 10, 10);
+    defer alloc.free(res.content);
+    try std.testing.expect(res.truncated);
+    try std.testing.expect(res.last_line_partial);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(res.content));
+    try std.testing.expectEqualStrings("八九十", res.content);
 }

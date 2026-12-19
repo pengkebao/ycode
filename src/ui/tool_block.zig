@@ -1051,11 +1051,62 @@ fn sanitize(arena: std.mem.Allocator, s: []const u8) ![]u8 {
         } else if (c == '\t') {
             try out.appendSlice(arena, "   ");
             i += 1;
-        } else if (c == '\n' or (c >= 0x20 and c != 0x7f)) {
+        } else if (c == '\n') {
+            try out.append(arena, '\n');
+            i += 1;
+        } else if (c >= 0x20 and c < 0x7f) {
             try out.append(arena, c);
             i += 1;
+        } else if (c < 0x80) {
+            i += 1; // DEL and C0 control characters (incl. CR)
         } else {
-            i += 1; // CR and other control characters
+            // Validate multi-byte UTF-8 and drop C1 controls (U+0080..U+009F,
+            // where U+009B is 8-bit CSI) and bidi overrides so garbled tool
+            // output can never desync terminal column widths or inject escapes.
+            const seq_len: usize = if (c >= 0xC2 and c <= 0xDF)
+                2
+            else if (c >= 0xE0 and c <= 0xEF)
+                3
+            else if (c >= 0xF0 and c <= 0xF4)
+                4
+            else {
+                try out.append(arena, '?');
+                i += 1;
+                continue;
+            };
+            if (i + seq_len > s.len) {
+                try out.append(arena, '?');
+                i += 1;
+                continue;
+            }
+            var cp: u21 = switch (seq_len) {
+                2 => @as(u21, c & 0x1F),
+                3 => @as(u21, c & 0x0F),
+                else => @as(u21, c & 0x07),
+            };
+            var valid = true;
+            for (s[i + 1 .. i + seq_len]) |cont| {
+                if ((cont & 0xC0) != 0x80) {
+                    valid = false;
+                    break;
+                }
+                cp = (cp << 6) | @as(u21, cont & 0x3F);
+            }
+            const min_cp: u21 = switch (seq_len) {
+                2 => 0x80,
+                3 => 0x800,
+                else => 0x10000,
+            };
+            if (!valid or cp < min_cp or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF)) {
+                try out.append(arena, '?');
+                i += 1;
+                continue;
+            }
+            i += seq_len;
+            if (cp >= 0x80 and cp <= 0x9F) continue;
+            if (cp == 0x200E or cp == 0x200F) continue;
+            if ((cp >= 0x202A and cp <= 0x202E) or (cp >= 0x2066 and cp <= 0x2069)) continue;
+            try out.appendSlice(arena, s[i - seq_len .. i]);
         }
     }
     return out.items;
