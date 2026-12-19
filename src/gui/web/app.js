@@ -7,6 +7,7 @@
 
 import { initialState, reduce, appendUser, appendSystem, appendError } from './state.js';
 import { Renderer } from './render.js';
+import { initSettings, settingsOpen } from './settings.js';
 
 const state = initialState();
 const r = new Renderer(state, document);
@@ -397,17 +398,25 @@ async function send(text, queueMode) {
   // (cmdPrompt intercepts it). Must bypass the streaming→steer branch below,
   // otherwise typing /plan mid-turn would queue the literal text into the
   // model's next request instead of toggling the mode.
-  // /plan and /goal: answered by the backend without a model round-trip
-  // (cmdPrompt intercepts both). Must bypass the streaming→steer branch
-  // below, otherwise typing them mid-turn would queue the literal text
-  // into the model's next request instead of running the command.
+  // /plan, /goal, /compact: answered by the backend without a model
+  // round-trip (cmdPrompt intercepts them). Must bypass the
+  // streaming→steer branch below, otherwise typing them mid-turn would
+  // queue the literal text into the model's next request instead of
+  // running the command. /compact runs the SAME compaction as the old
+  // toolbar button — the palette is its only entry point now.
   {
     const t = text.trim();
-    if (t === '/plan' || t === '/goal' || t.startsWith('/goal ') || t === '/rewind' || t.startsWith('/rewind ')) {
+    if (t === '/plan' || t === '/goal' || t.startsWith('/goal ') || t === '/rewind' || t.startsWith('/rewind ') || t === '/compact' || t.startsWith('/compact ')) {
       appendUser(state, text, []);
       paint();
       const r = await rpc('prompt', { message: t });
-      if (!r.success) { appendError(state, r.error || '切换失败', text); paint(); }
+      if (!r.success) {
+        // /compact failures answer as command 'compact' (shared compactImpl):
+        // the reducer's compact-failure path already paints them (the
+        // compaction_error event carries the concrete HTTP error). The other
+        // commands answer as 'prompt' and need the error here.
+        if (!t.startsWith('/compact')) { appendError(state, r.error || '切换失败', text); paint(); }
+      }
       return;
     }
   }
@@ -420,9 +429,30 @@ async function send(text, queueMode) {
     const mode = queueMode === 'follow_up' ? 'follow_up' : 'steer';
     const r = await rpc(mode, { message: text });
     if (r.success) {
-      state.queued.push({ mode, text });
+      // Two outcomes: (a) a turn IS running — the message joined the queue,
+      // show a dim pending row; (b) the server had NO live turn (our
+      // streaming flag was stale) — it started a fresh turn with the
+      // message and the steering_injected / follow_up_started event already
+      // painted the user block. The response carries the turn's terminal
+      // state in that case: reconcile busy from it and do NOT push a
+      // pending row (it would linger, the row's text already "went out").
+      if (r.data && typeof r.data.isStreaming === 'boolean') {
+        if (!r.data.isStreaming) { state.tabBusy[state.activeTag] = false; state.tabStartedAt[state.activeTag] = 0; }
+        state.syncViewBusy();
+        if (!state.streaming) state.workStartedAt = null;
+        if (Array.isArray(r.data.queued)) state.queued = r.data.queued;
+      } else {
+        state.queued.push({ mode, text });
+      }
       paint();
     } else {
+      // A failed steer/follow_up also carries the turn state: reconcile
+      // busy from it before showing the error (same as the prompt path).
+      if (r.data && typeof r.data.isStreaming === 'boolean') {
+        if (!r.data.isStreaming) { state.tabBusy[state.activeTag] = false; state.tabStartedAt[state.activeTag] = 0; }
+        state.syncViewBusy();
+        if (!state.streaming) state.workStartedAt = null;
+      }
       appendError(state, r.error || '排队失败', text);
       paint();
     }
@@ -883,6 +913,10 @@ function movePalette(d) {
   if (!items.length) return;
   paletteIdx = (paletteIdx + d + items.length) % items.length;
   items.forEach((el, i) => el.classList.toggle('sel', i === paletteIdx));
+  // The palette is a scrollable window (max-height 280px); without this the
+  // selection walks out of view and only the mouse wheel could follow it.
+  // 'nearest' scrolls the minimum distance — no jump when visible.
+  items[paletteIdx]?.scrollIntoView({ block: 'nearest' });
 }
 function pickPalette() {
   const el = palette.children[paletteIdx];
@@ -896,23 +930,8 @@ function pickPalette() {
 }
 
 // ---- toolbar action buttons (replaces the old `/` command palette) --------
-
-document.getElementById('compact').addEventListener('click', async () => {
-  if (state.compacting) return; // already running (button is disabled too)
-  // The response arrives when the summary is done (LLM round-trip). The
-  // compaction_start/end events toggle state.compacting; a failure paints
-  // itself via the compaction_error event (red block, concrete HTTP error)
-  // and compaction_end stops the spinner — no state juggling here.
-  const r1 = await rpc('compact');
-  if (!r1.success && r1.error === 'network') {
-    // Only the transport-level failure (fetch itself) needs local cleanup:
-    // the backend always answers RPC failures on the SSE stream and the
-    // reducer stops the spinner on compaction_end.
-    appendError(state, '压缩请求失败（网络错误）', null);
-    state.compacting = false;
-    paint();
-  }
-});
+// (The old ≡ compact button is gone: /compact in the input is its entry
+// point now — cmdPrompt intercepts it and runs the same compaction.)
 // "＋ 对话": start a fresh session in the CURRENT session's project (not the
 // process cwd — after a cross-project switch the new chat must land in the
 // project the user is looking at). Replaces the old "清空显示" button, which
@@ -1308,3 +1327,14 @@ r.transcript = function () {
 };
 
 boot();
+
+// Settings page (zcode-style): full-screen takeover. initSettings only wires
+// the ⚙ button + hash deep-link + Esc; it fetches get_settings lazily on open.
+initSettings({
+  rpc,
+  state,
+  applyTheme: (t) => r.applyTheme(t),
+});
+// While the settings page is covering the workspace, a streamed get_state
+// still re-paints underneath (harmless) and the settings page stays on top.
+// No special-casing needed: the settings page is a sibling overlay.

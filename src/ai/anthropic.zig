@@ -444,6 +444,9 @@ pub const AnthropicProvider = struct {
                                     u.cache_read = @max(0, intIn(uo, "cache_read_input_tokens") orelse 0);
                                     u.cache_write = @max(0, intIn(uo, "cache_creation_input_tokens") orelse 0);
                                     u.total = u.input + u.output + u.cache_read + u.cache_write;
+                                    // Anthropic's input_tokens EXCLUDES the cache
+                                    // counters: the context carried all three.
+                                    u.context = u.input + u.cache_read + u.cache_write;
                                     session.onStreamEvent(.{ .usage = u });
                                 },
                                 else => {},

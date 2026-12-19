@@ -415,13 +415,19 @@ export function reduce(state, ev) {
         u0.input = u.input ?? u0.input;
         u0.cached = u.cacheRead ?? u0.cached;
         if (u.cost?.total != null) u0.cost = u.cost.total;
-        // Context size ≈ THIS request's real token count (input + cache
-        // read + output — the request carried the whole context). There is
-        // no `totalTokens` field on the wire (that check never fired), so
-        // the percentage stayed stale after every turn and the post-
-        // compaction `?` never resolved until a manual get_state.
-        if (u.input != null || u.output != null) {
-          u0.contextTokens = (u.input || 0) + (u.cacheRead || 0) + (u.output || 0);
+        // Context size = THIS request's real token count, in the provider's
+        // own accounting (the wire `context` field): OpenAI prompt_tokens
+        // ALREADY include cached tokens, Anthropic input_tokens exclude
+        // them. The old input+cacheRead+output sum double-counted the
+        // cached prefix on OpenAI-compatible APIs (90% shown for a 46%-
+        // full context; a refresh "fixed" it because get_state uses the
+        // char-based estimate). Fall back to total/input for old servers.
+        if (u.context != null) {
+          u0.contextTokens = u.context;
+        } else if (u.total != null) {
+          u0.contextTokens = u.total;
+        } else if (u.input != null) {
+          u0.contextTokens = u.input;
         }
       }
       if (m.role === 'toolResult') {
@@ -481,6 +487,11 @@ export function reduce(state, ev) {
 
     case 'agent_settled': {
       state.syncViewBusy();
+      // The turn's wall-clock start is now garbage: a NEXT agent_start must
+      // not inherit it (the 工作中 timer would show "since the previous
+      // turn" ≈ 0s, and a settled-but-stale tabStartedAt is what made the
+      // timer read 0s on a freshly started follow-up turn).
+      if (evTag != null) state.tabStartedAt[evTag] = 0;
       if (!state.streaming) state.workStartedAt = null;
       // Mark the CURRENT assistant slot as aborted before endAssistant
       // finalizes (and the trailing-empty drop below may remove it).
@@ -598,6 +609,20 @@ function applyResponse(state, ev) {
       state.lock = { holder: ev.data?.holder || (ev.data && ev.data.pid != null ? ev.data : null), state: 'locked' };
       return;
     }
+    // A failed prompt STILL carries the turn's terminal state (the server
+    // attaches it to the failure too): reconcile busy from it. This is the
+    // exact case the view stuck on — the turn died with a provider error
+    // and agent_settled was lost, leaving 工作中 forever and every later
+    // send re-routed to steer.
+    if (command === 'prompt' && isView && data && typeof data.isStreaming === 'boolean') {
+      if (!data.isStreaming) {
+        state.tabBusy[rtag] = false;
+        state.tabStartedAt[rtag] = 0;
+      }
+      state.syncViewBusy();
+      if (!state.streaming) state.workStartedAt = null;
+      if (Array.isArray(data.queued)) state.queued = data.queued;
+    }
     // prompt failures are handled by send() (red error block + 重试);
     // other failures become a quiet system line. A failed compact is NOT
     // quiet: the compaction_error event already painted the concrete
@@ -614,6 +639,39 @@ function applyResponse(state, ev) {
     }
     return;
   }
+function applyCompactData(state, rtag, isView, data) {
+      // data = {tokensBefore, input, output, cached, cost, contextTokens,
+      // contextWindow, autoCompaction} when something was compacted (the
+      // same usage block get_state carries). Apply it NOW: the context just
+      // shrank and the footer would otherwise show the pre-compaction
+      // estimate until the next turn.
+      if (data && data.tokensBefore != null) {
+        // contextTokens is ABSENT right after compaction (unknown until the
+        // next round): null it explicitly so the footer shows ?/window —
+        // keeping the stale pre-compaction number showed a wrong percentage
+        // until the next get_state replaced the whole usage object.
+        if (state.usage) {
+          state.usage.input = data.input ?? state.usage.input;
+          state.usage.output = data.output ?? state.usage.output;
+          state.usage.cached = data.cached ?? state.usage.cached;
+          if (data.cost != null) state.usage.cost = data.cost;
+          state.usage.contextTokens = data.contextTokens != null ? data.contextTokens : null;
+          if (data.contextWindow != null) state.usage.contextWindow = data.contextWindow;
+          if (data.autoCompaction != null) state.usage.autoCompaction = !!data.autoCompaction;
+        } else {
+          state.usage = { input: data.input || 0, output: data.output || 0, cached: data.cached || 0, cost: data.cost || 0, contextTokens: data.contextTokens ?? null, contextWindow: data.contextWindow || 0, autoCompaction: !!data.autoCompaction };
+        }
+        // The active branch now starts with the summary: reload the transcript
+        // so the view matches what the model will see, THEN show the outcome
+        // (a resync replaces state.messages, so the line is deferred — see
+        // app.js resync()).
+        state.pendingNotice = `已压缩上下文（压缩前约 ${data.tokensBefore} tokens）`;
+        state.needsResync = true;
+      } else {
+        appendSystem(state, '上下文较少，无需压缩');
+      }
+}
+
   switch (command) {
     case 'get_state':
       if (isView) {
@@ -677,40 +735,39 @@ function applyResponse(state, ev) {
         if (data.note) appendSystem(state, data.note);
         state.syncViewBusy();
       }
+      // /compact answered inline too (cmdPrompt intercept, same impl and
+      // response shape as the `compact` RPC): apply the post-compaction
+      // usage block exactly like case 'compact' below.
+      if (data && data.tokensBefore != null) applyCompactData(state, rtag, isView, data);
+      else if (data && Object.keys(data).length === 0 && !('isStreaming' in data)) {
+        // /compact on a tiny context: compactImpl answers `{}` (nothing to
+        // summarize) — same "no-op" notice as the compact RPC path. A real
+        // prompt answer always carries isStreaming, so this can't misfire.
+        appendSystem(state, '上下文较少，无需压缩');
+      }
+      // The prompt RPC response is the GUARANTEED completion signal (it
+      // resolves on the same connection that posted it); agent_settled is
+      // a fire-and-forget SSE event that a dropped/reconnecting EventSource
+      // can lose. If it was lost, tabBusy stayed true forever: the view
+      // showed 工作中 with a frozen timer, and every later send took the
+      // streaming→steer branch ("steering that never goes out"). Reconcile
+      // with the server's own turn state on every prompt answer.
+      if (isView && data && typeof data.isStreaming === 'boolean') {
+        if (!data.isStreaming) {
+          state.tabBusy[rtag] = false;
+          state.tabStartedAt[rtag] = 0;
+        }
+        state.syncViewBusy();
+        if (!state.streaming) state.workStartedAt = null;
+        if (Array.isArray(data.queued)) state.queued = data.queued;
+      }
       return;
     case 'compact':
       state.tabCompacting[rtag] = false;
       if (isView) state.syncViewBusy();
-      // data = {tokensBefore, input, output, cached, cost, contextTokens,
-      // contextWindow, autoCompaction} when something was compacted (the
-      // same usage block get_state carries). Apply it NOW: the context just
-      // shrank and the footer would otherwise show the pre-compaction
-      // estimate until the next turn.
-      if (data && data.tokensBefore != null) {
-        // contextTokens is ABSENT right after compaction (unknown until the
-        // next round): null it explicitly so the footer shows ?/window —
-        // keeping the stale pre-compaction number showed a wrong percentage
-        // until the next get_state replaced the whole usage object.
-        if (state.usage) {
-          state.usage.input = data.input ?? state.usage.input;
-          state.usage.output = data.output ?? state.usage.output;
-          state.usage.cached = data.cached ?? state.usage.cached;
-          if (data.cost != null) state.usage.cost = data.cost;
-          state.usage.contextTokens = data.contextTokens != null ? data.contextTokens : null;
-          if (data.contextWindow != null) state.usage.contextWindow = data.contextWindow;
-          if (data.autoCompaction != null) state.usage.autoCompaction = !!data.autoCompaction;
-        } else {
-          state.usage = { input: data.input || 0, output: data.output || 0, cached: data.cached || 0, cost: data.cost || 0, contextTokens: data.contextTokens ?? null, contextWindow: data.contextWindow || 0, autoCompaction: !!data.autoCompaction };
-        }
-        // The active branch now starts with the summary: reload the transcript
-        // so the view matches what the model will see, THEN show the outcome
-        // (a resync replaces state.messages, so the line is deferred — see
-        // app.js resync()).
-        state.pendingNotice = `已压缩上下文（压缩前约 ${data.tokensBefore} tokens）`;
-        state.needsResync = true;
-      } else {
-        appendSystem(state, '上下文较少，无需压缩');
-      }
+      applyCompactData(state, rtag, isView, data);
+      return;
+
       return;
     case 'set_model':
     case 'set_theme':

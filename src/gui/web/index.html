@@ -66,6 +66,7 @@
         <div class="theme-drop" id="theme-drop" hidden></div>
       </div>
       <button class="btn ghost icon" id="toggle-right" title="变更审查" aria-label="切换右栏">▤</button>
+      <button class="btn ghost icon" id="settings-btn" title="设置" aria-label="设置">⚙</button>
     </div>
 
     <div class="lock-banner" id="lock-banner" hidden>
@@ -91,7 +92,6 @@
         <select id="thinking" class="select" title="思考等级"></select>
         <span class="usage-bar" id="usage-bar" hidden></span>
         <span class="spacer"></span>
-        <button class="btn ghost icon" id="compact" title="压缩上下文" aria-label="压缩上下文">≡</button>
         <button class="btn ghost" id="new-chat" title="新建对话（当前项目，⌘⇧O）">＋ 对话</button>
         <label class="switch" title="工具执行前需要确认">
           <input type="checkbox" id="approval"> <span>审批</span>
@@ -121,6 +121,23 @@
     <header class="side-head"><span>变更审查</span></header>
     <div class="changes" id="changes"></div>
   </aside>
+</div>
+
+<!-- ── settings page (zcode-style): full-screen takeover over the workspace ──
+     Left: grouped menu + search. Right: the active section. "← 返回工作区" / Esc
+     goes back. Sections are rendered by settings.js from get_settings data. -->
+<div class="settings" id="settings-page" hidden>
+  <aside class="settings-nav">
+    <button class="settings-back" id="settings-back" title="返回工作区（Esc）">← 返回工作区</button>
+    <div class="settings-search-wrap">
+      <input id="settings-search" placeholder="搜索设置" autocomplete="off" spellcheck="false">
+    </div>
+    <nav class="settings-menu" id="settings-menu" aria-label="设置菜单"></nav>
+    <div class="settings-nav-foot" id="settings-nav-foot"></div>
+  </aside>
+  <main class="settings-body">
+    <div class="settings-scroll" id="settings-content"></div>
+  </main>
 </div>
 
 <!-- Stale service-worker guard. This inline script is part of the network-first

@@ -1768,6 +1768,16 @@ pub const Session = struct {
         }
     }
 
+    /// Write a pre-built event line to the JSON sink (the caller owns and
+    /// frees `line` afterwards). Used by the RPC layer to emit structured
+    /// events whose payload it assembles itself (e.g. the idle-steer
+    /// promotion announces steering_injected before starting the turn).
+    pub fn jsonLine(self: *Session, line: []const u8) void {
+        if (self.json_sink) |sink| {
+            sink.write(sink.ctx, line);
+        }
+    }
+
     fn jsonEscaped(self: *Session, text: []const u8) ![]u8 {
         var out = std.array_list.Managed(u8).init(self.alloc);
         errdefer out.deinit();
@@ -1795,8 +1805,8 @@ pub const Session = struct {
     fn jsonUsage(self: *Session) []const u8 {
         const u = self.stream_usage orelse return "null";
         return std.fmt.allocPrint(self.alloc,
-            "{{\"input\":{d},\"output\":{d},\"cacheRead\":{d},\"cacheWrite\":{d},\"total\":{d},\"cost\":{{\"total\":{d:.6}}}}}",
-            .{ u.input, u.output, u.cache_read, u.cache_write, u.total, u.cost },
+            "{{\"input\":{d},\"output\":{d},\"cacheRead\":{d},\"cacheWrite\":{d},\"total\":{d},\"context\":{d},\"cost\":{{\"total\":{d:.6}}}}}",
+            .{ u.input, u.output, u.cache_read, u.cache_write, u.total, u.context, u.cost },
         ) catch return "null";
     }
 

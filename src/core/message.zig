@@ -12,6 +12,13 @@ pub const Usage = struct {
     cache_write: u64 = 0,
     reasoning: u64 = 0,
     total: u64 = 0,
+    /// Context size for THIS request, in the provider's own accounting
+    /// (OpenAI: prompt_tokens already includes cached tokens; Anthropic:
+    /// input_tokens EXCLUDES the cache counters). The web usage bar shows
+    /// context/window from this — a client-side input+cacheRead+output
+    /// sum double-counted the cached prefix on OpenAI-compatible APIs
+    /// (90% shown for a 46%-full context).
+    context: u64 = 0,
     cost_input: f64 = 0,
     cost_output: f64 = 0,
     cost_cache_read: f64 = 0,

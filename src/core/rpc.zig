@@ -42,6 +42,9 @@ const platform = @import("../platform.zig");
 const skills = @import("skills.zig");
 const sp = @import("system_prompt.zig");
 const ui_theme = @import("../ui/theme.zig");
+const mcp = @import("mcp.zig");
+const memory = @import("memory.zig");
+const gui_server = @import("../gui/server.zig");
 
 /// Commands that only READ session/context state. They bypass the job
 /// queue so they answer immediately while a prompt is mid-turn (a page
@@ -62,7 +65,8 @@ fn isReadOnlyCommand(t: []const u8) bool {
         std.mem.eql(u8, t, "list_sessions") or
         std.mem.eql(u8, t, "list_projects") or
         std.mem.eql(u8, t, "search_files") or
-        std.mem.eql(u8, t, "list_themes");
+        std.mem.eql(u8, t, "list_themes") or
+        std.mem.eql(u8, t, "get_settings");
 }
 
 pub const Rpc = struct {
@@ -124,6 +128,11 @@ pub const Rpc = struct {
         exclude: bool = false, // bash excludeFromContext
         images: ?[]const msg.ImageBlock = null, // prompt image attachments
         cwd: ?[]const u8 = null, // new_session: which project to start in
+        /// set_setting: the value to write, as its JSON text (owned). Stored
+        /// as text (not a parsed Value) because a dynamic Value has no public
+        /// deinit — re-parsing it in cmdSetSetting into the write arena keeps
+        /// ownership simple and the file keeps the exact shape sent.
+        json_value: ?[]const u8 = null,
     };
 
     pub fn init(
@@ -173,6 +182,7 @@ pub const Rpc = struct {
 
     fn freeJob(self: *Rpc, job: *const Job) void {
         self.alloc.free(job.type);
+        if (job.json_value) |jv| self.alloc.free(jv);
         if (job.id) |i| self.alloc.free(i);
         if (job.text) |t| self.alloc.free(t);
         if (job.name) |n| self.alloc.free(n);
@@ -1077,6 +1087,31 @@ pub const Rpc = struct {
         job.mode = self.strField(v.value, "mode");
         job.level = self.strField(v.value, "level");
         job.cwd = self.strField(v.value, "cwd");
+        // set_setting carries the key in `key`, the value as raw JSON in
+        // `value`, and the scope in `scope` ("global" | "project"). The
+        // value is re-serialized to its JSON text so it survives the
+        // parsed-tree deinit (a dynamic Value has no public deinit).
+        if (std.mem.eql(u8, type_raw, "set_setting")) {
+            job.name = self.strField(v.value, "key") orelse job.name;
+            if (obj.get("value")) |vv| {
+                const ser = std.json.Stringify.valueAlloc(self.alloc, vv, .{ .whitespace = .minified }) catch null;
+                if (ser) |st| {
+                    job.json_value = st;
+                }
+            }
+            // `scope` maps onto the job's `mode` slot (set_setting is the
+            // only command that uses it).
+            if (self.strField(v.value, "scope")) |sc| job.mode = sc;
+        }
+        // set_provider / set_mcp carry their whole payload (action + the
+        // provider/server object) as one JSON blob in `json_value`. Re-using
+        // the set_setting slot keeps the Job struct unchanged; the handler
+        // re-parses it into its own arena (a dynamic Value has no public
+        // deinit, so storing the serialized text is the safe pattern).
+        if (std.mem.eql(u8, type_raw, "set_provider") or std.mem.eql(u8, type_raw, "set_mcp") or std.mem.eql(u8, type_raw, "set_memory")) {
+            const ser = std.json.Stringify.valueAlloc(self.alloc, v.value, .{ .whitespace = .minified }) catch null;
+            if (ser) |st| job.json_value = st;
+        }
         if (obj.get("enabled")) |e| job.enabled = switch (e) {
             .bool => |b| b,
             else => false,
@@ -1192,7 +1227,8 @@ pub const Rpc = struct {
         get_tree, get_last_assistant_text, set_session_name, get_messages,
         list_sessions, list_projects,
         get_commands, takeover_session, delete_session, get_changes, revert_file, search_files,
-        peek_messages, list_themes, set_theme, unknown,
+        peek_messages, list_themes, set_theme, get_settings, set_setting,
+        set_provider, set_mcp, set_memory, unknown,
     } {
         return if (std.mem.eql(u8, t, "prompt")) .prompt
         else if (std.mem.eql(u8, t, "steer")) .steer
@@ -1234,6 +1270,11 @@ pub const Rpc = struct {
         else if (std.mem.eql(u8, t, "search_files")) .search_files
         else if (std.mem.eql(u8, t, "list_themes")) .list_themes
         else if (std.mem.eql(u8, t, "set_theme")) .set_theme
+        else if (std.mem.eql(u8, t, "get_settings")) .get_settings
+        else if (std.mem.eql(u8, t, "set_setting")) .set_setting
+        else if (std.mem.eql(u8, t, "set_provider")) .set_provider
+        else if (std.mem.eql(u8, t, "set_mcp")) .set_mcp
+        else if (std.mem.eql(u8, t, "set_memory")) .set_memory
         else .unknown;
     }
 
@@ -1483,6 +1524,31 @@ pub const Rpc = struct {
                 self.cmdSetTheme(job) catch {};
 
             },
+            .get_settings => {
+
+                self.cmdGetSettings(job) catch |err| self.fail(job.id, "get_settings", @errorName(err)) catch {};
+
+            },
+            .set_setting => {
+
+                self.cmdSetSetting(job) catch {};
+
+            },
+            .set_provider => {
+
+                self.cmdSetProvider(job) catch |err| self.fail(job.id, "set_provider", @errorName(err)) catch {};
+
+            },
+            .set_mcp => {
+
+                self.cmdSetMcp(job) catch |err| self.fail(job.id, "set_mcp", @errorName(err)) catch {};
+
+            },
+            .set_memory => {
+
+                self.cmdSetMemory(job) catch |err| self.fail(job.id, "set_memory", @errorName(err)) catch {};
+
+            },
             .unknown => {
                 self.fail(job.id, job.type, "unknown command") catch {};
             },
@@ -1503,6 +1569,35 @@ pub const Rpc = struct {
         self.job_mutex.unlock(self.io);
         defer self.freeJob(&job);
         self.execJobType(&job, cmdEnum(job.type));
+    }
+
+    /// Compact turn-status snapshot for prompt responses: the web client
+    /// reconciles its busy state from this (agent_settled is a fire-and-
+    /// forget SSE event that a dropped EventSource can lose; without it the
+    /// view stuck on 工作中 and every later send became a steer).
+    fn promptStatusJson(self: *Rpc) []const u8 {
+        var o = std.array_list.Managed(u8).init(self.alloc);
+        o.appendSlice("{\"isStreaming\":") catch return "{}";
+        o.appendSlice(if (self.session.turn_running.load(.acquire)) "true" else "false") catch return "{}";
+        o.appendSlice(",\"turnStartedAt\":") catch return "{}";
+        var nbuf: [24]u8 = undefined;
+        o.appendSlice(std.fmt.bufPrint(&nbuf, "{d}", .{self.session.turn_started_ms.load(.acquire)}) catch "0") catch return "{}";
+        o.appendSlice(",\"queued\":[") catch return "{}";
+        const q = self.session.queuedPeek();
+        defer {
+            for (q) |qm| self.alloc.free(qm.text);
+            self.alloc.free(q);
+        }
+        for (q, 0..) |qm, i| {
+            if (i > 0) o.append(',') catch return "{}";
+            o.appendSlice("{\"mode\":\"") catch return "{}";
+            o.appendSlice(if (qm.mode == .steer) "steer" else "follow_up") catch return "{}";
+            o.appendSlice("\",\"text\":") catch return "{}";
+            escape(&o, qm.text) catch return "{}";
+            o.append('}') catch return "{}";
+        }
+        o.appendSlice("]}") catch return "{}";
+        return o.toOwnedSlice() catch "{}";
     }
 
     fn cmdPrompt(self: *Rpc, job: *const Job) !void {
@@ -1532,6 +1627,18 @@ pub const Rpc = struct {
                 else
                     "{\"planMode\":false,\"note\":\"Plan mode disabled - writes enabled\"}";
                 self.okData(job.id, "prompt", data) catch {};
+                return;
+            }
+            // /compact [instructions] (TUI parity): the web palette lists it
+            // (get_commands) and the toolbar button is gone, so the prompt
+            // path is its only entry point. Runs the SAME compaction as the
+            // `compact` RPC (shared impl, same response shape — the client
+            // dispatches on the command name). Never sent to the model.
+            if (std.mem.eql(u8, trimmed, "/compact") or std.mem.startsWith(u8, trimmed, "/compact ")) {
+                const c_arg = std.mem.trim(u8, if (trimmed.len > 8) trimmed[8..] else "", " \t");
+                const custom = if (c_arg.len > 0) self.alloc.dupe(u8, c_arg) catch null else null;
+                defer if (custom) |c| self.alloc.free(c);
+                self.compactImpl(job, custom) catch {};
                 return;
             }
             // /rewind [n]: list or restore code checkpoints (native).
@@ -1640,28 +1747,85 @@ pub const Rpc = struct {
             self.session.runPromptWithImages(text, imgs)
         else
             self.session.runPrompt(text);
+        // The response carries the turn's terminal state so the client can
+        // reconcile its busy flag even when the SSE agent_settled was lost.
+        const status = self.promptStatusJson();
+        defer self.alloc.free(status);
         res catch |e| {
             if (e != error.Aborted) {
-                var eb: [64]u8 = undefined;
-                const em = std.fmt.bufPrint(&eb, "prompt failed: {s}", .{@errorName(e)}) catch "prompt failed";
-                self.fail(job.id, "prompt", em) catch {};
+                // The provider buffer carries the concrete reason (HTTP
+                // status + server body, e.g. a quota-exhausted message) —
+                // the TUI shows it via addErrorLine; the web must too, or a
+                // 429 reads as a bare "HttpError" and the user has to dig
+                // through the terminal log to find out why.
+                var eb: [4096]u8 = undefined;
+                const detail = std.mem.trim(u8, self.session.provider.lastErrorText(), " \t\r\n");
+                const em = if (detail.len > 0)
+                    std.fmt.bufPrint(&eb, "prompt failed: {s}: {s}", .{ @errorName(e), detail }) catch "prompt failed"
+                else
+                    std.fmt.bufPrint(&eb, "prompt failed: {s}", .{@errorName(e)}) catch "prompt failed";
+                self.failData(job.id, "prompt", em, status) catch {};
             }
             return;
         };
-        self.ok(job.id, "prompt") catch {};
+        self.okData(job.id, "prompt", status) catch {};
     }
 
     fn cmdQueue(self: *Rpc, job: *const Job, steering: bool) !void {
+        const cmd = if (steering) "steer" else "follow_up";
         const text = job.text orelse {
-            self.fail(job.id, if (steering) "steer" else "follow_up", "missing \"message\"") catch {};
+            self.fail(job.id, cmd, "missing \"message\"") catch {};
             return;
         };
+        // A queue is only drained by a RUNNING turn. When the server has
+        // none live (the client's streaming flag is stale — e.g. it lost
+        // the SSE agent_settled), a queued message would sit there forever:
+        // the pending row never resolves and the user's message "never
+        // goes out". The server is authoritative on turn liveness: start a
+        // fresh turn with the message instead. Announce it with the same
+        // event the mid-turn injection uses so the client drops its pending
+        // row and shows the user block (the response then carries
+        // startedTurn so send() does NOT re-push the row).
+        if (!self.session.turn_running.load(.acquire)) {
+            if (!self.lockStillOurs()) {
+                const res = self.ensureSessionLock();
+                if (res == .locked) {
+                    const h = self.lock_holder orelse sl.Holder{};
+                    var hbuf: [holder_json_buf_len]u8 = undefined;
+                    self.failData(job.id, cmd, "locked", writeHolderJson(&hbuf, h)) catch {};
+                    return;
+                }
+            }
+            var ev = std.array_list.Managed(u8).init(self.alloc);
+            ev.appendSlice(if (steering) "{{\"type\":\"steering_injected\",\"text\":" else "{{\"type\":\"follow_up_started\",\"text\":") catch {};
+            escape(&ev, text) catch {};
+            ev.appendSlice(",\"role\":\"user\"}}") catch {};
+            self.session.jsonLine(ev.items);
+            self.alloc.free(ev.items);
+            const res = self.session.runPrompt(text);
+            const status = self.promptStatusJson();
+            defer self.alloc.free(status);
+            res catch |e| {
+                if (e != error.Aborted) {
+                    var eb: [4096]u8 = undefined;
+                    const detail = std.mem.trim(u8, self.session.provider.lastErrorText(), " \t\r\n");
+                    const em = if (detail.len > 0)
+                        std.fmt.bufPrint(&eb, "{s} failed: {s}: {s}", .{ cmd, @errorName(e), detail }) catch "failed"
+                    else
+                        std.fmt.bufPrint(&eb, "{s} failed: {s}", .{ cmd, @errorName(e) }) catch "failed";
+                    self.failData(job.id, cmd, em, status) catch {};
+                }
+                return;
+            };
+            self.okData(job.id, cmd, status) catch {};
+            return;
+        }
         if (steering) {
             self.session.queueSteering(text);
         } else {
             self.session.queueFollowUp(text);
         }
-        self.ok(job.id, if (steering) "steer" else "follow_up") catch {};
+        self.ok(job.id, cmd) catch {};
     }
 
     fn cmdNewSession(self: *Rpc, job: *const Job) !void {
@@ -1848,6 +2012,730 @@ pub const Rpc = struct {
         try o.appendSlice(tj);
         try o.append('}');
         self.okData(job.id, "set_theme", o.items) catch {};
+    }
+
+    /// get_settings: one aggregate read for the web settings page (the zcode
+    /// settings screen). Everything the page needs in a single round-trip:
+    /// the live settings snapshot (global + project overlay), the custom
+    /// provider/model store (apiKey MASKED — the full key never leaves the
+    /// process), MCP servers, memory files, discovered skills, and version
+    /// info. Read-only: it bypasses the job queue (isReadOnlyCommand) so it
+    /// answers while a turn is streaming.
+    fn cmdGetSettings(self: *Rpc, job: *const Job) !void {
+        var o = std.array_list.Managed(u8).init(self.alloc);
+        defer o.deinit();
+        try o.appendSlice("{");
+
+        // ---- version / paths ------------------------------------------
+        try o.appendSlice("\"version\":");
+        try escape(&o, gui_server.build_version);
+        try o.appendSlice(",\"agentDir\":");
+        try escape(&o, self.cfg.base_dir);
+        try o.appendSlice(",\"projectCwd\":");
+        try escape(&o, self.cwd_abs);
+        try o.appendSlice(",\"projectTrusted\":");
+        try o.print("{s}", .{if (self.project_trusted) "true" else "false"});
+
+        // ---- live settings snapshot (global + project overlay) ---------
+        const c = self.cfg;
+        try o.appendSlice(",\"settings\":{");
+        try o.appendSlice("\"theme\":");
+        if (c.theme_name) |t| escape(&o, t) catch try o.appendSlice("null") else try o.appendSlice("null");
+        try o.appendSlice(",\"defaultProvider\":");
+        if (c.default_provider) |p| escape(&o, p) catch try o.appendSlice("null") else try o.appendSlice("null");
+        try o.appendSlice(",\"defaultModel\":");
+        if (c.default_model) |m| escape(&o, m) catch try o.appendSlice("null") else try o.appendSlice("null");
+        try o.appendSlice(",\"defaultThinkingLevel\":");
+        if (c.default_thinking_level) |l| escape(&o, l.name()) catch try o.appendSlice("null") else try o.appendSlice("null");
+        try o.print(",\"autoCompaction\":{s},\"compactionReserveTokens\":{d},\"compactionKeepRecentTokens\":{d}", .{
+            if (c.compaction.enabled) "true" else "false",
+            c.compaction.reserve_tokens,
+            c.compaction.keep_recent_tokens,
+        });
+        try o.print(",\"showImages\":{s},\"contextFiles\":{s},\"memoryEnabled\":{s},\"memoryUseGlobal\":{s},\"memoryUseProject\":{s}", .{
+            if (c.show_images) "true" else "false",
+            if (c.context_files_enabled) "true" else "false",
+            if (c.memory_enabled) "true" else "false",
+            if (c.memory_use_global) "true" else "false",
+            if (c.memory_use_project) "true" else "false",
+        });
+        try o.print(",\"mcpUseGlobal\":{s},\"permissionMode\":\"{s}\",\"webSearchEnabled\":{s},\"webSearchProvider\":\"{s}\",\"enableSkillCommands\":{s}", .{
+            if (c.mcp_use_global) "true" else "false",
+            c.permission_mode.name(),
+            if (c.web_search_enabled) "true" else "false",
+            c.web_search_provider.name(),
+            if (c.skill_commands) "true" else "false",
+        });
+        try o.print(",\"steeringModeAll\":{s},\"followUpModeAll\":{s}", .{
+            if (c.steering_mode_all) "true" else "false",
+            if (c.follow_up_mode_all) "true" else "false",
+        });
+        // defaultTools: null = unset (all tools on).
+        try o.appendSlice(",\"defaultTools\":");
+        if (c.default_tools) |tools| {
+            try o.append('[');
+            for (tools, 0..) |t, i| {
+                if (i > 0) try o.append(',');
+                try escape(&o, t);
+            }
+            try o.append(']');
+        } else try o.appendSlice("null");
+        try o.append('}');
+
+        // ---- custom providers (models.json), apiKey masked -------------
+        try o.appendSlice(",\"providers\":[");
+        if (readAgentFile(self.alloc, self.io, self.cfg.base_dir, "models.json")) |data| {
+            const parsed = std.json.parseFromSlice(std.json.Value, self.alloc, data, .{}) catch null;
+            if (parsed) |*p| {
+                defer p.deinit();
+                if (p.value == .object) {
+                    const root = p.value.object;
+                    if (root.get("providers")) |pv| {
+                        if (pv == .object) {
+                            const providers = pv.object;
+                            var it = providers.iterator();
+                            var first = true;
+                            while (it.next()) |e| {
+                                const prov = switch (e.value_ptr.*) {
+                                    .object => |o2| o2,
+                                    else => continue,
+                                };
+                                if (!first) try o.append(',');
+                                first = false;
+                                try o.append('{');
+                                try o.appendSlice("\"id\":");
+                                try escape(&o, e.key_ptr.*);
+                                try o.appendSlice(",\"name\":");
+                                jsonStrOrEmpty(&o, prov, "name") catch try o.appendSlice("\"\"");
+                                try o.appendSlice(",\"baseUrl\":");
+                                jsonStrOrEmpty(&o, prov, "baseUrl") catch try o.appendSlice("\"\"");
+                                try o.appendSlice(",\"api\":");
+                                jsonStrOrEmpty(&o, prov, "api") catch try o.appendSlice("\"\"");
+                                try o.appendSlice(",\"hasApiKey\":");
+                                const has_key = (prov.get("apiKey") != null);
+                                try o.print("{s}", .{if (has_key) "true" else "false"});
+                                try o.appendSlice(",\"apiKeyTail\":");
+                                jsonApiKeyTail(&o, prov) catch try o.appendSlice("\"\"");
+                                if (prov.get("authHeader")) |ah| {
+                                    try o.appendSlice(",\"authHeader\":");
+                                    try o.print("{s}", .{if (ah != .bool or ah.bool) "true" else "false"});
+                                }
+                                try o.appendSlice(",\"models\":[");
+                                if (prov.get("models")) |mv| {
+                                    if (mv == .array) {
+                                        for (mv.array.items, 0..) |me, mi| {
+                                            const m = switch (me) {
+                                                .object => |o2| o2,
+                                                else => continue,
+                                            };
+                                            if (mi > 0) try o.append(',');
+                                            try o.append('{');
+                                            try o.appendSlice("\"id\":");
+                                            jsonStrOrEmpty(&o, m, "id") catch try o.appendSlice("\"\"");
+                                            try o.appendSlice(",\"name\":");
+                                            jsonStrOrEmpty(&o, m, "name") catch try o.appendSlice("\"\"");
+                                            try o.appendSlice(",\"contextWindow\":");
+                                            jsonIntOr(&o, m, "contextWindow", 0) catch {};
+                                            try o.appendSlice(",\"maxTokens\":");
+                                            jsonIntOr(&o, m, "maxTokens", 0) catch {};
+                                            try o.appendSlice(",\"reasoning\":");
+                                            const rz = m.get("reasoning");
+                                            try o.print("{s}", .{if (rz != null and rz.?.bool) "true" else "false"});
+                                            try o.appendSlice(",\"input\":[");
+                                            if (m.get("input")) |iv| {
+                                                if (iv == .array) {
+                                                    for (iv.array.items, 0..) |ie, ii| {
+                                                        if (ie == .string) {
+                                                            if (ii > 0) try o.append(',');
+                                                            try escape(&o, ie.string);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            try o.appendSlice("]}");
+                                        }
+                                    }
+                                }
+                                try o.appendSlice("]}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        try o.append(']');
+
+        // ---- MCP servers (user + project merged) ------------------------
+        try o.appendSlice(",\"mcp\":[");
+        const user_mcp = std.fmt.allocPrint(self.alloc, "{s}/mcp.json", .{self.cfg.base_dir}) catch null;
+        const proj_mcp = std.fmt.allocPrint(self.alloc, "{s}/.ycode/mcp.json", .{self.cwd_abs}) catch null;
+        if (user_mcp) |up| {
+            defer self.alloc.free(up);
+            if (proj_mcp) |pp| {
+                defer self.alloc.free(pp);
+                if (mcp.loadConfig(self.alloc, self.io, up, pp) catch null) |servers| {
+                    defer mcp.freeConfigs(self.alloc, servers);
+                    for (servers, 0..) |s, i| {
+                        if (i > 0) try o.append(',');
+                        jsonMcpServer(&o, s) catch {};
+                    }
+                }
+            }
+        }
+        try o.append(']');
+
+        // ---- memory (global + project MEMORY.md, raw text) --------------
+        try o.appendSlice(",\"memory\":{");
+        const gmem = std.fmt.allocPrint(self.alloc, "{s}/memory/MEMORY.md", .{self.cfg.base_dir}) catch null;
+        if (gmem) |gp| {
+            defer self.alloc.free(gp);
+            const data = std.Io.Dir.cwd().readFileAlloc(self.io, gp, self.alloc, .limited(1 << 16)) catch null;
+            if (data) |d| {
+                try o.appendSlice("\"global\":");
+                escape(&o, d) catch {};
+                self.alloc.free(d);
+            } else try o.appendSlice("\"global\":\"\"");
+        } else try o.appendSlice("\"global\":\"\"");
+        const pmem = std.fmt.allocPrint(self.alloc, "{s}/.ycode/memory/MEMORY.md", .{self.cwd_abs}) catch null;
+        if (pmem) |mp| {
+            defer self.alloc.free(mp);
+            const data = std.Io.Dir.cwd().readFileAlloc(self.io, mp, self.alloc, .limited(1 << 16)) catch null;
+            if (data) |d| {
+                try o.appendSlice(",\"project\":");
+                escape(&o, d) catch {};
+                self.alloc.free(d);
+            } else try o.appendSlice(",\"project\":\"\"");
+        } else try o.appendSlice(",\"project\":\"\"");
+        try o.append('}');
+
+        // ---- skills (discovered, same gate as the prompt) ---------------
+        try o.appendSlice(",\"skills\":[");
+        var disc = skills.discover(self.alloc, self.io, self.cfg.base_dir, self.cwd_abs, self.home_dir, self.project_trusted) catch null;
+        if (disc) |*d| {
+            defer d.deinit(self.alloc);
+            for (d.skills, 0..) |sk, i| {
+                if (i > 0) try o.append(',');
+                jsonSkill(&o, sk) catch {};
+            }
+        }
+        try o.append(']');
+
+        try o.append('}');
+        self.okData(job.id, "get_settings", o.items) catch {};
+    }
+
+/// JSON string field of a provider/model object (or "" when absent).
+fn jsonStrOrEmpty(o: *std.array_list.Managed(u8), obj: std.json.ObjectMap, key: []const u8) !void {
+        if (obj.get(key)) |v| {
+            if (v == .string) return escape(o, v.string);
+        }
+        try o.appendSlice("\"\"");
+    }
+
+/// JSON integer field (or a fallback).
+fn jsonIntOr(o: *std.array_list.Managed(u8), obj: std.json.ObjectMap, key: []const u8, fallback: u64) !void {
+        if (obj.get(key)) |v| {
+            if (v == .integer) return o.print("{d}", .{v.integer});
+        }
+        try o.print("{d}", .{fallback});
+    }
+
+    /// The apiKey field, masked: only "••••" + last 4 (enough to tell two
+    /// keys apart, useless to an attacker). The full key never crosses the
+    /// wire — the settings page edits it via a typed-in replacement.
+fn jsonApiKeyTail(o: *std.array_list.Managed(u8), prov: std.json.ObjectMap) !void {
+        const k = (prov.get("apiKey")) orelse {
+            try o.appendSlice("\"\"");
+            return;
+        };
+        const s = k.string;
+        if (s.len <= 4) {
+            try o.appendSlice("\"••••\"");
+        } else {
+            try o.appendSlice("\"••••");
+            try o.appendSlice(s[s.len - 4 ..]);
+            try o.append('"');
+        }
+    }
+
+fn jsonMcpServer(o: *std.array_list.Managed(u8), s: mcp.ServerConfig) !void {
+        try o.append('{');
+        try o.appendSlice("\"name\":");
+        try escape(o, s.name);
+        try o.appendSlice(",\"kind\":\"");
+        try o.appendSlice(@tagName(s.kind));
+        try o.append('"');
+        if (s.command) |cmd| {
+            try o.appendSlice(",\"command\":");
+            try escape(o, cmd);
+        }
+        if (s.args.len > 0) {
+            try o.appendSlice(",\"args\":[");
+            for (s.args, 0..) |a, i| {
+                if (i > 0) try o.append(',');
+                try escape(o, a);
+            }
+            try o.append(']');
+        }
+        if (s.url) |u| {
+            try o.appendSlice(",\"url\":");
+            try escape(o, u);
+        }
+        if (s.env.len > 0) {
+            try o.appendSlice(",\"env\":{");
+            for (s.env, 0..) |e, i| {
+                if (i > 0) try o.append(',');
+                try o.appendSlice("\"");
+                try escape(o, e.key);
+                try o.appendSlice("\":\"");
+                try escape(o, e.value);
+                try o.append('"');
+            }
+            try o.append('}');
+        }
+        try o.print(",\"enabled\":{s},\"source\":", .{if (s.enabled) "true" else "false"});
+        // escape() emits the value WITH its own quotes.
+        try escape(o, s.source);
+        try o.appendSlice(",\"exposure\":");
+        if (s.exposure) |ex| escape(o, ex) catch try o.appendSlice("null") else try o.appendSlice("null");
+        try o.append('}');
+    }
+
+fn jsonSkill(o: *std.array_list.Managed(u8), sk: skills.Skill) !void {
+        try o.append('{');
+        try o.appendSlice("\"name\":");
+        try escape(o, sk.name);
+        try o.appendSlice(",\"description\":");
+        try escape(o, sk.description);
+        try o.appendSlice(",\"path\":");
+        try escape(o, sk.file_path);
+        try o.append('}');
+    }
+
+    /// set_setting: write ONE settings.json key (global or project scope),
+    /// then apply it to the live config. The value arrives as raw JSON
+    /// (job.json_value) and is re-serialized verbatim, so nested objects
+    /// (webSearch, compaction, …) keep their exact shape and unknown
+    /// sub-fields survive. Whitelisted: the web settings page may only touch
+    /// keys the backend understands — an unknown key is rejected rather than
+    /// silently persisted into a file the loader ignores.
+    fn cmdSetSetting(self: *Rpc, job: *const Job) !void {
+        const key = job.name orelse {
+            self.fail(job.id, "set_setting", "missing \"key\"") catch {};
+            return;
+        };
+        const value = job.json_value orelse {
+            self.fail(job.id, "set_setting", "missing \"value\"") catch {};
+            return;
+        };
+        const project = std.mem.eql(u8, job.mode orelse "global", "project");
+        if (!settingKeyAllowed(key, project)) {
+            var eb: [128]u8 = undefined;
+            const em = std.fmt.bufPrint(&eb, "setting not editable from the web: {s}", .{key}) catch "not editable";
+            self.fail(job.id, "set_setting", em) catch {};
+            return;
+        }
+        // Read-modify-write the target file (persistSettings style: parse the
+        // whole object in one arena, put the key, stringify, write back).
+        const path = if (project)
+            std.fmt.allocPrint(self.alloc, "{s}/.ycode/settings.json", .{self.cwd_abs}) catch return
+        else
+            std.fmt.allocPrint(self.alloc, "{s}/settings.json", .{self.cfg.base_dir}) catch return;
+        defer self.alloc.free(path);
+
+        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const buf = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.alloc, .limited(1 << 20)) catch null;
+        defer if (buf) |b| self.alloc.free(b);
+        var root: std.json.Value = if (buf) |b| blk: {
+            const parsed = std.json.parseFromSlice(std.json.Value, arena, b, .{}) catch break :blk .{ .object = std.json.ObjectMap.empty };
+            break :blk parsed.value;
+        } else .{ .object = std.json.ObjectMap.empty };
+        if (root != .object) root = .{ .object = std.json.ObjectMap.empty };
+        // Parse the incoming JSON text into the arena (string contents are
+        // copied in, so it outlives the request allocator).
+        const reparsed = std.json.parseFromSlice(std.json.Value, arena, value, .{}) catch {
+            self.fail(job.id, "set_setting", "value is not valid JSON") catch {};
+            return;
+        };
+        // Put into the root object (arena-owned map).
+        root.object.put(arena, key, reparsed.value) catch {
+            self.fail(job.id, "set_setting", "failed to write settings") catch {};
+            return;
+        };
+        // Stringify + write back (persistProjectSettings style: the .ycode
+        // dir is created when missing).
+        const out = std.json.Stringify.valueAlloc(arena, root, .{ .whitespace = .indent_2 }) catch {
+            self.fail(job.id, "set_setting", "failed to write settings") catch {};
+            return;
+        };
+        defer arena.free(out);
+        if (project) {
+            const dir_path = std.fmt.allocPrint(self.alloc, "{s}/.ycode", .{self.cwd_abs}) catch return;
+            defer self.alloc.free(dir_path);
+            std.Io.Dir.cwd().createDirPath(self.io, dir_path) catch {};
+        }
+        std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = path, .data = out }) catch {
+            self.fail(job.id, "set_setting", "write failed") catch {};
+            return;
+        };
+        // Apply to the live config so the change takes effect NOW (the TUI's
+        // /reload does the same). Global scope re-reads globals + the project
+        // overlay; project scope re-applies just the overlay.
+        if (project) {
+            self.cfg.loadProjectSettings(self.alloc, self.io, self.cwd_abs) catch {};
+        } else {
+            self.cfg.reloadSettings(self.alloc, self.io, self.cwd_abs, self.project_trusted) catch {};
+        }
+        self.ok(job.id, "set_setting") catch {};
+    }
+
+    /// set_provider: add / update / remove a custom provider in
+    /// ~/.ycode/models.json, then hot-reload the model list so a newly added
+    /// provider/model is selectable immediately (pi modelRuntime.refresh).
+    /// Payload (job.json_value): {"action":"add|update|remove",
+    /// "id":"...", "provider":{...}}. The full apiKey may be sent (it is
+    /// persisted to models.json); the response never echoes it back — the
+    /// settings page re-reads via get_settings (masked).
+    ///
+    /// session.model safety: reloadModels frees + rebuilds cfg.models, which
+    /// invalidates the session's *const Model pointer. We capture the current
+    /// provider/model names BEFORE the reload and re-point the session at the
+    /// matching entry AFTER it (swapModel re-resolves the provider). This
+    /// command runs on the job queue (not the read-only bypass), so it is
+    /// serialized against any running turn.
+    fn cmdSetProvider(self: *Rpc, job: *const Job) !void {
+        const payload = job.json_value orelse return self.fail(job.id, "set_provider", "missing payload");
+        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const parsed = std.json.parseFromSlice(std.json.Value, arena, payload, .{}) catch return self.fail(job.id, "set_provider", "payload is not valid JSON");
+        const root = switch (parsed.value) {
+            .object => |o| o,
+            else => return self.fail(job.id, "set_provider", "payload must be an object"),
+        };
+        const action = root.get("action") orelse return self.fail(job.id, "set_provider", "missing action");
+        const action_s = switch (action) {
+            .string => |s| s,
+            else => return self.fail(job.id, "set_provider", "action must be a string"),
+        };
+        // The provider id is carried as "providerId" (NOT "id"): the RPC
+        // envelope already has a top-level "id" (the response correlation id),
+        // and the dynamic JSON parser rejects duplicate keys (DuplicateField),
+        // which would drop the whole command. "id" is accepted as a fallback
+        // for hand-written payloads, but the web client always sends providerId.
+        const id = root.get("providerId") orelse root.get("id") orelse return self.fail(job.id, "set_provider", "missing providerId");
+        const id_s = switch (id) {
+            .string => |s| s,
+            else => return self.fail(job.id, "set_provider", "id must be a string"),
+        };
+
+        // Read-modify-write models.json in the arena.
+        const path = std.fmt.allocPrint(self.alloc, "{s}/models.json", .{self.cfg.base_dir}) catch return;
+        defer self.alloc.free(path);
+        const buf = std.Io.Dir.cwd().readFileAlloc(self.io, path, self.alloc, .limited(1 << 20)) catch null;
+        defer if (buf) |b| self.alloc.free(b);
+        var root_obj: std.json.Value = if (buf) |b| blk: {
+            const p = std.json.parseFromSlice(std.json.Value, arena, b, .{}) catch break :blk .{ .object = std.json.ObjectMap.empty };
+            break :blk p.value;
+        } else .{ .object = std.json.ObjectMap.empty };
+        if (root_obj != .object) root_obj = .{ .object = std.json.ObjectMap.empty };
+        // The dynamic ObjectMap is read-only through .get, so build a FRESH
+        // providers map (copying the old entries minus the removed one, plus
+        // the new/updated one) and put it back on the top-level object — the
+        // only map we mutate in place is root_obj.object (a `var`).
+        const old_provs = root_obj.object.get("providers");
+        var new_provs = std.json.ObjectMap.empty;
+        if (old_provs) |op| {
+            if (op == .object) {
+                var it = op.object.iterator();
+                while (it.next()) |e| {
+                    if (std.mem.eql(u8, e.key_ptr.*, id_s) and std.mem.eql(u8, action_s, "remove")) continue;
+                    new_provs.put(arena, e.key_ptr.*, e.value_ptr.*) catch return self.fail(job.id, "set_provider", "write failed");
+                }
+            }
+        }
+        if (!std.mem.eql(u8, action_s, "remove")) {
+            const incoming = root.get("provider");
+            const iv: std.json.Value = incoming orelse blk: {
+                if (std.mem.eql(u8, action_s, "add")) break :blk .{ .object = std.json.ObjectMap.empty };
+                return self.fail(job.id, "set_provider", "missing provider object");
+            };
+            if (iv != .object) return self.fail(job.id, "set_provider", "provider must be an object");
+            // add: use the incoming object as-is. update: shallow-merge the
+            // incoming fields ON TOP of the existing entry, so an omitted
+            // apiKey keeps the persisted value while the sent fields (name /
+            // baseUrl / api / models / …) overwrite. The frontend sends the
+            // full model list, so "models" is always replaced wholesale.
+            const entry: std.json.Value = if (std.mem.eql(u8, action_s, "add")) iv else blk: {
+                const existing = new_provs.get(id_s);
+                var merged = std.json.ObjectMap.empty;
+                if (existing) |ex| {
+                    if (ex == .object) {
+                        var eit = ex.object.iterator();
+                        while (eit.next()) |ee| {
+                            merged.put(arena, ee.key_ptr.*, ee.value_ptr.*) catch return self.fail(job.id, "set_provider", "write failed");
+                        }
+                    }
+                }
+                var iit = iv.object.iterator();
+                while (iit.next()) |ie| {
+                    merged.put(arena, ie.key_ptr.*, ie.value_ptr.*) catch return self.fail(job.id, "set_provider", "write failed");
+                }
+                break :blk .{ .object = merged };
+            };
+            new_provs.put(arena, id_s, entry) catch return self.fail(job.id, "set_provider", "write failed");
+        }
+        root_obj.object.put(arena, "providers", .{ .object = new_provs }) catch return self.fail(job.id, "set_provider", "write failed");
+        // Re-stamp the id inside the entry (the provider object has no id of
+        // its own — the map key IS the provider id; keep the file canonical).
+        const out = std.json.Stringify.valueAlloc(arena, root_obj, .{ .whitespace = .indent_2 }) catch return self.fail(job.id, "set_provider", "write failed");
+        defer arena.free(out);
+        try writeAgentFile(self.io, self.cfg.base_dir, "models.json", out);
+
+        // Capture the session's current model identity BEFORE the reload
+        // (reloadModels frees the Model structs; the names are stable strings
+        // we can re-match against the rebuilt list).
+        const snap = self.session.modelSnapshot();
+        const cur_prov = self.alloc.dupe(u8, snap.model.provider) catch return;
+        defer self.alloc.free(cur_prov);
+        const cur_model = self.alloc.dupe(u8, snap.model.id) catch return;
+        defer self.alloc.free(cur_model);
+
+        // Hot-reload the model list from disk.
+        _ = try self.cfg.reloadModels(self.alloc, self.io);
+
+        // Re-point the session at the rebuilt entry for its current model. The
+        // reload freed the old Model structs, so session.model is now dangling;
+        // swapModel re-resolves the provider from the FRESH Model and re-points
+        // session.model at a valid entry. If the remove deleted the active
+        // model, fall back to the first available one.
+        const ref = std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ cur_prov, cur_model }) catch return;
+        defer self.alloc.free(ref);
+        const rebuilt = self.cfg.findModel(ref) orelse blk: {
+            const models = self.cfg.models.items;
+            if (models.len == 0) {
+                // No models at all: the session's provider still works for the
+                // in-memory model, but we can't re-point (nothing to point at).
+                // Best-effort: leave it; the next explicit /model fixes it.
+                self.ok(job.id, "set_provider") catch {};
+                return;
+            }
+            break :blk &models[0];
+        };
+        // applyModelSwap emits its own response (provider/modelId), so don't
+        // double-respond here.
+        _ = self.applyModelSwap(job.id, "set_provider", rebuilt, rebuilt.provider, rebuilt.id);
+    }
+
+    /// set_mcp: add / remove an MCP server in mcp.json (global ~/.ycode/mcp.json
+    /// or project <cwd>/.ycode/mcp.json). Payload (job.json_value):
+    /// {"action":"add|remove", "name":"...", "scope":"global|project",
+    /// "server":{...}}. The server object is written verbatim (mcp.addServer
+    /// owns the file format). Hot reconnect runs only when an MCP Manager is
+    /// live (the TUI); the GUI never connects MCP, so there the write is
+    /// purely persistent and get_settings re-reads the new list.
+    fn cmdSetMcp(self: *Rpc, job: *const Job) !void {
+        const payload = job.json_value orelse return self.fail(job.id, "set_mcp", "missing payload");
+        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const parsed = std.json.parseFromSlice(std.json.Value, arena, payload, .{}) catch return self.fail(job.id, "set_mcp", "payload is not valid JSON");
+        const root = switch (parsed.value) {
+            .object => |o| o,
+            else => return self.fail(job.id, "set_mcp", "payload must be an object"),
+        };
+        const action_s = switch (root.get("action") orelse return self.fail(job.id, "set_mcp", "missing action")) {
+            .string => |s| s,
+            else => return self.fail(job.id, "set_mcp", "action must be a string"),
+        };
+        const name_s = switch (root.get("name") orelse return self.fail(job.id, "set_mcp", "missing name")) {
+            .string => |s| s,
+            else => return self.fail(job.id, "set_mcp", "name must be a string"),
+        };
+        const project = blk: {
+            const sc = root.get("scope");
+            if (sc) |s| {
+                if (s == .string and std.mem.eql(u8, s.string, "project")) break :blk true;
+            }
+            break :blk false;
+        };
+        const path = if (project)
+            std.fmt.allocPrint(self.alloc, "{s}/.ycode/mcp.json", .{self.cwd_abs}) catch return
+        else
+            std.fmt.allocPrint(self.alloc, "{s}/mcp.json", .{self.cfg.base_dir}) catch return;
+        defer self.alloc.free(path);
+
+        if (std.mem.eql(u8, action_s, "remove")) {
+            _ = mcp.removeServer(self.alloc, self.io, path, name_s) catch return self.fail(job.id, "set_mcp", "remove failed");
+        } else {
+            const server = root.get("server") orelse return self.fail(job.id, "set_mcp", "missing server object");
+            if (server != .object) return self.fail(job.id, "set_mcp", "server must be an object");
+            const entry_json = std.json.Stringify.valueAlloc(arena, server, .{ .whitespace = .minified }) catch return self.fail(job.id, "set_mcp", "serialize failed");
+            defer arena.free(entry_json);
+            _ = mcp.addServer(self.alloc, self.io, path, name_s, entry_json) catch return self.fail(job.id, "set_mcp", "add failed");
+        }
+        // Hot reconnect: only meaningful when an MCP Manager is live (the TUI
+        // connects MCP at startup; the GUI does not, so this is a no-op there).
+        if (mcp.Manager.getGlobal()) |mgr| {
+            const user_mcp = std.fmt.allocPrint(self.alloc, "{s}/mcp.json", .{self.cfg.base_dir}) catch return;
+            defer self.alloc.free(user_mcp);
+            const proj_mcp = std.fmt.allocPrint(self.alloc, "{s}/.ycode/mcp.json", .{self.cwd_abs}) catch return;
+            defer self.alloc.free(proj_mcp);
+            const cfgs = mcp.loadConfig(self.alloc, self.io, user_mcp, proj_mcp) catch null;
+            if (cfgs) |cs| {
+                defer mcp.freeConfigs(self.alloc, cs);
+                mgr.rememberConfigs(cs);
+                for (cs) |c| {
+                    _ = mgr.reconnectServer(c.name);
+                    if (c.enabled) {
+                        const srv = mgr.findByName(c.name) orelse continue;
+                        _ = srv.registerToolsInto(self.session.registry);
+                    }
+                }
+            }
+        }
+        self.ok(job.id, "set_mcp") catch {};
+    }
+
+    /// Web memory editor (batch 3): write / forget / done on MEMORY.md,
+    /// SCRATCHPAD.md, or the daily log — the SAME memory.zig paths the TUI
+    /// `memory` tool uses, so a web edit is immediately visible to the TUI and
+    /// vice versa. Payload (job.json_value): {"action":"write|forget|done",
+    /// "scope":"global|project", "target":"long_term|daily|scratchpad",
+    /// "text":…|"needle":…|"index":…}. Scope resolution mirrors the tool:
+    /// project only when a trusted project dir exists, else global.
+    /// Optional string field with a default (the dynamic Value's .get returns
+    /// a *const pointer, which cannot be orelse'd against a literal).
+    fn memStr(root: std.json.ObjectMap, key: []const u8, def: []const u8) []const u8 {
+        if (root.get(key)) |v| {
+            if (v == .string) return v.string;
+        }
+        return def;
+    }
+
+    fn cmdSetMemory(self: *Rpc, job: *const Job) !void {
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const arena_alloc = arena.allocator();
+        const payload = job.json_value orelse return self.fail(job.id, "set_memory", "missing payload") catch {};
+        const parsed = std.json.parseFromSlice(std.json.Value, arena_alloc, payload, .{}) catch return self.fail(job.id, "set_memory", "bad payload");
+        const root = switch (parsed.value) {
+            .object => |o| o,
+            else => return self.fail(job.id, "set_memory", "payload must be an object"),
+        };
+        const action_s = switch (root.get("action") orelse return self.fail(job.id, "set_memory", "missing action")) {
+            .string => |s| s,
+            else => return self.fail(job.id, "set_memory", "action must be a string"),
+        };
+        const scope_s = memStr(root, "scope", "global");
+        // Resolve the target Paths. Global = <base_dir>/memory. Project =
+        // <cwd>/.ycode/memory (only when the project is trusted; Paths.init
+        // appends "memory" to the agent-dir-style root it is given).
+        var paths: memory.Paths = undefined;
+        var project_dir: ?[]u8 = null;
+        if (std.ascii.eqlIgnoreCase(scope_s, "project")) {
+            if (self.project_trusted) {
+                project_dir = try std.fmt.allocPrint(self.alloc, "{s}/.ycode", .{self.cwd_abs});
+                defer self.alloc.free(project_dir.?);
+                paths = try memory.Paths.init(self.alloc, project_dir.?);
+            } else {
+                return self.fail(job.id, "set_memory", "project memory unavailable (not trusted)");
+            }
+        } else {
+            paths = try memory.Paths.init(self.alloc, self.cfg.base_dir);
+        }
+        defer paths.deinit();
+        memory.ensureDirs(self.io, &paths);
+
+        if (std.ascii.eqlIgnoreCase(action_s, "write")) {
+            const text = switch (root.get("text") orelse return self.fail(job.id, "set_memory", "write needs text")) {
+                .string => |s| s,
+                else => return self.fail(job.id, "set_memory", "text must be a string"),
+            };
+            const target_s = memStr(root, "target", "long_term");
+            const target = memory.parseTarget(target_s) orelse return self.fail(job.id, "set_memory", "target must be long_term|daily|scratchpad");
+            const day = memory.today(self.alloc, self.io) orelse return self.fail(job.id, "set_memory", "no clock");
+            defer self.alloc.free(day);
+            const ns = std.Io.Timestamp.now(self.io, .real).nanoseconds;
+            const secs = @divTrunc(ns, std.time.ns_per_s);
+            const es = std.time.epoch.EpochSeconds{ .secs = @intCast(@max(0, secs)) };
+            const d = es.getDaySeconds();
+            const stamp = try std.fmt.allocPrint(self.alloc, "{s} {d:0>2}:{d:0>2}:{d:0>2}", .{ day, d.getHoursIntoDay(), d.getMinutesIntoHour(), d.getSecondsIntoMinute() });
+            defer self.alloc.free(stamp);
+            try memory.writeEntry(self.io, &paths, target, text, stamp);
+            self.ok(job.id, "set_memory") catch {};
+            return;
+        }
+        if (std.ascii.eqlIgnoreCase(action_s, "forget")) {
+            const needle = switch (root.get("needle") orelse return self.fail(job.id, "set_memory", "forget needs needle")) {
+                .string => |s| s,
+                else => return self.fail(job.id, "set_memory", "needle must be a string"),
+            };
+            const target_s = memStr(root, "target", "long_term");
+            const target = memory.parseTarget(target_s) orelse return self.fail(job.id, "set_memory", "target must be long_term|daily|scratchpad");
+            const removed = try memory.forgetLines(self.alloc, self.io, &paths, target, needle);
+            defer self.alloc.free(removed);
+            self.okData(job.id, "set_memory", try std.fmt.allocPrint(self.alloc, "{{\"removed\":{d}}}", .{std.mem.count(u8, removed, "\n")})) catch {};
+            return;
+        }
+        if (std.ascii.eqlIgnoreCase(action_s, "done")) {
+            const index = switch (root.get("index") orelse return self.fail(job.id, "set_memory", "done needs index")) {
+                .integer => |n| if (n >= 0) @as(usize, @intCast(n)) else return self.fail(job.id, "set_memory", "index must be >= 0"),
+                else => return self.fail(job.id, "set_memory", "index must be an integer"),
+            };
+            _ = try memory.scratchpadDone(self.io, &paths, index);
+            self.ok(job.id, "set_memory") catch {};
+            return;
+        }
+        return self.fail(job.id, "set_memory", "action must be write|forget|done");
+    }
+
+    /// Which settings.json keys the web settings page may write. Global scope
+    /// is the full loader-known set; project scope is the subset the project
+    /// overlay understands (loadProjectSettings).
+    fn settingKeyAllowed(key: []const u8, project: bool) bool {
+        const global_keys = [_][]const u8{
+            "defaultProvider", "defaultModel", "defaultThinkingLevel", "theme",
+            "compaction", "retry", "steeringMode", "followUpMode", "showImages",
+            "imageWidthCells", "contextFiles", "memory", "mcp", "permission",
+            "permissionMode", "webSearch", "defaultTools", "enabledModels",
+            "commandTools", "env", "hideThinkingBlock", "toolOutputsExpanded",
+            "enableSkillCommands", "editorPaddingX", "outputPad",
+            "autocompleteMaxVisible", "clearOnShrink", "showTerminalProgress",
+            "quietStartup", "doubleEscapeAction", "treeFilterMode",
+            "httpIdleTimeoutMs", "fullscreenCopyOnSelect", "fullscreenExitOutput",
+            "fullscreenScrollbar", "fullscreenWheelScrollLines", "tuiMode",
+            "defaultProjectTrust", "cacheWarming", "markdown", "collapseChangelog",
+            "images", "showHardwareCursor", "warnings", "notices", "transport",
+            "sessionShareDestination",
+        };
+        const project_keys = [_][]const u8{
+            "memory", "mcp", "contextFiles", "permission", "permissionMode",
+            "commandTools", "env", "defaultProvider", "defaultModel",
+        };
+        const keys: []const []const u8 = if (project) &project_keys else &global_keys;
+        for (keys) |k| {
+            if (std.mem.eql(u8, k, key)) return true;
+        }
+        return false;
+    }
+
+/// Write a config file under the agent dir, creating the dir if missing.
+fn writeAgentFile(io: std.Io, base_dir: []const u8, name: []const u8, data: []const u8) !void {
+    std.Io.Dir.cwd().createDirPath(io, base_dir) catch {};
+    const path = std.fmt.allocPrint(std.heap.page_allocator, "{s}/{s}", .{ base_dir, name }) catch return error.OutOfMemory;
+    defer std.heap.page_allocator.free(path);
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data }) catch return error.WriteFailed;
+}
+
+/// Read a small file from the agent dir (models.json etc.). Caller owns
+/// the returned slice.
+fn readAgentFile(alloc: std.mem.Allocator, io: std.Io, base_dir: []const u8, name: []const u8) ?[]const u8 {
+        const path = std.fmt.allocPrint(alloc, "{s}/{s}", .{ base_dir, name }) catch return null;
+        defer alloc.free(path);
+        return std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 20)) catch null;
     }
 
     /// Read the "theme" key of `~/.ycode/settings.json` (owned dupe), or
@@ -2239,7 +3127,14 @@ pub const Rpc = struct {
     }
 
     fn cmdCompact(self: *Rpc, job: *const Job) !void {
-        const custom = job.text; // customInstructions
+        // Shared with the /compact prompt intercept (cmdPrompt): the web
+        // palette is the only entry point now (the toolbar button is gone),
+        // so both must answer with the SAME shape — the client dispatches
+        // on the command name, not the entry point.
+        self.compactImpl(job, job.text) catch {};
+    }
+
+    fn compactImpl(self: *Rpc, job: *const Job, custom: ?[]const u8) !void {
         const info = self.session.runCompaction(custom) catch {
             // pi/TUI show the provider's concrete error (HTTP status + body,
             // e.g. a 429 quota message with its reset time); a bare
@@ -3040,7 +3935,7 @@ pub const Rpc = struct {
         // equivalent: the built-in slash command set (no extension system).
         const builtins = [_][]const u8{
             "model", "thinking", "settings", "session", "name", "tree", "fork",
-            "clone", "resume", "new", "compact", "export", "import", "copy",
+            "clone", "resume", "new", "export", "import", "copy",
             "reload", "skill", "mcp", "trust", "login", "logout",
             "scoped-models", "hotkeys", "changelog",
         };
@@ -3060,6 +3955,7 @@ pub const Rpc = struct {
         try o.appendSlice(",{\"name\":\"/plan\",\"desc\":\"Toggle plan mode (read-only exploration)\",\"takesArg\":true}");
         try o.appendSlice(",{\"name\":\"/goal\",\"desc\":\"Set a goal the session keeps working toward (/goal clear to stop)\",\"takesArg\":true}");
         try o.appendSlice(",{\"name\":\"/rewind\",\"desc\":\"List code checkpoints, or /rewind <n> to restore (newest = 1)\",\"takesArg\":true}");
+        try o.appendSlice(",{\"name\":\"/compact\",\"desc\":\"Summarize the conversation into a shorter context (optional instruction after)\",\"takesArg\":true}");
         // Discovered skills as `/skill:<name>` (pi lists skills among the
         // slash commands). The GUI has no slash layer, so this is how the web
         // client learns which skills exist — `prompt` expands `/skill:name`.

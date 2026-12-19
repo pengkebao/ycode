@@ -519,6 +519,8 @@ pub const GoogleProvider = struct {
                     u.reasoning = @max(0, intIn(uo, "thoughtsTokenCount") orelse 0);
                     u.cache_read = @max(0, intIn(uo, "cachedContentTokenCount") orelse 0);
                     u.total = u.input + u.output + u.reasoning;
+                    // promptTokenCount already includes cachedContentTokenCount.
+                    u.context = u.input;
                     session.onStreamEvent(.{ .usage = u });
                 },
                 else => {},

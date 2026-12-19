@@ -458,6 +458,9 @@ pub const ResponsesProvider = struct {
                                         }
                                     }
                                     u.total = u.input + u.output;
+                                    // Responses API input_tokens include the cached
+                                    // portion (input_tokens_details.cached_tokens).
+                                    u.context = u.input;
                                     session.onStreamEvent(.{ .usage = u });
                                 },
                                 else => {},

@@ -1023,7 +1023,15 @@ fn parseChunk(self: *OpenAiProvider, data: []const u8, session: anytype) !void {
 fn parseUsage(o: std.json.ObjectMap) ?msg.Usage {
     var u = msg.Usage{};
     var got = false;
-    if (intIn(o, "prompt_tokens")) |n| { u.input = n; got = true; }
+    if (intIn(o, "prompt_tokens")) |n| {
+        u.input = n;
+        // prompt_tokens ALREADY includes cached_tokens — the context for
+        // this request is exactly this (the web usage bar shows
+        // context/window; adding cache_read on top double-counted the
+        // cached prefix).
+        u.context = n;
+        got = true;
+    }
     if (intIn(o, "completion_tokens")) |n| { u.output = n; got = true; }
     if (intIn(o, "total_tokens")) |n| {
         u.total = n;

@@ -25,6 +25,7 @@ const PRECACHE = [
   '/app.js',
   '/state.js',
   '/render.js',
+  '/settings.js',
   '/markdown.js',
   '/manifest.webmanifest',
   '/icons/192.png',

@@ -40,6 +40,37 @@
 <p class="lede">每个版本的变更摘要。完整提交历史见 <a href="https://github.com/pengkebao/ycode/commits/main">GitHub</a>；本页由仓库根的 CHANGELOG.md 自动生成。</p>
 <p>所有显著变更都会记录在本文件。格式基于 <a href="https://keepachangelog.com/zh-CN/1.1.0/">Keep a Changelog</a>，</p>
 <p>版本号遵循 <a href="https://semver.org/lang/zh-CN/">语义化版本</a>。</p>
+<h2 id="Unreleased">[Unreleased]</h2>
+<h3>新增</h3>
+<ul>
+<li><strong>Web 设置页（⚙，参考 zcode 布局）</strong>：header 新增 ⚙ 按钮，打开全屏设置页（Esc / 返回键退出），左侧分组菜单（基础设置 / Agent 能力 / 项目 / 其他）+ 搜索过滤，右侧九个 section：</li>
+</ul>
+<p>  - <strong>常规</strong>：默认模型/供应商、思考级别、自动压缩、记忆/上下文文件/图片/Web 搜索等开关，即时保存（<code>set_setting</code>，全局/项目两个作用域）。</p>
+<p>  - <strong>外观</strong>：主题网格（内置 + 自定义主题），点击即换。</p>
+<p>  - <strong>模型设置</strong>：供应商双栏编辑器（列表 + 详情），名称/ID/Base URL/API 协议/API Key（掩码 + 👁 显隐，留空保留原值）/模型行（id/名/上下文/上限/推理）增删改；保存后后端热重载 <code>cfg.models</code>，聊天模型下拉即时同步（<code>set_provider</code>）。</p>
+<p>  - <strong>记忆</strong>：全局/项目记忆条目列表（与 TUI 的 memory 工具共享同一批 MEMORY.md 文件，带时间戳），一键添加（长期/今日/待办三目标）与删除（<code>set_memory</code>，复用 memory.zig 的 writeEntry/forgetLines 同路径）；删除后自动清理孤儿时间戳行。</p>
+<p>  - <strong>工具</strong>：权限模式、默认工具列表（留空 = 全部）、commandTools 只读展示。</p>
+<p>  - <strong>MCP 服务器</strong>：全局/项目服务器列表（状态点 + 来源标签 + 删除），底部 stdio 添加表单（<code>set_mcp</code>，TUI 下热重连）。</p>
+<p>  - <strong>技能</strong>：已发现技能只读列表（名称/描述/路径）。</p>
+<p>  - <strong>项目设置</strong>：跟随当前项目 cwd，记忆用全局/用项目、MCP 用全局三个开关，只写 <code>&lt;项目&gt;/.ycode/settings.json</code>，不影响全局。</p>
+<p>  - <strong>关于</strong>：版本、Agent 目录、项目信任状态 + 官网/GitHub/Gitee 链接。</p>
+<ul>
+<li><strong><code>get_settings</code> 只读 RPC</strong>：一次性聚合返回版本、全局/项目设置快照、providers（apiKey 掩码）、MCP 服务器、记忆原文、技能列表、项目信任状态，供设置页渲染。</li>
+</ul>
+<h3>变更</h3>
+<ul>
+<li><strong>Web 压缩上下文改用 <code>/compact</code> 命令</strong>：工具栏的 ≡ 压缩按钮移除，压缩统一从输入框的 <code>/compact</code>（可带压缩指令，如 <code>/compact 保留关键决策</code>）触发，与 TUI 的斜杠命令对齐；走的是同一压缩实现、同一响应格式（压缩后的 usage、转写重同步、失败时的具体 HTTP 错误都照旧）。</li>
+</ul>
+<h3>修复</h3>
+<ul>
+<li><strong>JSON 重复键导致写命令静默丢弃（DuplicateField）</strong>：Zig 0.17 的动态 JSON 解析器对同一对象内的重复键直接报 <code>DuplicateField</code>；而 RPC 信封本身带顶层 <code>id</code>（响应关联 id），<code>set_provider</code> 的 payload 又带一个顶层 <code>id</code>（供应商 id）——服务端 <code>enqueue</code> 预解析失败后既不提交任务也不回显 id，客户端的 <code>await rpc(...)</code> 永久挂起（保存按钮点了没反应、无报错）。现在供应商 id 改走 <code>providerId</code> 字段，payload 顶层不再有重复键；<code>handleLine</code> 的兜底解析同理受益。</li>
+<li><strong><code>get_settings</code> 的 MCP 列表输出非法 JSON</strong>：<code>jsonMcpServer</code> 里 <code>source</code> 字段手动拼了开/闭引号、值又经 <code>escape</code>（自带引号）输出，生成 <code>"source":""user""</code> 双引号——MCP 列表非空时整个响应 JSON 非法，客户端 <code>JSON.parse</code> 抛异常后设置页卡死（空列表时侥幸合法所以一直未暴露）。现在去掉手动引号，统一由 <code>escape</code> 输出。</li>
+<li><strong>Web 错误信息缺失具体原因</strong>：网络/限流失败时 Web 只显示 <code>prompt failed: HttpError</code>，真正的服务端报错（如 429 的“您已达到每周/每月使用上限，您的限额将在 … 重置”）只打印在终端日志里。现在 prompt/steer/follow_up 的失败响应带上 provider 记录的错误详情（HTTP 状态 + 服务端 body），与 TUI 的 <code>addErrorLine</code> 同源。</li>
+<li><strong>Web 命令菜单方向键选中项滚出视野</strong>：<code>/</code> 命令菜单和 <code>@</code> 文件菜单是可滚动窗口（最高 280px），方向键移动选中项时从不滚动容器，选中项走到屏幕外后只能用鼠标滚轮跟。现在移动选中项时 <code>scrollIntoView({block:'nearest'})</code> 最小距离滚动跟随，可见时不跳。</li>
+<li><strong>Web 上下文比例虚高（缓存双重计数）</strong>：OpenAI 兼容接口的 <code>prompt_tokens</code> <strong>已包含</strong> <code>cached_tokens</code>，但 Web 用量条用 <code>input + cacheRead + output</code> 算上下文，把缓存前缀数了两遍（实际 46% 的上下文显示成 90%；刷新"变正常"是因为 get_state 走的是字符估算而非 usage）。现在各协议适配器在解析 usage 时按各自语义算出真实的 <code>context</code> 字段（OpenAI/Responses/Google 的 input 已含缓存；Anthropic 的 input 不含、需加回），Web 用量条直接用它，与 TUI 一致。</li>
+<li><strong>Web 回合结束后卡在"工作中"</strong>：<code>agent_settled</code> 是 fire-and-forget 的 SSE 事件，EventSource 断连重连时会丢；丢了后客户端 <code>tabBusy</code> 永远为 true——界面卡在"工作中"（时间停在 0s）、之后每条消息都走 streaming→steer 分支（"steering 永远发不出去"）。现在 prompt 的 RPC 响应（成功<strong>和</strong>失败都带）携带服务端的真实回合状态（<code>isStreaming</code>/<code>turnStartedAt</code>/<code>queued</code>），客户端在每次 prompt 应答时与服务器对账；<code>agent_settled</code> 同时清掉 <code>tabStartedAt</code>（残留的上一轮开始时刻正是"时间 0s"的来源）。</li>
+<li><strong>Web 空闲时 steer/follow-up 永久卡队列</strong>：队列只有<strong>运行中</strong>的回合才会消费；当客户端 streaming 标志陈旧（丢了 <code>agent_settled</code>）而服务端其实空闲时，排队的消息永远不被消费。现在服务端是回合活跃性的权威：<code>steer</code>/<code>follow_up</code> 到达时若无活跃回合，直接用它开一个新回合（并发出 <code>steering_injected</code>/<code>follow_up_started</code> 事件让客户端清掉 pending 行、显示用户气泡），不再静默入队。</li>
+</ul>
 <h2 id="0.4.7">[0.4.7] - 2026-12-19</h2>
 <h3>修复</h3>
 <ul>

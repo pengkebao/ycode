@@ -268,7 +268,27 @@ pub fn forgetLines(alloc: std.mem.Allocator, io: std.Io, paths: *const Paths, ta
             try kept.append('\n');
         }
     }
-    try writeFile(io, path, kept.items);
+    // Drop orphan stamps: a "<!-- … -->" line whose next kept line is another
+    // stamp (or EOF) belonged to an entry whose text was just removed. Without
+    // this, repeated forgets accumulate bare comment lines in MEMORY.md.
+    if (removed.items.len > 0) {
+        var clean = std.array_list.Managed(u8).init(alloc);
+        defer clean.deinit();
+        var klines = std.mem.splitScalar(u8, kept.items, '\n');
+        var all = std.array_list.Managed([]const u8).init(alloc);
+        defer all.deinit();
+        while (klines.next()) |l| {
+            if (l.len == 0) continue;
+            all.append(l) catch break;
+        }
+        for (all.items, 0..) |l, i| {
+            const is_stamp = l.len > 8 and std.mem.startsWith(u8, l, "<!-- ") and std.mem.endsWith(u8, l, " -->");
+            if (is_stamp and (i + 1 >= all.items.len or (all.items[i + 1].len > 4 and std.mem.startsWith(u8, all.items[i + 1], "<!-- ")))) continue;
+            try clean.appendSlice(l);
+            try clean.append('\n');
+        }
+        try writeFile(io, path, clean.items);
+    }
     if (removed.items.len == 0) return try alloc.dupe(u8, "(no lines matched)");
     return removed.toOwnedSlice();
 }

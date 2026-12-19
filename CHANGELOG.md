@@ -3,6 +3,36 @@
 所有显著变更都会记录在本文件。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 新增
+
+- **Web 设置页（⚙，参考 zcode 布局）**：header 新增 ⚙ 按钮，打开全屏设置页（Esc / 返回键退出），左侧分组菜单（基础设置 / Agent 能力 / 项目 / 其他）+ 搜索过滤，右侧九个 section：
+  - **常规**：默认模型/供应商、思考级别、自动压缩、记忆/上下文文件/图片/Web 搜索等开关，即时保存（`set_setting`，全局/项目两个作用域）。
+  - **外观**：主题网格（内置 + 自定义主题），点击即换。
+  - **模型设置**：供应商双栏编辑器（列表 + 详情），名称/ID/Base URL/API 协议/API Key（掩码 + 👁 显隐，留空保留原值）/模型行（id/名/上下文/上限/推理）增删改；保存后后端热重载 `cfg.models`，聊天模型下拉即时同步（`set_provider`）。
+  - **记忆**：全局/项目记忆条目列表（与 TUI 的 memory 工具共享同一批 MEMORY.md 文件，带时间戳），一键添加（长期/今日/待办三目标）与删除（`set_memory`，复用 memory.zig 的 writeEntry/forgetLines 同路径）；删除后自动清理孤儿时间戳行。
+  - **工具**：权限模式、默认工具列表（留空 = 全部）、commandTools 只读展示。
+  - **MCP 服务器**：全局/项目服务器列表（状态点 + 来源标签 + 删除），底部 stdio 添加表单（`set_mcp`，TUI 下热重连）。
+  - **技能**：已发现技能只读列表（名称/描述/路径）。
+  - **项目设置**：跟随当前项目 cwd，记忆用全局/用项目、MCP 用全局三个开关，只写 `<项目>/.ycode/settings.json`，不影响全局。
+  - **关于**：版本、Agent 目录、项目信任状态 + 官网/GitHub/Gitee 链接。
+- **`get_settings` 只读 RPC**：一次性聚合返回版本、全局/项目设置快照、providers（apiKey 掩码）、MCP 服务器、记忆原文、技能列表、项目信任状态，供设置页渲染。
+
+### 变更
+
+- **Web 压缩上下文改用 `/compact` 命令**：工具栏的 ≡ 压缩按钮移除，压缩统一从输入框的 `/compact`（可带压缩指令，如 `/compact 保留关键决策`）触发，与 TUI 的斜杠命令对齐；走的是同一压缩实现、同一响应格式（压缩后的 usage、转写重同步、失败时的具体 HTTP 错误都照旧）。
+
+### 修复
+
+- **JSON 重复键导致写命令静默丢弃（DuplicateField）**：Zig 0.17 的动态 JSON 解析器对同一对象内的重复键直接报 `DuplicateField`；而 RPC 信封本身带顶层 `id`（响应关联 id），`set_provider` 的 payload 又带一个顶层 `id`（供应商 id）——服务端 `enqueue` 预解析失败后既不提交任务也不回显 id，客户端的 `await rpc(...)` 永久挂起（保存按钮点了没反应、无报错）。现在供应商 id 改走 `providerId` 字段，payload 顶层不再有重复键；`handleLine` 的兜底解析同理受益。
+- **`get_settings` 的 MCP 列表输出非法 JSON**：`jsonMcpServer` 里 `source` 字段手动拼了开/闭引号、值又经 `escape`（自带引号）输出，生成 `"source":""user""` 双引号——MCP 列表非空时整个响应 JSON 非法，客户端 `JSON.parse` 抛异常后设置页卡死（空列表时侥幸合法所以一直未暴露）。现在去掉手动引号，统一由 `escape` 输出。
+- **Web 错误信息缺失具体原因**：网络/限流失败时 Web 只显示 `prompt failed: HttpError`，真正的服务端报错（如 429 的“您已达到每周/每月使用上限，您的限额将在 … 重置”）只打印在终端日志里。现在 prompt/steer/follow_up 的失败响应带上 provider 记录的错误详情（HTTP 状态 + 服务端 body），与 TUI 的 `addErrorLine` 同源。
+- **Web 命令菜单方向键选中项滚出视野**：`/` 命令菜单和 `@` 文件菜单是可滚动窗口（最高 280px），方向键移动选中项时从不滚动容器，选中项走到屏幕外后只能用鼠标滚轮跟。现在移动选中项时 `scrollIntoView({block:'nearest'})` 最小距离滚动跟随，可见时不跳。
+- **Web 上下文比例虚高（缓存双重计数）**：OpenAI 兼容接口的 `prompt_tokens` **已包含** `cached_tokens`，但 Web 用量条用 `input + cacheRead + output` 算上下文，把缓存前缀数了两遍（实际 46% 的上下文显示成 90%；刷新"变正常"是因为 get_state 走的是字符估算而非 usage）。现在各协议适配器在解析 usage 时按各自语义算出真实的 `context` 字段（OpenAI/Responses/Google 的 input 已含缓存；Anthropic 的 input 不含、需加回），Web 用量条直接用它，与 TUI 一致。
+- **Web 回合结束后卡在"工作中"**：`agent_settled` 是 fire-and-forget 的 SSE 事件，EventSource 断连重连时会丢；丢了后客户端 `tabBusy` 永远为 true——界面卡在"工作中"（时间停在 0s）、之后每条消息都走 streaming→steer 分支（"steering 永远发不出去"）。现在 prompt 的 RPC 响应（成功**和**失败都带）携带服务端的真实回合状态（`isStreaming`/`turnStartedAt`/`queued`），客户端在每次 prompt 应答时与服务器对账；`agent_settled` 同时清掉 `tabStartedAt`（残留的上一轮开始时刻正是"时间 0s"的来源）。
+- **Web 空闲时 steer/follow-up 永久卡队列**：队列只有**运行中**的回合才会消费；当客户端 streaming 标志陈旧（丢了 `agent_settled`）而服务端其实空闲时，排队的消息永远不被消费。现在服务端是回合活跃性的权威：`steer`/`follow_up` 到达时若无活跃回合，直接用它开一个新回合（并发出 `steering_injected`/`follow_up_started` 事件让客户端清掉 pending 行、显示用户气泡），不再静默入队。
+
 ## [0.4.7] - 2026-12-19
 
 ### 修复
