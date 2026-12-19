@@ -33,9 +33,34 @@ export function openSettings(section) {
   if (api) {
     api.el.hidden = false; // re-show the page (el is the settings container)
     open = true;
-    history.replaceState(null, '', '#settings/' + (section || activeId));
+    activeId = section || activeId;
+    history.replaceState(null, '', '#settings/' + activeId);
+    // Paint immediately (menu + "loading"): the deep-link path can open the
+    // page BEFORE the app's SSE stream is up, and data may be null for a
+    // while — a blank page read as "broken" (it used to be: render() bailed
+    // on !data and nothing was painted).
+    render();
     ensureLoaded().then(() => render());
   }
+}
+
+// Wait until the app's SSE stream is connected (state.connected flips in
+// connect().onopen). get_settings is a read-only command whose response is
+// broadcast on that stream — if we POST before the stream exists, the
+// broadcast reaches zero subscribers and the awaiting promise never
+// resolves (the page opens, fetches, and then sits blank forever). Boot
+// order: boot() awaits /api/health before connect(), while the deep-link
+// fires synchronously at script load — so on a reload that lands on
+// #settings/<section> the race is real, not theoretical.
+function whenConnected(timeoutMs) {
+  return new Promise((resolve) => {
+    if (api.state && api.state.connected) return resolve();
+    const t0 = Date.now();
+    const iv = setInterval(() => {
+      if (api.state && api.state.connected) { clearInterval(iv); resolve(); }
+      else if (Date.now() - t0 > timeoutMs) { clearInterval(iv); resolve(); }
+    }, 50);
+  });
 }
 
 export function closeSettings() {
@@ -89,6 +114,7 @@ export function initSettings(opts) {
 
 // ---- data --------------------------------------------------------------------
 async function ensureLoaded() {
+  await whenConnected(10000);
   const r = await api.rpc('get_settings');
   if (!r.success) {
     api.toast(r.error || '加载设置失败', true);
@@ -155,11 +181,18 @@ function filterMenu(q) {
 
 // ---- dispatch -----------------------------------------------------------------
 function render() {
-  if (!open || !data) return;
-  renderMenu();
-  const sec = SECTIONS.find((s) => s.id === activeId) || SECTIONS[0];
+  if (!open) return;
+  renderMenu(); // menu is static data — paint it even before data arrives
   const content = document.getElementById('settings-content');
   content.textContent = '';
+  if (!data) {
+    const p = document.createElement('p');
+    p.className = 'smsg';
+    p.textContent = '加载中…';
+    content.appendChild(p);
+    return;
+  }
+  const sec = SECTIONS.find((s) => s.id === activeId) || SECTIONS[0];
   const head = document.createElement('div');
   head.className = 'settings-head';
   const h = document.createElement('h1');

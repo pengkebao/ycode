@@ -3,6 +3,12 @@
 所有显著变更都会记录在本文件。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 修复
+
+- **Web 设置页刷新后空白（deep-link 启动竞态）**：刷新/书签直接落在 `#settings/<section>` 时，deep-link 在脚本加载时就 `openSettings()` → `get_settings`，但 app 的 SSE 流要等 `/api/health` 完成后才建立——早发的响应广播给 0 个订阅者即丢失，`await rpc(...)` 永久挂起，`data` 永远为 null，`render()` 首行提前返回，菜单与内容全空且无任何报错。现在：① `openSettings` 立即渲染（菜单是静态数据，不依赖 `data`）并显示「加载中…」占位，永远不再出现空白页；② `ensureLoaded` 先等 `state.connected`（SSE onopen，10s 超时兜底）再发 `get_settings`。
+
 ## [0.4.8] - 2026-12-20
 
 ### 新增
