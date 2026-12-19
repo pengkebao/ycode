@@ -23,6 +23,10 @@ pub fn isRetryableStatus(status: u16) bool {
 /// header is absent or unparsable. `headers` is the raw head bytes
 /// (`response.head.bytes`).
 pub fn retryAfterMs(headers: []const u8) ?i64 {
+    // HeaderIterator.init PANICS on a head that carries no CRLF (eqlBytes
+    // over a null findPosLinear) — a malformed/intercepted response must
+    // degrade to "no hint", never crash the process.
+    if (std.mem.indexOf(u8, headers, "\r\n") == null) return null;
     var best: ?i64 = null;
     var it = std.http.HeaderIterator.init(headers);
     while (it.next()) |h| {
@@ -39,6 +43,7 @@ pub fn retryAfterMs(headers: []const u8) ?i64 {
 /// ever" even on a 5xx; `true` forces a retry even on a status we would not
 /// retry. null = header absent.
 pub fn shouldRetryHeader(headers: []const u8) ?bool {
+    if (std.mem.indexOf(u8, headers, "\r\n") == null) return null;
     var it = std.http.HeaderIterator.init(headers);
     while (it.next()) |h| {
         if (std.ascii.eqlIgnoreCase(h.name, "x-should-retry")) {
@@ -310,6 +315,10 @@ pub fn postSse(
     };
 
     if (response.head.status != .ok) {
+        // head.bytes is invalidated by consuming the body — capture the
+        // retry hints BEFORE reading it (see openai.zig).
+        const retry_hint = retryAfterMs(response.head.bytes) orelse 0;
+        const should_retry = shouldRetryHeader(response.head.bytes);
         var rbuf: [4096]u8 = undefined;
         var reader = response.reader(&rbuf);
         var ebuf: [4096]u8 = undefined;
@@ -325,8 +334,8 @@ pub fn postSse(
         }
         std.debug.print("error: HTTP {d}\n", .{status});
         if (shown.len > 0) std.debug.print("{s}\n", .{shown});
-        noteRetryAfter(retryAfterMs(response.head.bytes) orelse 0);
-        if (shouldRetryHeader(response.head.bytes)) |sr| {
+        noteRetryAfter(retry_hint);
+        if (should_retry) |sr| {
             return if (sr) .retryable_status else .fatal_status;
         }
         return if (isRetryableStatus(status)) .retryable_status else .fatal_status;

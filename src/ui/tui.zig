@@ -6089,14 +6089,22 @@ pub const TUI = struct {
     /// dispatch — a mouse press split across reads must never be mistaken
     /// for a lone ESC (which aborts the turn).
     fn watchMain(self: *TUI) void {
+        var stdin_tty = true;
         if (builtin.os.tag != .windows) {
             const fd: std.posix.fd_t = 0;
-            const old = std.posix.tcgetattr(fd) catch return;
-            var timed = old;
-            timed.cc[keys.CC_VMIN] = 0;
-            timed.cc[keys.CC_VTIME] = 1; // 100ms poll so we see watch_stop
-            std.posix.tcsetattr(fd, .NOW, timed) catch {};
-            defer std.posix.tcsetattr(fd, .NOW, old) catch {};
+            // When stdin is not a tty (tests, piped stdin), the termios calls
+            // must not run at all: std.posix.tcgetattr ABORTS on any errno
+            // other than ENOTTY (unexpectedErrno), so even `catch return`
+            // never gets a chance — the whole process dies with a stack dump.
+            stdin_tty = std.posix.system.isatty(fd) == 1;
+            if (stdin_tty) {
+                const old = std.posix.tcgetattr(fd) catch return;
+                var timed = old;
+                timed.cc[keys.CC_VMIN] = 0;
+                timed.cc[keys.CC_VTIME] = 1; // 100ms poll so we see watch_stop
+                std.posix.tcsetattr(fd, .NOW, timed) catch {};
+                defer std.posix.tcsetattr(fd, .NOW, old) catch {};
+            }
         }
 
         var buf: [4096]u8 = undefined;
@@ -6109,17 +6117,26 @@ pub const TUI = struct {
         var last_frame_ms: i64 = 0;
         var redraw_pending = false;
         while (!self.watch_stop.load(.acquire)) {
-            const n = watchRead(&buf);
-            if (n == 0) {
-                // Poll timeout: also the resize check for turns in flight —
-                // the main loop is inside runPrompt, not reading keys, so
-                // SIGWINCH would otherwise sit unhandled until it ends (pi:
-                // the resize handler requestRender()s in every state).
-                var resized = false;
-                self.render_mutex.lock(self.io) catch continue;
-                resized = self.refreshSize();
-                self.render_mutex.unlock(self.io);
-                if (resized) self.redrawCached();
+            const n = watchRead(&buf, stdin_tty);
+                if (n == 0) {
+                    // Poll timeout: also the resize check for turns in flight —
+                    // the main loop is inside runPrompt, not reading keys, so
+                    // SIGWINCH would otherwise sit unhandled until it ends (pi:
+                    // the resize handler requestRender()s in every state).
+                    var resized = false;
+                    self.render_mutex.lock(self.io) catch continue;
+                    resized = self.refreshSize();
+                    self.render_mutex.unlock(self.io);
+                    if (resized) self.redrawCached();
+                    // Editor drag auto-scroll while streaming (the main loop's
+                    // tick equivalent; watcher polls at 100 ms).
+                    if (self.sel_in_editor and self.editor_autoscroll != 0) {
+                        var moved_as = false;
+                        self.render_mutex.lockUncancelable(self.io);
+                        moved_as = self.editorScrollLocked(self.editor_autoscroll);
+                        self.render_mutex.unlock(self.io);
+                        if (moved_as) self.redrawCached();
+                    }
                 if (redraw_pending) {
                     redraw_pending = false;
                     last_frame_ms = ss.nowMs(self.io);
@@ -6231,6 +6248,35 @@ pub const TUI = struct {
                                 const lines = self.wheel.next(if (down) 1 else -1, now);
                                 if (lines > 0) {
                                     const delta: isize = if (down) @intCast(lines) else -@as(isize, @intCast(lines));
+                                    // The editor claims the wheel when the
+                                    // pointer sits on its rows (same as the
+                                    // main loop); a drag pinned past the
+                                    // editor's edge wins over the wheel
+                                    // direction. Without this branch, wheel
+                                    // over the input while STREAMING scrolled
+                                    // the transcript and the editor window
+                                    // never moved.
+                                    const editor_hit = m.row >= self.editor_frame_row and
+                                        m.row < self.editor_frame_row + self.editor_visible_rows;
+                                    if (editor_hit or (self.sel_in_editor and self.editor_autoscroll != 0)) {
+                                        var moved = false;
+                                        self.render_mutex.lockUncancelable(self.io);
+                                        if (self.sel_in_editor and self.editor_autoscroll != 0 and !editor_hit) {
+                                            moved = self.editorScrollLocked(self.editor_autoscroll);
+                                        } else {
+                                            moved = self.editorScrollLocked(delta);
+                                            if (moved) self.editor_autoscroll = 0;
+                                        }
+                                        self.render_mutex.unlock(self.io);
+                                        if (moved) {
+                                            self.redrawCached();
+                                            acted = true;
+                                            continue;
+                                        }
+                                        // At its scroll end the editor lets
+                                        // the event fall through to the
+                                        // transcript below.
+                                    }
                                     self.scrollBy(delta);
                                 }
                                 acted = true;
@@ -7065,11 +7111,14 @@ pub const TUI = struct {
     /// Watcher read: on POSIX the fd-0 termios is VMIN=0/VTIME=1 (100 ms)
     /// for the duration of watchMain, so a plain read times out; on Windows
     /// the console has no termios — poll the input queue ourselves.
-    fn watchRead(buf: []u8) usize {
+    fn watchRead(buf: []u8, timed: bool) usize {
         if (builtin.os.tag == .windows) {
             return keys_windows.timedRead(buf, 100);
         }
-        return std.posix.read(0, buf) catch 0;
+        // With termios VMIN=0/VTIME=1 a plain read already times out; without
+        // it (non-tty stdin) poll for the same 100 ms window instead.
+        if (timed) return std.posix.read(0, buf) catch 0;
+        return pollInput(buf, 100);
     }
 
     /// Read up to buf.len bytes of input, waiting at most `ms`. Cross-platform:
@@ -8335,11 +8384,27 @@ pub const TUI = struct {
     /// Screen cell → editor VISUAL coordinates (row relative to the editor
     /// window, col relative to the text start). Null outside the editor
     /// text area (borders, menus, modals, the prompt-prefix columns).
+    /// The editor window is often ONE text row, so the two ADJACENT border
+    /// rows count as editor targets too (clamped to the first/last visible
+    /// row) — a press that misses onto a border used to start a dead gesture
+    /// that swallowed the whole drag (the "input text is hard to select"
+    /// report). Rows further out keep their own handlers.
     fn screenToEditor(self: *const TUI, col: usize, row: usize) ?struct { vrow: usize, vcol: u32 } {
         if (self.menu_mode != .hidden) return null;
         if (self.search != null) return null;
-        if (row < self.editor_frame_row or row >= self.editor_frame_row + self.editor_visible_rows) return null;
-        const vrow = row - self.editor_frame_row;
+        const top = self.editor_frame_row;
+        const bottom_ex = top + self.editor_visible_rows;
+        var vrow: usize = undefined;
+        if (row < top) {
+            if (top == 0 or row + 1 != top) return null; // the border row directly above
+            vrow = 0;
+        } else if (row < bottom_ex) {
+            vrow = row - top;
+        } else if (row == bottom_ex) {
+            vrow = self.editor_visible_rows -| 1; // the border row below
+        } else {
+            return null; // menu / footer rows
+        }
         if (col == 0 or col >= self.width) return null; // border columns
         // Clicks inside the left padding land on column 0 (pi: the pad is
         // part of the editor, not a gutter).
@@ -8512,7 +8577,6 @@ pub const TUI = struct {
             // Double/triple click: word/line selection (pi: onMouseDown
             // double-click). Works over the transcript AND the editor.
             self.render_mutex.lock(self.io) catch return true;
-            defer self.render_mutex.unlock(self.io);
             self.sel_press = null;
             self.sel_dragged = true; // a following release must not click through
             self.sel_in_editor = false;
@@ -8537,22 +8601,24 @@ pub const TUI = struct {
             // The word/line selection is complete at press time: copy right
             // away (the mouse-up may land outside the window and never
             // arrive — browsers copy double-clicks this way too).
+            // UNLOCK ONCE, on the single exit: the copy below re-locks the
+            // render mutex itself (OSC 52 write), so the previous defer +
+            // manual-unlock pair double-unlocked on exactly this path and
+            // corrupted the mutex state (the editor word-select jank).
+            var text: ?[]u8 = null;
             if (have_sel) {
-                var text: ?[]u8 = null;
                 if (self.sel_in_editor) {
                     text = self.editor.selectionText();
                 } else if (self.selectionText()) |t| {
                     text = t;
                 }
-                self.render_mutex.unlock(self.io);
-                if (text) |t| {
-                    defer self.alloc.free(t);
-                    self.copyToClipboard(t);
-                    self.flash("Copied!");
-                }
-                return true;
             }
             self.render_mutex.unlock(self.io);
+            if (text) |t| {
+                defer self.alloc.free(t);
+                self.copyToClipboard(t);
+                self.flash("Copied!");
+            }
             return true;
         }
         if (self.handleClick(col, row)) {
@@ -13999,7 +14065,7 @@ pub const TUI = struct {
             // context.invalidate()). Without this the loop blocked on the
             // next keypress and the timer froze until some unrelated
             // redraw happened to repaint the row.
-            self.key_reader.poll = self.sv.hide_at_ms != null or self.flash_msg != null or self.wheel_frame_pending or self.drag_frame_pending or self.compacting or self.anyPendingShellTool() or self.mcp_connect_pending or self.force_full_repaint or self.llama_thread_active or self.hf_thread_active or self.hf_search_at != null;
+            self.key_reader.poll = self.sv.hide_at_ms != null or self.flash_msg != null or self.wheel_frame_pending or self.drag_frame_pending or self.compacting or self.anyPendingShellTool() or self.mcp_connect_pending or self.force_full_repaint or self.llama_thread_active or self.hf_thread_active or self.hf_search_at != null or (self.sel_in_editor and self.editor_autoscroll != 0);
             const key = self.key_reader.nextKey() catch break;
             // Compaction finished on its worker thread: render the result and
             // flush the queue (main thread only, like a normal turn end).
@@ -14085,7 +14151,15 @@ pub const TUI = struct {
                 // nothing (unconditional redraws here used to chatter the
                 // pipe byte-silently-but-constantly).
                 const tool_timer_ticked = self.tickToolTimerLocked(now_ms);
-                const need = drag_ticked or self.wheel_frame_pending or scrollbar_ticked or tool_timer_ticked or
+                // Editor drag auto-scroll: a drag pinned past the editor's
+                // top/bottom edge keeps scrolling on every tick — it used to
+                // advance only when a WHEEL event happened to arrive, so
+                // drag-past-edge selection stuck until the user scrolled.
+                var editor_autoscrolled = false;
+                if (self.sel_in_editor and self.editor_autoscroll != 0) {
+                    editor_autoscrolled = self.editorScrollLocked(self.editor_autoscroll);
+                }
+                const need = editor_autoscrolled or drag_ticked or self.wheel_frame_pending or scrollbar_ticked or tool_timer_ticked or
                     (had_flash and self.flash_msg == null) or self.force_full_repaint;
                 self.wheel_frame_pending = false;
                 if (need) self.redrawLocked();

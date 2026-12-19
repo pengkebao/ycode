@@ -424,6 +424,11 @@ pub const OpenAiProvider = struct {
         };
 
         if (response.head.status != .ok) {
+            // head.bytes lives in the reader's internal buffer and is
+            // INVALIDATED by any subsequent consumption of the stream —
+            // capture the server's retry hints BEFORE reading the body.
+            const retry_hint = sse.retryAfterMs(response.head.bytes) orelse 0;
+            const should_retry = sse.shouldRetryHeader(response.head.bytes);
             var rbuf: [4096]u8 = undefined;
             var reader = response.reader(&rbuf);
             // Read to EOF via fixed buffer: readAllocAll can error out on
@@ -447,8 +452,8 @@ pub const OpenAiProvider = struct {
             }
             // pi provider-retry: honour the server's backoff hint and its
             // explicit retry verdict over our status table.
-            sse.noteRetryAfter(sse.retryAfterMs(response.head.bytes) orelse 0);
-            if (sse.shouldRetryHeader(response.head.bytes)) |sr| {
+            sse.noteRetryAfter(retry_hint);
+            if (should_retry) |sr| {
                 return if (sr) .retryable_status else .fatal_status;
             }
             const retryable = status == 408 or status == 429 or (status >= 500 and status <= 599);

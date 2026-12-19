@@ -3,6 +3,17 @@
 所有显著变更都会记录在本文件。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.4.7] - 2026-12-19
+
+### 修复
+
+- **GUI Light 主题输入卡顿**：亮色主题派生 token 大量使用 `color-mix(in srgb, var(...) ...)`，而自定义属性以原始 token 列表继承——每个使用它的元素都在计算值阶段重算该 mix，长会话下每次强制回流（输入框逐键 autosize 测量）都会对每个节点重跑几十个 color-mix，导致亮色打字明显滞后、暗色（全字面量 token）正常。现改为预计算字面量色值（与原 var() 形式对内置亮色调色板产出的结果一致），暗色主题不受影响。
+- **TUI 编辑器拖选/滚动修复**：编辑器窗口常只有单行文本，相邻两行边框现在也算编辑器目标（钳到首/末可见行），点落到边框上不再吞掉整个拖拽手势（"输入框文字难选中"）；拖拽钉在编辑器上/下边缘外时按 tick 自动滚动（原先只在恰好到达滚轮事件时才推进，拖出边缘后选择卡住）；流式期间指针悬停编辑器行时滚轮优先滚编辑器窗口、拖拽钉边优先于滚轮方向，到滚动尽头再落回下方正文。
+- **TUI 双击选词复制的双重解锁**：双击选词路径的 `defer unlock` + 手动 unlock 组合在复制分支（`copyToClipboard` 内部会再锁渲染互斥量写 OSC 52）上双重解锁、损坏互斥量状态（编辑器选词卡顿）。改为单一出口统一解锁。
+- **HTTP 错误响应导致进程崩溃（use-after-invalidate）**：`std.http` 的 `head.bytes` 指向 reader 内部缓冲，文档明确其“在后续消费流时失效”；而 OpenAI/SSE 错误分支先读完错误 body、再读 `head.bytes` 取 `retry-after`/`x-should-retry`——踩中已失效内存（测试中表现为毒化地址 `0xaaaa…` segfault）。任何一次 4xx/5xx（限流、鉴权失败、代理拦截页）都可能让 ycode 整个崩掉。现在在读 body 之前先取出重试提示；`retryAfterMs`/`shouldRetryHeader` 另对无 CRLF 的畸形 head 加了防御（`HeaderIterator.init` 遇到会直接 panic）。
+- **非 tty stdin 下 TUI 看门狗崩溃**：`watchMain` 对 fd 0 无条件 `tcgetattr`，而 `std.posix.tcgetattr` 对非 ENOTTY 的 errno 走 `unexpectedErrno` 直接 abort（`catch return` 没机会执行）——测试、管道 stdin 等场景整个进程崩掉。现在先 `isatty` 检查，非 tty 用 `poll` 超时读代替 termios VTIME。
+- **GUI 侧边栏“工作中”转圈动画消失**：zpi→ycode 改名（`4c8435f`）时 `render.js` 已用 `ycode-spin` 类，但 CSS 仍定义 `.zpi-spin`——类名不匹配导致 6 个圆点 `opacity: 0` 且无布局，spinner 完全不可见。CSS 统一改回 `ycode-spin`（含 `--ycode-spin-dot/gap` 变量），并清理 `zpi-run-pulse`/`zpi-pulse`/`zpi-modal-in` 等残留 keyframes 名称。
+
 ## [0.4.6] - 2026-12-19
 
 ### 修复
