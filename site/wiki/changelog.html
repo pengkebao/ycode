@@ -40,6 +40,14 @@
 <p class="lede">每个版本的变更摘要。完整提交历史见 <a href="https://github.com/pengkebao/ycode/commits/main">GitHub</a>；本页由仓库根的 CHANGELOG.md 自动生成。</p>
 <p>所有显著变更都会记录在本文件。格式基于 <a href="https://keepachangelog.com/zh-CN/1.1.0/">Keep a Changelog</a>，</p>
 <p>版本号遵循 <a href="https://semver.org/lang/zh-CN/">语义化版本</a>。</p>
+<h2 id="0.4.6">[0.4.6] - 2026-12-19</h2>
+<h3>修复</h3>
+<ul>
+<li><strong>滚动条错位回归（v0.4.5 引入）</strong>：滚动条字形是带 SGR 颜色序列的样式串，<code>overlay.zig</code> 用 <code>visualWidth()</code> 测宽时把转义字节算成可见列（≈10–20 列），"宽字形左移"分支在所有平台误触发——滚动条被画到离右边缘十几列的屏幕中间、补位空格覆盖正文。改用 <code>visibleWidthEsc()</code>（跳过转义、只算可见格）并补样式字形回归测试。</li>
+<li><strong>图片区域滚动条断开</strong>：Kitty 图片放置前预清空占据的整行（含滚动条列），而滚动条增量绘制按旧状态跳过这些行，导致滚动条在图片高度内整段消失。现在图片分支清行后标记覆盖行强制补画，图片行改直接在滚动条列画裸字形（不再重发整个 APC payload）。</li>
+<li><strong>GUI Light 主题重制</strong>：修复亮色模式"灰蒙蒙"——派生色不再走暗色混色公式（原 <code>--bg-term</code> 把 <code>#f5f5f5</code> 混黑成脏灰）；纯白画布 + 浅冷灰侧栏/代码卡分层、高对比墨色排版；错误框/告警条/审查徽章/Diff 增删配色/弹窗阴影/遮罩全部换亮色语义 token；工具块亮色卡片化、<code>color-scheme: dark light</code>、亮色滚动条。暗色主题像素级不变。</li>
+<li><strong>GUI 无模型引导页 <code>pi.dev/providers</code> 残留链接</strong>：改为 ycode 自己的 Wiki 配置文档（<code>ycode.yumakeji.cn/wiki/config.html</code>）。</li>
+</ul>
 <h2 id="0.4.5">[0.4.5] - 2026-12-19</h2>
 <h3>修复</h3>
 <ul>

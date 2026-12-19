@@ -1298,7 +1298,7 @@ r.transcript = function () {
         <h1>还没有配置模型</h1>
         <p>在终端里运行 <code>ycode</code> 然后 <code>/login &lt;provider&gt;</code>，或在
         <code>~/.ycode/models.json</code> 里添加一个供应商。</p>
-        <p>配置好后刷新这个页面。文档：<a href="https://pi.dev/providers" target="_blank" rel="noopener">pi.dev/providers</a></p>
+        <p>配置好后刷新这个页面。文档：<a href="https://ycode.yumakeji.cn/wiki/config.html" target="_blank" rel="noopener">YCODE Wiki · 配置详解</a></p>
       </div>`;
     w.classList.add('onboard');
   } else if (w.classList.contains('onboard')) {

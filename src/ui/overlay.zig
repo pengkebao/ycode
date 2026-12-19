@@ -324,7 +324,11 @@ pub fn replaceCell(
         cur += w;
         i = ce;
     }
-    const gw: usize = wmod.visualWidth(glyph);
+    // Visible width of the glyph, NOT raw byte width: the glyph arrives
+    // STYLED (SGR prefix + char + reset), and visualWidth() would count the
+    // escape bytes as printable columns — the scrollbar then shifted a dozen
+    // columns left of the edge and its pad spaces wiped real content.
+    const gw: usize = wmod.visibleWidthEsc(glyph);
     const span = target_end - target_start;
     var pad_left = col - target_start;
     var pad_right = target_end - col - 1;
@@ -431,7 +435,10 @@ pub fn cellReplacement(
         i = ce;
         if (cur > col) break;
     }
-    const gw: usize = wmod.visualWidth(glyph);
+    // Visible width (escapes excluded — see replaceCell above): the styled
+    // scrollbar glyph must measure its ONE (or two, on wide-font consoles)
+    // visible cell, not its byte length.
+    const gw: usize = wmod.visibleWidthEsc(glyph);
     const span = target_end - target_start;
     var start_col = target_start;
     var pad_left = col - target_start;
@@ -691,6 +698,40 @@ test "cellReplacement shifts left for 2-cell scrollbar glyph at right edge" {
     // an 80-col line), starts at col 2 so the 2-cell glyph fits in cols 2..3.
     try std.testing.expectEqual(@as(usize, 2), rep.start_col);
     try std.testing.expectEqualStrings("\x1b[0m" ++ block ++ "\x1b[0m", rep.bytes);
+}
+
+test "cellReplacement STYLED 1-cell glyph stays at the requested column" {
+    // Regression: the scrollbar glyph arrives STYLED (SGR + char + reset).
+    // Measuring it with visualWidth() counted the escape bytes as ~10-20
+    // columns, so the "wide glyph" branch shifted the thumb far left of the
+    // right edge and its pad spaces wiped real content (macOS report: the
+    // scrollbar rendered as a stray vertical line through the transcript).
+    const alloc = std.heap.page_allocator;
+    const styled = "\x1b[38;5;245m\u{2503}\x1b[0m"; // SGR + ┃ (1 cell)
+    const rep = try cellReplacement(alloc, "hello world, this is a row", 25, styled, false);
+    defer alloc.free(rep.bytes);
+    try std.testing.expectEqual(@as(usize, 25), rep.start_col);
+}
+
+test "cellReplacement STYLED 2-cell glyph still shifts at the right edge" {
+    const alloc = std.heap.page_allocator;
+    const old_block = wmod.ambig_block;
+    wmod.ambig_block = 2;
+    defer wmod.ambig_block = old_block;
+    const styled = "\x1b[38;5;245m\u{2588}\x1b[0m"; // SGR + █ (2 cells here)
+    const rep = try cellReplacement(alloc, "abcdef", 5, styled, false);
+    defer alloc.free(rep.bytes);
+    try std.testing.expectEqual(@as(usize, 4), rep.start_col);
+}
+
+test "replaceCell STYLED 1-cell glyph keeps the surrounding content" {
+    // Sibling regression: replaceCell's skip-after logic must not eat tail
+    // columns when the styled glyph measures its real (1-cell) width.
+    const alloc = std.heap.page_allocator;
+    const styled = "\x1b[38;5;245m\u{2502}\x1b[0m"; // SGR + │ (1 cell)
+    const out = try replaceCell(alloc, "abcdef", 2, styled, false);
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings("ab" ++ "\x1b[0m" ++ styled ++ "\x1b[0m" ++ "def", out);
 }
 
 test "SgrState tracks bold and colours independently" {

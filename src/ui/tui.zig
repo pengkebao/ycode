@@ -8994,6 +8994,17 @@ pub const TUI = struct {
                 scrollbarGlyphInto(&gbuf, theme.fgStr(.scrollbarThumb), "\u{2503}")
             else
                 scrollbarGlyphInto(&gbuf, theme.fgStr(.scrollbarTrack), "\u{2502}");
+            // A kitty image line is ONE APC escape: compositing the glyph
+            // into it (cellReplacement) would copy the whole payload back
+            // into the frame. Paint the bare glyph at the column instead —
+            // the placement floats above the cells either way.
+            if (image.isImageLine(new_lines[row])) {
+                var imv: [16]u8 = undefined;
+                const iml = ansi.moveTo(&imv, @intCast(row + 1), @intCast(col + 1));
+                out.appendSlice(self.alloc, imv[0..iml]) catch return;
+                out.appendSlice(self.alloc, glyph) catch return;
+                continue;
+            }
             // In auto mode the TRACK preserves the content cell's background
             // (pi), the THUMB is the position indicator and paints over any
             // block background.
@@ -9821,6 +9832,17 @@ pub const TUI = struct {
                     }
                 }
                 const r = image.rowsOf(painted_line) orelse 1;
+                // The wipes above cleared every covered row from column 1 —
+                // the scrollbar column included. Mark the band so the
+                // scrollbar pass below repaints the track/thumb there
+                // instead of trusting its per-row state (which still says
+                // "glyph present" and skipped the rows — the scrollbar then
+                // showed a gap exactly the height of the image).
+                {
+                    const mark_end = @min(self.scroll_glyphs.len, row + r);
+                    var mrow = row;
+                    while (mrow < mark_end) : (mrow += 1) self.scroll_glyphs[mrow] = 255;
+                }
                 const last: usize = @min(n, row + r);
                 // Advance at most to the screen bottom (moving past it would
                 // scroll the whole screen and desync the model).
