@@ -18,6 +18,9 @@
 
 ### 修复
 
+- **工具开关「只能开一个」**：+/- 修饰符的 diff 基准之前是解析后的当前集（已吸收早期自定义），保存 B 时 A 的修饰符丢失——开 find 就把 grep 关掉。基准改为内置默认集（`get_settings` 新增 `builtinDefaultTools`）。
+- **权限模式保存无效（项目 overlay 遮蔽）**：项目 `.ycode/settings.json` 里的 `permissionMode` 在 reload 时总是覆盖全局值，UI 弹回原值。全局作用域保存 `permissionMode` 时自动 strip 项目 overlay 的同名键。
+- **旧 Service Worker 回退无 ⚙ 按钮的旧页面**：sw.js 导航请求是 network-first + 缓存回退，服务器不可达时端出 v0.4.7 时代的缓存 index.html（无 ⚙ 按钮、无 stale-worker guard），旧页面又永远检测不到自己过期。导航改 network-only：服务器死了就诚实失败，不再回退旧壳。
 - **设置页保存后切 section 往返显示旧值**：`data` 是打开设置页时缓存的 `get_settings` 快照，保存成功后不刷新——拨工具开关 toast 显示已保存（settings.json 确实改了），切到别的 section 再切回却显示保存前的值，看起来像保存没生效。`saveSetting` 成功后现在失效快照并重新拉取渲染，所有 section 的即时保存都受益。
 - **`get_settings` 输出的 `permission.default` 多一个引号（`""allow""`）导致整个响应非法 JSON**：设置页所有 section 永久「加载中…」（前端 `JSON.parse` 静默丢弃），curl 肉眼不可见、浏览器 fetch-stream 才能定位。此前 MCP env 双引号是同类问题的一处，这处是第二处。
 - **`get_settings` 响应被 MCP env 双重引号破坏成非法 JSON**：`jsonMcpServer` 的 env 块在 `escape()`（自带引号）外又手动加了一层引号，生成 `""NODE_PATH"":""/path""`——整个响应变成非法 JSON，前端 `JSON.parse` 静默丢弃，设置页永远「加载中…」。只影响 mcp.json 里带 `env` 的服务器（mock 测试环境没有，之前验证没抓到）。env 键值改走 `escape()` 单引号，加回归测试。
