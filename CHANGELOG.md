@@ -14,6 +14,7 @@
 
 - **Web「模型设置」section 细化**：供应商列表带模型数角标；API 协议下拉按 wire protocol 过滤；「拉取模型」按钮（OpenAI 兼容端点 `GET {baseUrl}/models`，已有模型保留用户编辑的 ctx/max/reasoning 不覆盖，新模型追加，双重去重）；API Key 留空保留原值（浅合并）。
 - **Web「MCP 服务器」section 细化**：全局（~/.ycode/mcp.json）/项目（.ycode/mcp.json）两段独立列表（`loadSplit` 拆分，不再合并），项目同名条目带「覆盖全局」徽标；每条支持启用/禁用切换、齿轮图标行内编辑（stdio: command/args/env；http: url/headers）、删除；添加表单支持类型（stdio/http）+ 作用域（全局/项目）+ 环境变量；表单两列 grid 对齐。
+- **Web 工具开关拨动即保存**：内置工具开关之前只改本地状态、要点「应用工具开关」按钮才落盘——拨了不点按钮，重进页面还是原状态，容易被误认为开关不生效。现在与其余 section 一致：拨动即持久化 + 热生效，按钮移除。
 
 ### 修复
 
