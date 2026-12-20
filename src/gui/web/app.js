@@ -20,13 +20,48 @@ let booted = false;
 
 // ---- RPC ----------------------------------------------------------------
 
-function rpc(type, params = {}) {
+// Wait (bounded) until the SSE stream is up. The RPC response comes back ON
+// that stream, so a POST issued before it exists broadcasts to zero
+// subscribers and the awaiting promise never resolves — the settings-page
+// deep-link hit exactly this (page opens at script load, boot() still
+// awaiting /api/health, first get_settings lost forever).
+function rpcGuard(id, timeoutMs) {
   return new Promise((resolve) => {
+    if (state.connected) return resolve(true);
+    const t0 = Date.now();
+    const iv = setInterval(() => {
+      if (state.connected) { clearInterval(iv); resolve(true); }
+      else if (Date.now() - t0 > timeoutMs) { clearInterval(iv); resolve(false); }
+    }, 50);
+  });
+}
+
+function rpc(type, params = {}) {
+  return new Promise(async (resolve) => {
     const id = `c${++rpcSeq}`;
-    pending.set(id, resolve);
     const body = { type, id, ...params };
     // Multi-session: RPCs address the ACTIVE tab (tag 0 = boot session).
     if (state.activeTag) body.tag = state.activeTag;
+    const ok = await rpcGuard(id, 15000);
+    if (!ok) {
+      resolve({ type: 'response', id, command: type, success: false, error: 'not connected' });
+      return;
+    }
+    pending.set(id, resolve);
+    // Bounded: a response lost in a reconnect gap (POST went out, the SSE
+    // stream dropped before the reply arrived) would otherwise hang the
+    // caller forever. The timeout answers with an error; callers that can
+    // afford it retry. Excluded: turn commands whose reply legitimately
+    // arrives only when the turn ENDS (minutes later) — a 30s timeout would
+    // report "发送失败" while the turn is still streaming fine.
+    const longRunning = type === 'prompt' || type === 'steer' || type === 'follow_up' || type === 'bash';
+    if (!longRunning) {
+      setTimeout(() => {
+        if (pending.delete(id)) {
+          resolve({ type: 'response', id, command: type, success: false, error: 'timeout' });
+        }
+      }, 30000);
+    }
     fetch('/api/rpc', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },

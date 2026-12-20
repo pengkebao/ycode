@@ -44,25 +44,6 @@ export function openSettings(section) {
   }
 }
 
-// Wait until the app's SSE stream is connected (state.connected flips in
-// connect().onopen). get_settings is a read-only command whose response is
-// broadcast on that stream — if we POST before the stream exists, the
-// broadcast reaches zero subscribers and the awaiting promise never
-// resolves (the page opens, fetches, and then sits blank forever). Boot
-// order: boot() awaits /api/health before connect(), while the deep-link
-// fires synchronously at script load — so on a reload that lands on
-// #settings/<section> the race is real, not theoretical.
-function whenConnected(timeoutMs) {
-  return new Promise((resolve) => {
-    if (api.state && api.state.connected) return resolve();
-    const t0 = Date.now();
-    const iv = setInterval(() => {
-      if (api.state && api.state.connected) { clearInterval(iv); resolve(); }
-      else if (Date.now() - t0 > timeoutMs) { clearInterval(iv); resolve(); }
-    }, 50);
-  });
-}
-
 export function closeSettings() {
   if (!open) return;
   open = false;
@@ -104,7 +85,12 @@ export function initSettings(opts) {
   if (m && SECTIONS.some((s) => s.id === m[1])) openSettings(m[1]);
   window.addEventListener('hashchange', () => {
     const mm = location.hash.match(/^#settings\/([a-z]+)$/);
-    if (mm && SECTIONS.some((s) => s.id === mm[1])) { activeId = mm[1]; if (open) render(); }
+    if (mm && SECTIONS.some((s) => s.id === mm[1])) {
+      // Same-document navigation (address bar / in-app link to #settings/…
+      // while the app is already loaded): open the page, not just re-render.
+      if (!open) openSettings(mm[1]);
+      else { activeId = mm[1]; render(); }
+    }
     else if (!location.hash.startsWith('#settings/') && open) closeSettings();
   });
   document.getElementById('settings-search').addEventListener('input', (e) => {
@@ -114,14 +100,26 @@ export function initSettings(opts) {
 
 // ---- data --------------------------------------------------------------------
 async function ensureLoaded() {
-  await whenConnected(10000);
-  const r = await api.rpc('get_settings');
-  if (!r.success) {
-    api.toast(r.error || '加载设置失败', true);
-    return;
+  // Retry loop: the deep-link path opens the page BEFORE the app's SSE
+  // stream is up (boot() awaits /api/health before connect()), and the
+  // get_settings response comes back ON that stream — a POST sent while the
+  // stream is down (or in a reconnect gap) broadcasts to zero subscribers
+  // and would hang forever. api.rpc now guards against both (waits for the
+  // connection, then bounds the round-trip), so a failed attempt resolves
+  // with an error and we simply retry. Each attempt is bounded, so the page
+  // always either renders or shows an error — it never sits on "加载中…"
+  // forever.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const r = await api.rpc('get_settings');
+    if (r.success) {
+      data = r.data || {};
+      return data;
+    }
+    // Lost or failed: brief pause, then retry.
+    await new Promise((res) => setTimeout(res, 1000));
   }
-  data = r.data || {};
-  return data;
+  api.toast('加载设置失败，请刷新页面重试', true);
+  return;
 }
 
 // Save one settings.json key. Optimistic: apply locally, then persist.
