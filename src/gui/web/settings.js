@@ -1036,8 +1036,9 @@ function renderMcp(d, el, api2) {
       // Click the card → inline edit form (add with the same name IS an
       // update: mcp.addServer replaces the entry in place).
       const edit = document.createElement('button');
-      edit.className = 'btn ghost mcp-edit';
-      edit.textContent = '编辑';
+      edit.className = 'btn ghost icon mcp-edit';
+      edit.textContent = '⚙';
+      edit.title = '编辑';
       edit.addEventListener('click', () => {
         const box = document.createElement('div');
         box.className = 'mcp-edit-box';
