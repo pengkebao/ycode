@@ -18,6 +18,7 @@
 
 ### 修复
 
+- **设置页保存后切 section 往返显示旧值**：`data` 是打开设置页时缓存的 `get_settings` 快照，保存成功后不刷新——拨工具开关 toast 显示已保存（settings.json 确实改了），切到别的 section 再切回却显示保存前的值，看起来像保存没生效。`saveSetting` 成功后现在失效快照并重新拉取渲染，所有 section 的即时保存都受益。
 - **`get_settings` 输出的 `permission.default` 多一个引号（`""allow""`）导致整个响应非法 JSON**：设置页所有 section 永久「加载中…」（前端 `JSON.parse` 静默丢弃），curl 肉眼不可见、浏览器 fetch-stream 才能定位。此前 MCP env 双引号是同类问题的一处，这处是第二处。
 - **`get_settings` 响应被 MCP env 双重引号破坏成非法 JSON**：`jsonMcpServer` 的 env 块在 `escape()`（自带引号）外又手动加了一层引号，生成 `""NODE_PATH"":""/path""`——整个响应变成非法 JSON，前端 `JSON.parse` 静默丢弃，设置页永远「加载中…」。只影响 mcp.json 里带 `env` 的服务器（mock 测试环境没有，之前验证没抓到）。env 键值改走 `escape()` 单引号，加回归测试。
 - **Web 设置页刷新后空白/永远「加载中…」（deep-link 启动竞态）**：刷新/书签直接落在 `#settings/<section>` 时，deep-link 在脚本加载时就 `openSettings()` → `get_settings`，但 app 的 SSE 流要等 `/api/health` 完成后才建立——早发的响应广播给 0 个订阅者即丢失，`await rpc(...)` 永久挂起，页面卡在「加载中…」且无任何报错。现在三层防护：① `openSettings` 立即渲染（菜单是静态数据，不依赖 `data`）+「加载中…」占位，永远不再空白；② `api.rpc` 全局加连接守卫（SSE 未连上时先等，15s 上限）+ 30s 往返超时（回合类命令 prompt/steer/follow_up/bash 豁免——它们的响应本来就要等回合结束才回来），任何 RPC 不再可能永久挂起；③ `ensureLoaded` 失败自动重试 3 次（每次有界），断连窗口/响应丢失都会自动恢复。另外：同文档 hash 导航（地址栏敲 `#settings/…`）现在也会打开设置页。
