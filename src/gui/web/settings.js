@@ -951,22 +951,13 @@ function renderTools(d, el, api2) {
   el.appendChild(h1);
   const note1 = document.createElement('div');
   note1.className = 'smsg';
-  note1.textContent = '开关控制声明给模型的工具集（defaultTools）。初始状态取自当前设置；取消默认集里的工具记为 -name，开启默认集外的记为 +name，全部与默认一致则恢复默认。MCP 工具不受影响。';
+  note1.textContent = '开关控制声明给模型的工具集（defaultTools）。拨动即保存并热生效；取消默认集里的工具记为 -name，开启默认集外的记为 +name，全部与默认一致则恢复默认。MCP 工具不受影响。';
   el.appendChild(note1);
   const switches = new Map(); // name -> checkbox
-  for (const t of builtin) {
-    const def = defaultSet.includes(t.name);
-    // Initial state comes from the SETTING (defaultToolSet), not the live
-    // registry: tool_search flips `active` at runtime, and saving an
-    // untouched switch must not write a modifier for it.
-    const cb = toggle(el, t.name, def, () => {}, '');
-    cb.title = '默认集：' + (def ? '是' : '否') + (t.active !== def ? '（运行中已变更）' : '');
-    switches.set(t.name, cb);
-  }
-  const saveTools = document.createElement('button');
-  saveTools.className = 'btn primary';
-  saveTools.textContent = '应用工具开关';
-  saveTools.addEventListener('click', async () => {
+  // Immediate save (like every other section): flip a switch and it is
+  // persisted + hot-applied right away. No separate apply button — the
+  // button made it look like the toggle alone was a no-op.
+  const saveToolSwitches = async () => {
     const mods = [];
     for (const [name, cb] of switches) {
       const def = defaultSet.includes(name);
@@ -974,9 +965,17 @@ function renderTools(d, el, api2) {
       else if (def && !cb.checked) mods.push('-' + name);
     }
     const ok = await api2.saveSetting('defaultTools', mods.length ? mods : null, 'global');
-    if (ok) api2.toast(mods.length ? '已应用：' + mods.join(' ') : '已恢复默认工具集', false);
-  });
-  el.appendChild(saveTools);
+    if (ok) api2.toast(mods.length ? '已保存：' + mods.join(' ') : '已恢复默认工具集', false);
+  };
+  for (const t of builtin) {
+    const def = defaultSet.includes(t.name);
+    // Initial state comes from the SETTING (defaultToolSet), not the live
+    // registry: tool_search flips `active` at runtime, and saving an
+    // untouched switch must not write a modifier for it.
+    const cb = toggle(el, t.name, def, () => saveToolSwitches(), '');
+    cb.title = '默认集：' + (def ? '是' : '否') + (t.active !== def ? '（运行中已变更）' : '');
+    switches.set(t.name, cb);
+  }
 
   // ---- 3. permission rules ------------------------------------------
   // permissionGlobal is the RAW global-file object (project rules live in
