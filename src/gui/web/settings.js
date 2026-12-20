@@ -152,6 +152,12 @@ async function saveSetting(key, value, scope, onDone) {
     return false;
   }
   if (onDone) onDone();
+  // Invalidate the cached snapshot: `data` was fetched when the page opened,
+  // so leaving and re-entering a section would re-render the PRE-save values
+  // (the save itself succeeded — the stale view made it look like it didn't).
+  // Re-fetch and repaint so the UI always matches what is on disk.
+  data = null;
+  ensureLoaded().then(() => render());
   return true;
 }
 
