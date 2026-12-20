@@ -1021,7 +1021,8 @@ body.resizing iframe, body.resizing textarea { pointer-events: none; }
 .prov-ovr { font-size:11px; color:var(--warn, #d97706);
   border:1px solid color-mix(in srgb, var(--warn, #d97706) 40%, var(--border));
   border-radius:8px; padding:1px 7px; }
-.mcp-edit { align-self:flex-start; }
+.mcp-edit { align-self:flex-start; display:inline-flex; align-items:center; justify-content:center; }
+.mcp-gear { width:15px; height:15px; display:block; }
 .mcp-edit-box { margin-top:8px; padding:10px; border-radius:8px;
   border:1px solid var(--border); background:var(--bg-2);
   display:flex; flex-direction:column; gap:8px; }
