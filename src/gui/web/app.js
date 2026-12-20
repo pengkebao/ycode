@@ -7,7 +7,7 @@
 
 import { initialState, reduce, appendUser, appendSystem, appendError } from './state.js';
 import { Renderer } from './render.js';
-import { initSettings, settingsOpen } from './settings.js';
+import { initSettings, settingsOpen, settingsOnSessionChanged } from './settings.js';
 
 const state = initialState();
 const r = new Renderer(state, document);
@@ -104,6 +104,7 @@ async function openTab(opts) {
   if (r2.success) reduce(state, r2);
   const r3 = await rpc('get_state');
   if (r3.success) reduce(state, r3);
+  settingsOnSessionChanged(); // settings page follows the new project
   // get_state reset state.streaming for the NEW tab; the previous view's
   // busy state lives on in tabBusy (its engine keeps running). Recompute
   // like switchTab does, so the composer never steers into an idle engine.
@@ -135,6 +136,7 @@ async function switchTab(tag) {
   if (r2.success) reduce(state, r2);
   const r3 = await rpc('get_state');
   if (r3.success) reduce(state, r3);
+  settingsOnSessionChanged(); // settings page follows the new project
   // The composer status tag shows the ACTIVE tab's state, derived from the
   // per-tab maps: session A working while session B compacts must show
   // 工作中 when the user switches back to A (one global `compacting` flag
@@ -597,6 +599,7 @@ async function selectSession(x, quiet) {
   if (r2.success) reduce(state, r2);
   const r3 = await rpc('get_state');
   if (r3.success) reduce(state, r3);
+  settingsOnSessionChanged(); // settings page follows the new project
   // tab 0's engine now carries this session — keep the mapping fresh even
   // when the backend session event raced ahead of these RPCs.
   if (state.tabs[0]) state.tabs[0].sessionId = x.id;

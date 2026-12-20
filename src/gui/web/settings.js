@@ -27,6 +27,24 @@ let data = null;        // last get_settings payload (cached while open)
 let activeId = 'general';
 let api = null;         // { rpc, state, applyTheme, toast }
 let themes = null;      // list_themes payload (appearance only)
+// Project switcher: null = follow the active session's project (the default);
+// a fixed cwd = the user pinned another project from the dropdown.
+let targetCwd = null;
+
+/// The project the settings page currently targets: the pinned cwd, else the
+/// active session's project, else the boot cwd (the backend default).
+function targetProjectCwd() {
+  if (targetCwd) return targetCwd;
+  if (api && api.state && api.state.session && api.state.session.cwd) return api.state.session.cwd;
+  return null; // backend falls back to its boot cwd
+}
+
+/// The sidebar switched the active session: if the page is following (not
+/// pinned) and open, re-fetch for the new project.
+export function settingsOnSessionChanged() {
+  if (!open || targetCwd) return;
+  ensureLoaded().then(() => render());
+}
 
 // ---- open / close ------------------------------------------------------------
 export function openSettings(section) {
@@ -109,8 +127,9 @@ async function ensureLoaded() {
   // with an error and we simply retry. Each attempt is bounded, so the page
   // always either renders or shows an error — it never sits on "加载中…"
   // forever.
+  const cwd = targetProjectCwd();
   for (let attempt = 0; attempt < 3; attempt++) {
-    const r = await api.rpc('get_settings');
+    const r = await api.rpc('get_settings', cwd ? { cwd } : {});
     if (r.success) {
       data = r.data || {};
       return data;
@@ -159,6 +178,49 @@ function renderMenu() {
   foot.title = data ? data.agentDir : '';
 }
 
+// Project switcher bar at the top of the settings content: "follow the
+// active session" (default) or pin any known project. Switching re-fetches
+// get_settings for that project — the backend answers with THAT project's
+// overlay/memory/mcp/skills/trust.
+function renderProjectSwitcher(content) {
+  const wrap = document.createElement('div');
+  wrap.className = 'proj-switch';
+  const label = document.createElement('span');
+  label.className = 'proj-switch-label';
+  label.textContent = '项目';
+  const sel = document.createElement('select');
+  sel.className = 'select sfield proj-switch-sel';
+  const follow = document.createElement('option');
+  follow.value = '';
+  const sess = api.state && api.state.session && api.state.session.cwd;
+  follow.textContent = '跟随当前会话' + (sess ? '（' + sess.split('/').filter(Boolean).pop() + '）' : '');
+  sel.appendChild(follow);
+  const projects = (api.state && api.state.projects) || [];
+  for (const p of projects) {
+    const o = document.createElement('option');
+    o.value = p.cwd;
+    o.textContent = (p.name || p.cwd) + ' · ' + p.cwd;
+    sel.appendChild(o);
+  }
+  sel.value = targetCwd || '';
+  if (sel.value !== (targetCwd || '')) {
+    // The followed/pinned project is not in the sidebar list yet (e.g. the
+    // session's project is unknown): still show it so the UI matches state.
+    const o = document.createElement('option');
+    o.value = targetCwd || '';
+    o.textContent = targetCwd || '（未知）';
+    sel.appendChild(o);
+    sel.value = targetCwd || '';
+  }
+  sel.addEventListener('change', () => {
+    targetCwd = sel.value || null;
+    data = null;
+    ensureLoaded().then(() => render());
+  });
+  wrap.append(label, sel);
+  content.appendChild(wrap);
+}
+
 function filterMenu(q) {
   const items = [...document.querySelectorAll('#settings-menu .sm-item')];
   const groups = [...document.querySelectorAll('#settings-menu .sm-group')];
@@ -183,6 +245,7 @@ function render() {
   renderMenu(); // menu is static data — paint it even before data arrives
   const content = document.getElementById('settings-content');
   content.textContent = '';
+  renderProjectSwitcher(content);
   if (!data) {
     const p = document.createElement('p');
     p.className = 'smsg';
@@ -598,7 +661,8 @@ function paintModelsDetail(d, detail, api2) {
 
 // Re-fetch get_settings and update the module-level `data` + re-render.
 async function refreshSettings(api2) {
-  const r = await api2.rpc('get_settings');
+  const cwd = targetProjectCwd();
+  const r = await api2.rpc('get_settings', cwd ? { cwd } : {});
   if (!r.success) return;
   data = r.data || {};
   if (open) render();
@@ -654,7 +718,7 @@ function renderMemory(d, el, api2) {
       rm.title = '删除这条记忆';
       rm.addEventListener('click', async () => {
         if (!confirm('删除这条记忆？\n' + e.text)) return;
-        const r = await api2.rpc('set_memory', { action: 'forget', scope, target: 'long_term', needle: e.text });
+        const r = await api2.rpc('set_memory', { action: 'forget', scope, target: 'long_term', needle: e.text, cwd: targetProjectCwd() });
         if (!r.success) { api2.toast(r.error || '删除失败', true); return; }
         api2.toast('已删除', false);
         await refreshSettings(api2);
@@ -680,7 +744,7 @@ function renderMemory(d, el, api2) {
       const text = ta.value.trim();
       if (!text) { api2.toast('内容不能为空', true); return; }
       addBtn.disabled = true;
-      const r = await api2.rpc('set_memory', { action: 'write', scope, target: targetSel.value, text });
+      const r = await api2.rpc('set_memory', { action: 'write', scope, target: targetSel.value, text, cwd: targetProjectCwd() });
       addBtn.disabled = false;
       if (!r.success) { api2.toast(r.error || '保存失败', true); return; }
       api2.toast('已添加', false);
@@ -765,7 +829,7 @@ function renderMcp(d, el, api2) {
     del.title = '删除';
     del.addEventListener('click', async () => {
       if (!confirm('删除 MCP 服务器 ' + s.name + '？')) return;
-      const r = await api2.rpc('set_mcp', { action: 'remove', name: s.name, scope: s.source === 'project' ? 'project' : 'global' });
+      const r = await api2.rpc('set_mcp', { action: 'remove', name: s.name, scope: s.source === 'project' ? 'project' : 'global', cwd: targetProjectCwd() });
       if (!r.success) { api2.toast(r.error || '删除失败', true); return; }
       api2.toast('已删除', false);
       await refreshSettings(api2);
@@ -804,7 +868,7 @@ function renderMcp(d, el, api2) {
     const cmd = cInp.value.trim();
     if (!name || !cmd) { api2.toast('名称和命令必填', true); return; }
     const args = aInp.value.trim() ? aInp.value.trim().split(/\s+/) : [];
-    const r = await api2.rpc('set_mcp', { action: 'add', name, scope: 'global', server: { command: cmd, args, enabled: true } });
+    const r = await api2.rpc('set_mcp', { action: 'add', name, scope: 'global', server: { command: cmd, args, enabled: true }, cwd: targetProjectCwd() });
     if (!r.success) { api2.toast(r.error || '添加失败', true); return; }
     api2.toast('已添加', false);
     await refreshSettings(api2);
@@ -856,19 +920,19 @@ function renderProject(d, el, api2) {
   // d.settings and write back the whole object, preserving the sibling field.
   const s = d.settings || {};
   toggle(el, '记忆用全局', s.memoryUseGlobal !== false, async (v) => {
-    const r = await api2.rpc('set_setting', { key: 'memory', value: { useGlobal: v, useProject: s.memoryUseProject !== false }, scope: 'project' });
+    const r = await api2.rpc('set_setting', { key: 'memory', value: { useGlobal: v, useProject: s.memoryUseProject !== false }, scope: 'project', cwd: targetProjectCwd() });
     if (!r.success) { api2.toast(r.error || '保存失败', true); return; }
     api2.toast('已更新', false);
     await refreshSettings(api2);
   }, 'false = 只用项目 <项目>/.ycode/memory/');
   toggle(el, '记忆用项目', s.memoryUseProject !== false, async (v) => {
-    const r = await api2.rpc('set_setting', { key: 'memory', value: { useGlobal: s.memoryUseGlobal !== false, useProject: v }, scope: 'project' });
+    const r = await api2.rpc('set_setting', { key: 'memory', value: { useGlobal: s.memoryUseGlobal !== false, useProject: v }, scope: 'project', cwd: targetProjectCwd() });
     if (!r.success) { api2.toast(r.error || '保存失败', true); return; }
     api2.toast('已更新', false);
     await refreshSettings(api2);
   }, 'false = 不读项目记忆');
   toggle(el, 'MCP 用全局服务器', s.mcpUseGlobal !== false, async (v) => {
-    const r = await api2.rpc('set_setting', { key: 'mcp', value: { useGlobal: v }, scope: 'project' });
+    const r = await api2.rpc('set_setting', { key: 'mcp', value: { useGlobal: v }, scope: 'project', cwd: targetProjectCwd() });
     if (!r.success) { api2.toast(r.error || '保存失败', true); return; }
     api2.toast('已更新', false);
     await refreshSettings(api2);

@@ -44,6 +44,7 @@ const sp = @import("system_prompt.zig");
 const ui_theme = @import("../ui/theme.zig");
 const mcp = @import("mcp.zig");
 const memory = @import("memory.zig");
+const trust = @import("trust.zig");
 const gui_server = @import("../gui/server.zig");
 
 /// Commands that only READ session/context state. They bypass the job
@@ -95,6 +96,7 @@ pub const Rpc = struct {
     /// (see configureSkills). Borrowed.
     home_dir: ?[]const u8 = null,
     project_trusted: bool = true,
+    trust_store: ?*trust.Store = null,
     /// System-prompt flags for the `<model>` section rebuild on model swap
     /// (pi 1.9.1). null = none (the TUI carries them itself; the RPC modes
     /// don't take --append-system-prompt in practice).
@@ -212,6 +214,30 @@ pub const Rpc = struct {
     pub fn configureSkills(self: *Rpc, home_dir: ?[]const u8, project_trusted: bool) void {
         self.home_dir = home_dir;
         self.project_trusted = project_trusted;
+    }
+
+    /// Trust store for per-project trust resolution. The web settings page
+    /// can target a project OTHER than the boot cwd (get_settings/set_*
+    /// carry a cwd); projectTrustedFor resolves that target. null (TUI /
+    /// stdio) → the boot resolution stands.
+    pub fn configureTrust(self: *Rpc, store: ?*trust.Store) void {
+        self.trust_store = store;
+    }
+
+    /// Trust decision for an arbitrary project dir (same resolution as
+    /// main.zig's startup block, minus the interactive ask): saved
+    /// decision → no gated resources → defaultProjectTrust. The boot cwd
+    /// always answers with the startup decision (already resolved).
+    fn projectTrustedFor(self: *Rpc, cwd: []const u8) bool {
+        if (std.mem.eql(u8, cwd, self.cwd_abs)) return self.project_trusted;
+        const store = self.trust_store orelse return false; // conservative
+        if (store.get(cwd)) |d| return d;
+        if (!trust.hasTrustRequiringResources(self.alloc, self.io, cwd, self.home_dir)) return true;
+        return switch (self.cfg.default_project_trust) {
+            .always => true,
+            .never => false,
+            .ask => false,
+        };
     }
 
     /// Take the lock for the session that is already active at startup
@@ -2026,17 +2052,31 @@ pub const Rpc = struct {
         defer o.deinit();
         try o.appendSlice("{");
 
+        // The page may target a project OTHER than the boot cwd (the project
+        // switcher follows the active session): `cwd` in the RPC payload
+        // wins. The live cfg only carries the boot project's overlay, so for
+        // a different target we temporarily re-point it and restore at the
+        // end — under read_mutex, the running turn is the only other
+        // accessor, and it only reads scalars for a few instructions.
+        const target_cwd = job.cwd orelse self.cwd_abs;
+        const target_trusted = self.projectTrustedFor(target_cwd);
+        var swapped = false;
+
         // ---- version / paths ------------------------------------------
         try o.appendSlice("\"version\":");
         try escape(&o, gui_server.build_version);
         try o.appendSlice(",\"agentDir\":");
         try escape(&o, self.cfg.base_dir);
         try o.appendSlice(",\"projectCwd\":");
-        try escape(&o, self.cwd_abs);
+        try escape(&o, target_cwd);
         try o.appendSlice(",\"projectTrusted\":");
-        try o.print("{s}", .{if (self.project_trusted) "true" else "false"});
+        try o.print("{s}", .{if (target_trusted) "true" else "false"});
 
         // ---- live settings snapshot (global + project overlay) ---------
+        if (!std.mem.eql(u8, target_cwd, self.cwd_abs)) {
+            self.cfg.reloadSettings(self.alloc, self.io, target_cwd, target_trusted) catch {};
+            swapped = true;
+        }
         const c = self.cfg;
         try o.appendSlice(",\"settings\":{");
         try o.appendSlice("\"theme\":");
@@ -2168,7 +2208,7 @@ pub const Rpc = struct {
         // ---- MCP servers (user + project merged) ------------------------
         try o.appendSlice(",\"mcp\":[");
         const user_mcp = std.fmt.allocPrint(self.alloc, "{s}/mcp.json", .{self.cfg.base_dir}) catch null;
-        const proj_mcp = std.fmt.allocPrint(self.alloc, "{s}/.ycode/mcp.json", .{self.cwd_abs}) catch null;
+        const proj_mcp = std.fmt.allocPrint(self.alloc, "{s}/.ycode/mcp.json", .{target_cwd}) catch null;
         if (user_mcp) |up| {
             defer self.alloc.free(up);
             if (proj_mcp) |pp| {
@@ -2196,7 +2236,7 @@ pub const Rpc = struct {
                 self.alloc.free(d);
             } else try o.appendSlice("\"global\":\"\"");
         } else try o.appendSlice("\"global\":\"\"");
-        const pmem = std.fmt.allocPrint(self.alloc, "{s}/.ycode/memory/MEMORY.md", .{self.cwd_abs}) catch null;
+        const pmem = std.fmt.allocPrint(self.alloc, "{s}/.ycode/memory/MEMORY.md", .{target_cwd}) catch null;
         if (pmem) |mp| {
             defer self.alloc.free(mp);
             const data = std.Io.Dir.cwd().readFileAlloc(self.io, mp, self.alloc, .limited(1 << 16)) catch null;
@@ -2210,7 +2250,7 @@ pub const Rpc = struct {
 
         // ---- skills (discovered, same gate as the prompt) ---------------
         try o.appendSlice(",\"skills\":[");
-        var disc = skills.discover(self.alloc, self.io, self.cfg.base_dir, self.cwd_abs, self.home_dir, self.project_trusted) catch null;
+        var disc = skills.discover(self.alloc, self.io, self.cfg.base_dir, target_cwd, self.home_dir, target_trusted) catch null;
         if (disc) |*d| {
             defer d.deinit(self.alloc);
             for (d.skills, 0..) |sk, i| {
@@ -2222,6 +2262,10 @@ pub const Rpc = struct {
 
         try o.append('}');
         self.okData(job.id, "get_settings", o.items) catch {};
+        // Restore the boot project's overlay (see the swap above).
+        if (swapped) {
+            self.cfg.reloadSettings(self.alloc, self.io, self.cwd_abs, self.project_trusted) catch {};
+        }
     }
 
 /// JSON string field of a provider/model object (or "" when absent).
@@ -2337,10 +2381,14 @@ fn jsonSkill(o: *std.array_list.Managed(u8), sk: skills.Skill) !void {
             self.fail(job.id, "set_setting", em) catch {};
             return;
         }
+        // The page may target a project OTHER than the boot cwd (project
+        // switcher). The live cfg only follows the boot project, so the
+        // hot-reload below applies only when the target IS the boot project.
+        const target_cwd = job.cwd orelse self.cwd_abs;
         // Read-modify-write the target file (persistSettings style: parse the
         // whole object in one arena, put the key, stringify, write back).
         const path = if (project)
-            std.fmt.allocPrint(self.alloc, "{s}/.ycode/settings.json", .{self.cwd_abs}) catch return
+            std.fmt.allocPrint(self.alloc, "{s}/.ycode/settings.json", .{target_cwd}) catch return
         else
             std.fmt.allocPrint(self.alloc, "{s}/settings.json", .{self.cfg.base_dir}) catch return;
         defer self.alloc.free(path);
@@ -2374,7 +2422,7 @@ fn jsonSkill(o: *std.array_list.Managed(u8), sk: skills.Skill) !void {
         };
         defer arena.free(out);
         if (project) {
-            const dir_path = std.fmt.allocPrint(self.alloc, "{s}/.ycode", .{self.cwd_abs}) catch return;
+            const dir_path = std.fmt.allocPrint(self.alloc, "{s}/.ycode", .{target_cwd}) catch return;
             defer self.alloc.free(dir_path);
             std.Io.Dir.cwd().createDirPath(self.io, dir_path) catch {};
         }
@@ -2386,7 +2434,10 @@ fn jsonSkill(o: *std.array_list.Managed(u8), sk: skills.Skill) !void {
         // /reload does the same). Global scope re-reads globals + the project
         // overlay; project scope re-applies just the overlay.
         if (project) {
-            self.cfg.loadProjectSettings(self.alloc, self.io, self.cwd_abs) catch {};
+            // Only re-apply the overlay for the project the live cfg carries.
+            if (std.mem.eql(u8, target_cwd, self.cwd_abs)) {
+                self.cfg.loadProjectSettings(self.alloc, self.io, self.cwd_abs) catch {};
+            }
         } else {
             self.cfg.reloadSettings(self.alloc, self.io, self.cwd_abs, self.project_trusted) catch {};
         }
@@ -2563,8 +2614,9 @@ fn jsonSkill(o: *std.array_list.Managed(u8), sk: skills.Skill) !void {
             }
             break :blk false;
         };
+        const target_cwd = job.cwd orelse self.cwd_abs;
         const path = if (project)
-            std.fmt.allocPrint(self.alloc, "{s}/.ycode/mcp.json", .{self.cwd_abs}) catch return
+            std.fmt.allocPrint(self.alloc, "{s}/.ycode/mcp.json", .{target_cwd}) catch return
         else
             std.fmt.allocPrint(self.alloc, "{s}/mcp.json", .{self.cfg.base_dir}) catch return;
         defer self.alloc.free(path);
@@ -2583,7 +2635,7 @@ fn jsonSkill(o: *std.array_list.Managed(u8), sk: skills.Skill) !void {
         if (mcp.Manager.getGlobal()) |mgr| {
             const user_mcp = std.fmt.allocPrint(self.alloc, "{s}/mcp.json", .{self.cfg.base_dir}) catch return;
             defer self.alloc.free(user_mcp);
-            const proj_mcp = std.fmt.allocPrint(self.alloc, "{s}/.ycode/mcp.json", .{self.cwd_abs}) catch return;
+            const proj_mcp = std.fmt.allocPrint(self.alloc, "{s}/.ycode/mcp.json", .{target_cwd}) catch return;
             defer self.alloc.free(proj_mcp);
             const cfgs = mcp.loadConfig(self.alloc, self.io, user_mcp, proj_mcp) catch null;
             if (cfgs) |cs| {
@@ -2638,8 +2690,9 @@ fn jsonSkill(o: *std.array_list.Managed(u8), sk: skills.Skill) !void {
         var paths: memory.Paths = undefined;
         var project_dir: ?[]u8 = null;
         if (std.ascii.eqlIgnoreCase(scope_s, "project")) {
-            if (self.project_trusted) {
-                project_dir = try std.fmt.allocPrint(self.alloc, "{s}/.ycode", .{self.cwd_abs});
+            const target_cwd = job.cwd orelse self.cwd_abs;
+            if (self.projectTrustedFor(target_cwd)) {
+                project_dir = try std.fmt.allocPrint(self.alloc, "{s}/.ycode", .{target_cwd});
                 defer self.alloc.free(project_dir.?);
                 paths = try memory.Paths.init(self.alloc, project_dir.?);
             } else {
