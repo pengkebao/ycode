@@ -151,3 +151,34 @@ test "firstPorcelainStatus: XY mapping incl. untracked/rename lines" {
     try std.testing.expectEqualStrings("", rpcmod.Rpc.firstPorcelainStatus(""));
     try std.testing.expectEqualStrings("", rpcmod.Rpc.firstPorcelainStatus("\n\n"));
 }
+
+test "jsonMcpServer: env values with colons/special chars stay valid JSON" {
+    // Regression: the env block used to hand-quote around escape() output,
+    // producing ""NODE_PATH"":""/x"" — the whole get_settings response
+    // became invalid JSON and the web page's JSON.parse silently dropped
+    // it (settings page stuck on "loading…" forever).
+    const mcp = @import("src/core/mcp.zig");
+    var env: [1]mcp.EnvVar = .{ .{ .key = "NODE_PATH", .value = "/Users/x/node_modules" } };
+    var args: [1][]const u8 = .{ "--headless" };
+    const cfg = mcp.ServerConfig{
+        .name = "playwright",
+        .command = "node",
+        .args = &args,
+        .env = &env,
+        .source = "user",
+        .exposure = "codemode",
+    };
+    var out = std.array_list.Managed(u8).init(std.testing.allocator);
+    defer out.deinit();
+    try rpcmod.Rpc.jsonMcpServer(&out, cfg);
+    // Must parse as a JSON object, and the env pair must survive intact.
+    const parsed = std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.items, .{}) catch {
+        std.debug.print("INVALID JSON: {s}\n", .{out.items});
+        @panic("jsonMcpServer output is not valid JSON");
+    };
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    const e = root.get("env").?.object.get("NODE_PATH").?.string;
+    try std.testing.expectEqualStrings("/Users/x/node_modules", e);
+    try std.testing.expectEqualStrings("user", root.get("source").?.string);
+}

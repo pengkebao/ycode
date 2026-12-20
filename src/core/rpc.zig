@@ -2258,7 +2258,7 @@ fn jsonApiKeyTail(o: *std.array_list.Managed(u8), prov: std.json.ObjectMap) !voi
         }
     }
 
-fn jsonMcpServer(o: *std.array_list.Managed(u8), s: mcp.ServerConfig) !void {
+pub fn jsonMcpServer(o: *std.array_list.Managed(u8), s: mcp.ServerConfig) !void {
         try o.append('{');
         try o.appendSlice("\"name\":");
         try escape(o, s.name);
@@ -2285,11 +2285,13 @@ fn jsonMcpServer(o: *std.array_list.Managed(u8), s: mcp.ServerConfig) !void {
             try o.appendSlice(",\"env\":{");
             for (s.env, 0..) |e, i| {
                 if (i > 0) try o.append(',');
-                try o.appendSlice("\"");
+                // escape() emits the value WITH its own quotes — no manual
+                // quoting (the same double-quote bug the source field had:
+                // "\"NODE_PATH\"\":\"\"/path\"\"" breaks the whole response's
+                // JSON and the web page's JSON.parse silently drops it).
                 try escape(o, e.key);
-                try o.appendSlice("\":\"");
+                try o.append(':');
                 try escape(o, e.value);
-                try o.append('"');
             }
             try o.append('}');
         }
