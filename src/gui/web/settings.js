@@ -1093,14 +1093,17 @@ function renderMcp(d, el, api2) {
   const cInp = f('命令', 'command，如 npx');
   const aInp = f('参数', 'args，空格分隔，如 -y @modelcontextprotocol/server-filesystem /path');
   const uInp = f('URL', 'https://…（http 类型必填）');
-  uInp.style.display = 'none';
   const eInp = f('环境变量', 'KEY=VALUE 空格分隔（可选）');
-  kindSel.addEventListener('change', () => {
+  // Hide the WHOLE row (label + input) for the inactive kind — hiding the
+  // input alone left a dangling "URL" label under stdio.
+  const syncKind = () => {
     const isHttp = kindSel.value === 'http';
-    uInp.style.display = isHttp ? '' : 'none';
+    uInp.closest('.srow').style.display = isHttp ? '' : 'none';
     cInp.closest('.srow').style.display = isHttp ? 'none' : '';
     aInp.closest('.srow').style.display = isHttp ? 'none' : '';
-  });
+  };
+  kindSel.addEventListener('change', syncKind);
+  syncKind();
   const addBtn = document.createElement('button');
   addBtn.className = 'btn primary';
   addBtn.textContent = '添加';
