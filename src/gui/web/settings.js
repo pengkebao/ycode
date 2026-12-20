@@ -196,7 +196,10 @@ function renderProjectSwitcher(content) {
   follow.textContent = '跟随当前会话' + (sess ? '（' + sess.split('/').filter(Boolean).pop() + '）' : '');
   sel.appendChild(follow);
   const projects = (api.state && api.state.projects) || [];
+  const seen = new Set();
   for (const p of projects) {
+    if (seen.has(p.cwd)) continue; // the sidebar can list a cwd twice
+    seen.add(p.cwd);
     const o = document.createElement('option');
     o.value = p.cwd;
     o.textContent = (p.name || p.cwd) + ' · ' + p.cwd;
