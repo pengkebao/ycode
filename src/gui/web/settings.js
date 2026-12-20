@@ -1037,7 +1037,7 @@ function renderMcp(d, el, api2) {
       // update: mcp.addServer replaces the entry in place).
       const edit = document.createElement('button');
       edit.className = 'btn ghost icon mcp-edit';
-      edit.textContent = '⚙';
+      edit.textContent = '✎';
       edit.title = '编辑';
       edit.addEventListener('click', () => {
         const box = document.createElement('div');
