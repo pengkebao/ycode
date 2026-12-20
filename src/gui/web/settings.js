@@ -927,44 +927,221 @@ function renderMemory(d, el, api2) {
 
 function renderTools(d, el, api2) {
   const s = d.settings || {};
-  // permissionMode
+  const reg = s.registryTools || [];
+  const defaultSet = s.defaultToolSet || [];
+  const builtin = reg.filter((t) => !t.mcp);
+  const mcpTools = reg.filter((t) => t.mcp);
+
+  // ---- 1. permission mode -------------------------------------------
   const pm = document.createElement('select');
   pm.className = 'select sfield';
-  pm.innerHTML = '<option value="off">关闭（off）</option><option value="strict">严格（strict）</option><option value="custom">自定义（custom）</option>';
+  pm.innerHTML = '<option value="off">关闭（off）— 不做权限检查</option><option value="strict">严格（strict）— ask 降级为 deny</option><option value="custom">自定义（custom）— 按下方规则</option>';
   pm.value = s.permissionMode || 'off';
   pm.addEventListener('change', () => api2.saveSetting('permissionMode', pm.value, 'global'));
-  row(el, '权限模式', pm, 'custom = 按 permission 规则；strict = ask 降级为 deny');
-  // defaultTools (null/empty = all). Editable comma-separated list; empty = all.
-  const dt = s.defaultTools;
-  const dtRow = row(el, '默认工具', null, '留空 = 全部工具；逗号分隔以限制可用工具');
-  const dtInp = document.createElement('input');
-  dtInp.className = 'sfield text';
-  dtInp.placeholder = '留空 = 全部工具';
-  dtInp.value = Array.isArray(dt) ? dt.join(', ') : '';
-  dtRow.querySelector('.srow-control').appendChild(dtInp);
-  const dtSave = document.createElement('button');
-  dtSave.className = 'btn ghost';
-  dtSave.textContent = '应用';
-  dtSave.addEventListener('click', async () => {
-    const raw = dtInp.value.trim();
-    const val = raw ? raw.split(',').map((x) => x.trim()).filter(Boolean) : null;
-    const r = await api2.rpc('set_setting', { key: 'defaultTools', value: val, scope: 'global' });
-    if (!r.success) { api2.toast(r.error || '保存失败', true); return; }
-    api2.toast('默认工具已更新', false);
-    await refreshSettings(api2);
+  row(el, '权限模式', pm, 'custom = 按下方规则逐条判定；strict = 所有 ask 直接 deny（无头安全）');
+
+  // ---- 2. builtin tool switches -------------------------------------
+  // defaultTools semantics (selection.zig): plain names REPLACE the default
+  // set; +name/-name MODIFIERS adjust it. The page shows one switch per
+  // builtin tool; saving diffs the switches against the resolved default
+  // set and writes the modifier list (empty diff = null = back to default).
+  const h1 = document.createElement('h3');
+  h1.className = 'sub-h';
+  h1.textContent = '内置工具（' + builtin.length + '）';
+  el.appendChild(h1);
+  const note1 = document.createElement('div');
+  note1.className = 'smsg';
+  note1.textContent = '开关控制声明给模型的工具集（defaultTools）。初始状态取自当前设置；取消默认集里的工具记为 -name，开启默认集外的记为 +name，全部与默认一致则恢复默认。MCP 工具不受影响。';
+  el.appendChild(note1);
+  const switches = new Map(); // name -> checkbox
+  for (const t of builtin) {
+    const def = defaultSet.includes(t.name);
+    // Initial state comes from the SETTING (defaultToolSet), not the live
+    // registry: tool_search flips `active` at runtime, and saving an
+    // untouched switch must not write a modifier for it.
+    const cb = toggle(el, t.name, def, () => {}, '');
+    cb.title = '默认集：' + (def ? '是' : '否') + (t.active !== def ? '（运行中已变更）' : '');
+    switches.set(t.name, cb);
+  }
+  const saveTools = document.createElement('button');
+  saveTools.className = 'btn primary';
+  saveTools.textContent = '应用工具开关';
+  saveTools.addEventListener('click', async () => {
+    const mods = [];
+    for (const [name, cb] of switches) {
+      const def = defaultSet.includes(name);
+      if (!def && cb.checked) mods.push('+' + name);
+      else if (def && !cb.checked) mods.push('-' + name);
+    }
+    const ok = await api2.saveSetting('defaultTools', mods.length ? mods : null, 'global');
+    if (ok) api2.toast(mods.length ? '已应用：' + mods.join(' ') : '已恢复默认工具集', false);
   });
-  dtRow.querySelector('.srow-control').appendChild(dtSave);
-  // commandTools
-  const ct = (d.settings && d.settings.commandTools) || [];
-  if (ct.length) {
-    const h = document.createElement('h3');
-    h.className = 'sub-h';
-    h.textContent = '命令工具（commandTools）';
-    el.appendChild(h);
-    for (const t of ct) {
+  el.appendChild(saveTools);
+
+  // ---- 3. permission rules ------------------------------------------
+  // permissionGlobal is the RAW global-file object (project rules live in
+  // the project file and are NOT edited here).
+  const pg = s.permissionGlobal || { tools: {}, bash: {}, default: 'allow' };
+  const h2 = document.createElement('h3');
+  h2.className = 'sub-h';
+  h2.textContent = '权限规则（全局 settings.json）';
+  el.appendChild(h2);
+  const note2 = document.createElement('div');
+  note2.className = 'smsg';
+  note2.textContent = '格式：模式 → 动作（allow / ask / deny），支持 * 通配；最后匹配的规则生效。工具规则按工具名匹配，bash 规则按命令前缀匹配（如 "git push*"）。';
+  el.appendChild(note2);
+  const rulesBox = document.createElement('div');
+  rulesBox.className = 'perm-rules';
+  el.appendChild(rulesBox);
+  const ruleState = { tools: Object.entries(pg.tools || {}), bash: Object.entries(pg.bash || {}) };
+  const paintRules = () => {
+    rulesBox.textContent = '';
+    for (const kind of ['tools', 'bash']) {
+      const kh = document.createElement('div');
+      kh.className = 'perm-kind';
+      kh.textContent = kind === 'tools' ? '工具（按工具名）' : 'bash（按命令模式）';
+      rulesBox.appendChild(kh);
+      const rows = [];
+      ruleState[kind].forEach(([pattern, action], idx) => {
+        const r = document.createElement('div');
+        r.className = 'perm-row';
+        const pin = document.createElement('input');
+        pin.className = 'sfield text perm-pattern';
+        pin.value = pattern;
+        pin.placeholder = kind === 'tools' ? '如 read / mcp__*' : '如 git push*';
+        pin.addEventListener('input', () => { ruleState[kind][idx][0] = pin.value; });
+        const sel = document.createElement('select');
+        sel.className = 'sfield select perm-action';
+        sel.innerHTML = '<option value="allow">allow</option><option value="ask">ask</option><option value="deny">deny</option>';
+        sel.value = action;
+        sel.addEventListener('change', () => { ruleState[kind][idx][1] = sel.value; });
+        const del = document.createElement('button');
+        del.className = 'btn ghost icon perm-del';
+        del.textContent = '✕';
+        del.title = '删除规则';
+        del.addEventListener('click', () => { ruleState[kind].splice(idx, 1); paintRules(); });
+        r.append(pin, sel, del);
+        rulesBox.appendChild(r);
+        rows.push(r);
+      });
+      const add = document.createElement('button');
+      add.className = 'btn ghost perm-add';
+      add.textContent = '+ 添加规则';
+      add.addEventListener('click', () => { ruleState[kind].push(['', 'deny']); paintRules(); });
+      rulesBox.appendChild(add);
+    }
+  };
+  paintRules();
+  const defSel = document.createElement('select');
+  defSel.className = 'select sfield';
+  defSel.innerHTML = '<option value="allow">allow（默认放行）</option><option value="ask">ask（默认询问）</option><option value="deny">deny（默认拒绝）</option>';
+  defSel.value = pg.default || 'allow';
+  row(el, '未匹配时', defSel, '没有任何规则命中时的动作（permission.default）');
+  const savePerm = document.createElement('button');
+  savePerm.className = 'btn primary';
+  savePerm.textContent = '保存权限规则';
+  savePerm.addEventListener('click', async () => {
+    const obj = {
+      tools: Object.fromEntries(ruleState.tools.filter(([p]) => p.trim())),
+      bash: Object.fromEntries(ruleState.bash.filter(([p]) => p.trim())),
+      default: defSel.value,
+    };
+    const ok = await api2.saveSetting('permission', obj, 'global');
+    if (ok) api2.toast('权限规则已保存', false);
+  });
+  el.appendChild(savePerm);
+
+  // ---- 4. command tools ---------------------------------------------
+  const h3 = document.createElement('h3');
+  h3.className = 'sub-h';
+  h3.textContent = '命令工具（commandTools）';
+  el.appendChild(h3);
+  const note3 = document.createElement('div');
+  note3.className = 'smsg';
+  note3.textContent = '把 shell 命令绑定为模型可调用的工具。argsStyle：stdin = JSON 参数整体写入 stdin；argv = 命令是模板，${key} 占位符用 schema 声明的属性替换。';
+  el.appendChild(note3);
+  const ct = s.commandTools || [];
+  const ctBox = document.createElement('div');
+  ctBox.className = 'ct-list';
+  el.appendChild(ctBox);
+  const ctState = ct.map((t) => ({ ...t }));
+  const paintCt = () => {
+    ctBox.textContent = '';
+    ctState.forEach((t, idx) => {
+      const card = document.createElement('div');
+      card.className = 'ct-card';
+      const name = document.createElement('input');
+      name.className = 'sfield text ct-name';
+      name.value = t.name || '';
+      name.placeholder = '工具名';
+      name.addEventListener('input', () => { t.name = name.value; });
+      const cmd = document.createElement('input');
+      cmd.className = 'sfield text ct-cmd';
+      cmd.value = t.command || '';
+      cmd.placeholder = '命令，如 ./scripts/deploy.sh ${target}';
+      cmd.addEventListener('input', () => { t.command = cmd.value; });
+      const desc = document.createElement('input');
+      desc.className = 'sfield text ct-desc';
+      desc.value = t.description || '';
+      desc.placeholder = '描述（给模型看的用途说明）';
+      desc.addEventListener('input', () => { t.description = desc.value; });
+      const style = document.createElement('select');
+      style.className = 'sfield select ct-style';
+      style.innerHTML = '<option value="stdin">stdin</option><option value="argv">argv（模板）</option>';
+      style.value = t.argsStyle || 'stdin';
+      style.addEventListener('change', () => { t.argsStyle = style.value; });
+      const timeout = document.createElement('input');
+      timeout.className = 'sfield text ct-timeout';
+      timeout.value = t.timeoutSec || '';
+      timeout.placeholder = '超时秒（默认 120）';
+      timeout.addEventListener('input', () => { t.timeoutSec = parseInt(timeout.value, 10) || 0; });
+      const del = document.createElement('button');
+      del.className = 'btn ghost icon ct-del';
+      del.textContent = '✕';
+      del.title = '删除';
+      del.addEventListener('click', () => { ctState.splice(idx, 1); paintCt(); });
+      card.append(name, cmd, desc, style, timeout, del);
+      ctBox.appendChild(card);
+    });
+  };
+  paintCt();
+  const addCt = document.createElement('button');
+  addCt.className = 'btn ghost';
+  addCt.textContent = '+ 添加命令工具';
+  addCt.addEventListener('click', () => { ctState.push({ name: '', command: '', description: '', argsStyle: 'stdin', timeoutSec: 0, maxOutputBytes: 0 }); paintCt(); });
+  const saveCt = document.createElement('button');
+  saveCt.className = 'btn primary';
+  saveCt.textContent = '保存命令工具';
+  saveCt.addEventListener('click', async () => {
+    const list = ctState
+      .filter((t) => t.name.trim() && t.command.trim())
+      .map((t) => {
+        const o = { name: t.name.trim(), command: t.command.trim() };
+        if (t.description.trim()) o.description = t.description.trim();
+        if (t.argsStyle && t.argsStyle !== 'stdin') o.argsStyle = t.argsStyle;
+        if (t.timeoutSec) o.timeoutSec = t.timeoutSec;
+        if (t.maxOutputBytes) o.maxOutputBytes = t.maxOutputBytes;
+        return o;
+      });
+    const ok = await api2.saveSetting('commandTools', list, 'global');
+    if (ok) api2.toast('命令工具已保存（' + list.length + '）', false);
+  });
+  el.append(addCt, saveCt);
+
+  // ---- 5. MCP tools (read-only) -------------------------------------
+  if (mcpTools.length) {
+    const h4 = document.createElement('h3');
+    h4.className = 'sub-h';
+    h4.textContent = 'MCP 工具（' + mcpTools.length + '，只读）';
+    el.appendChild(h4);
+    const note4 = document.createElement('div');
+    note4.className = 'smsg';
+    note4.textContent = '由 MCP 服务器注册（见「MCP 服务器」页），此处仅展示。';
+    el.appendChild(note4);
+    for (const t of mcpTools) {
       const line = document.createElement('div');
-      line.className = 'prov-model';
-      line.textContent = t.name || t.command;
+      line.className = 'ct-line' + (t.active ? '' : ' off');
+      line.textContent = t.name + (t.active ? '' : '（未激活）');
       el.appendChild(line);
     }
   }

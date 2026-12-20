@@ -1042,6 +1042,27 @@ body.resizing iframe, body.resizing textarea { pointer-events: none; }
 .mcp-del { min-width:26px; font-size:12px; }
 .prov-src { font-size:11px; color:var(--fg-3); border:1px solid var(--border); border-radius:6px; padding:1px 6px; }
 
+/* ---- settings: tools page (permission rules + command tools) ---------------- */
+.perm-rules { display:flex; flex-direction:column; gap:6px; margin:6px 0; }
+.perm-kind { font-size:11px; letter-spacing:.06em; text-transform:uppercase;
+  color:var(--fg-3); margin-top:6px; }
+.perm-row { display:grid; grid-template-columns: 1fr 90px 28px; gap:6px; align-items:center; }
+.perm-action { width:90px; }
+.perm-add, .perm-del { align-self:center; }
+.ct-list { display:flex; flex-direction:column; gap:8px; margin:6px 0; }
+.ct-card { display:grid; grid-template-columns: 130px 1fr; gap:6px;
+  border:1px solid var(--border); border-radius:8px; padding:10px;
+  background:var(--bg-2); }
+.ct-card .ct-name { grid-column: 1; }
+.ct-card .ct-cmd { grid-column: 2; }
+.ct-card .ct-desc { grid-column: 1 / -1; }
+.ct-card .ct-style { grid-column: 1; }
+.ct-card .ct-timeout { grid-column: 2; }
+.ct-card .ct-del { grid-column: 1 / -1; justify-self:end; }
+.ct-line { font-size:12.5px; font-family:var(--mono); color:var(--fg-2);
+  padding:2px 0; }
+.ct-line.off { color:var(--fg-3); }
+
 /* ---- settings: memory editor + about (batch 3) ---------------------------- */
 .mem-list { display:flex; flex-direction:column; gap:6px; margin:6px 0; }
 .mem-item { display:flex; align-items:flex-start; gap:8px; padding:8px 10px;

@@ -47,6 +47,8 @@ const memory = @import("memory.zig");
 const web = @import("../tools/web.zig");
 const trust = @import("trust.zig");
 const gui_server = @import("../gui/server.zig");
+const command_tools = @import("../tools/command_tools.zig");
+const selection = @import("../tools/selection.zig");
 
 /// Commands that only READ session/context state. They bypass the job
 /// queue so they answer immediately while a prompt is mid-turn (a page
@@ -2138,6 +2140,95 @@ pub const Rpc = struct {
             }
             try o.append(']');
         } else try o.appendSlice("null");
+        // defaultToolSet: the RESOLVED default set (what is actually active
+        // when no --tools flag) — the tools page diffs it against the
+        // registry to derive the +name/-name modifier list.
+        try o.appendSlice(",\"defaultToolSet\":[");
+        if (c.default_tools) |entries| {
+            const resolved = selection.resolveDefaultTools(self.alloc, entries) catch &.{};
+            for (resolved, 0..) |t, i| {
+                if (i > 0) try o.append(',');
+                try escape(&o, t);
+            }
+            self.alloc.free(resolved);
+        } else {
+            for (selection.DEFAULT_TOOL_NAMES, 0..) |t, i| {
+                if (i > 0) try o.append(',');
+                try escape(&o, t);
+            }
+        }
+        try o.append(']');
+        // permissionGlobal: the RAW "permission" object from the GLOBAL
+        // settings.json only (not the merged live config — the tools page
+        // edits that file read-modify-write, and the project's rules must
+        // not be folded into the global file).
+        try o.appendSlice(",\"permissionGlobal\":");
+        if (rawPermissionGlobal(self)) |pj| {
+            defer self.alloc.free(pj);
+            try o.appendSlice(pj);
+        } else try o.appendSlice("null");
+        // commandTools: bound shell commands (the tools page edits them).
+        try o.appendSlice(",\"commandTools\":[");
+        for (c.command_tools, 0..) |ct, i| {
+            if (i > 0) try o.append(',');
+            try o.append('{');
+            try o.appendSlice("\"name\":");
+            try escape(&o, ct.name);
+            try o.appendSlice(",\"command\":");
+            try escape(&o, ct.command);
+            try o.appendSlice(",\"description\":");
+            try escape(&o, ct.description);
+            try o.appendSlice(",\"argsStyle\":\"");
+            try o.appendSlice(@tagName(ct.args_style));
+            try o.appendSlice("\",\"timeoutSec\":");
+            try o.print("{d}", .{ct.timeout_sec});
+            try o.appendSlice(",\"maxOutputBytes\":");
+            try o.print("{d}", .{ct.max_output_bytes});
+            try o.append('}');
+        }
+        try o.append(']');
+        // permission: the native rule engine (tools + bash + default).
+        // Emitted in the settings.json shape (pattern -> action OBJECT
+        // maps — parseSettings reads objects, not arrays; last declared
+        // match wins, * wildcards allowed).
+        try o.appendSlice(",\"permission\":{");
+        try o.appendSlice("\"tools\":{");
+        for (c.permission.tools.rules.items, 0..) |r, i| {
+            if (i > 0) try o.append(',');
+            try escape(&o, r.pattern);
+            try o.append(':');
+            try o.appendSlice("\"\"");
+            try o.appendSlice(r.action.name());
+            try o.appendSlice("\"");
+        }
+        try o.appendSlice("},\"bash\":{");
+        for (c.permission.bash.rules.items, 0..) |r, i| {
+            if (i > 0) try o.append(',');
+            try escape(&o, r.pattern);
+            try o.append(':');
+            try o.appendSlice("\"\"");
+            try o.appendSlice(r.action.name());
+            try o.appendSlice("\"");
+        }
+        try o.appendSlice("},\"default\":\"");
+        try o.appendSlice(c.permission.default.name());
+        try o.appendSlice("\"}");
+        // registryTools: every registered tool (built-in + MCP) with its
+        // live active flag — the tools page renders the switch list from
+        // this (active = declared to the model right now).
+        try o.appendSlice(",\"registryTools\":[");
+        for (self.session.registry.tools.items, 0..) |t, i| {
+            if (i > 0) try o.append(',');
+            try o.append('{');
+            try o.appendSlice("\"name\":");
+            try escape(&o, t.name);
+            try o.print(",\"active\":{s},\"mcp\":{s}", .{
+                if (t.active) "true" else "false",
+                if (mcp.isMcpToolName(t.name)) "true" else "false",
+            });
+            try o.append('}');
+        }
+        try o.append(']');
         try o.append('}');
 
         // ---- custom providers (models.json), apiKey masked -------------
@@ -2611,11 +2702,79 @@ fn jsonSkill(o: *std.array_list.Managed(u8), sk: skills.Skill) !void {
             // Only re-apply the overlay for the project the live cfg carries.
             if (std.mem.eql(u8, target_cwd, self.cwd_abs)) {
                 self.cfg.loadProjectSettings(self.alloc, self.io, self.cwd_abs) catch {};
+                self.reRegisterCommandTools();
             }
         } else {
             self.cfg.reloadSettings(self.alloc, self.io, self.cwd_abs, self.project_trusted) catch {};
+            self.reRegisterCommandTools();
+        }
+        // defaultTools: re-resolve against the built-in set and flip the
+        // live registry's active flags (same semantics as main.zig's
+        // startup selection), then re-render the <tools> system section so
+        // the running session sees the change without a restart.
+        if (std.mem.eql(u8, key, "defaultTools") and std.mem.eql(u8, job.mode orelse "global", "global")) {
+            self.applyDefaultTools();
         }
         self.ok(job.id, "set_setting") catch {};
+    }
+
+    /// reloadSettings / loadProjectSettings rebuild cfg.command_tools (the
+    /// OLD strings are freed); the registry's command-tool rows borrow
+    /// those strings, so the rows must be rebuilt before any reader (the
+    /// settings page enumerates them live) touches them again. Same
+    /// pattern as the startup registration in main.zig.
+    /// The raw "permission" JSON object from <base_dir>/settings.json
+    /// (null when absent). The tools page edits the global file directly;
+    /// the merged live config would also carry project rules, which must
+    /// not be written back into the global file.
+    fn rawPermissionGlobal(self: *Rpc) ?[]u8 {
+        var buf: [1 << 20]u8 = undefined;
+        const data = config.readAgentFile(self.alloc, self.io, self.cfg.base_dir, "settings.json", &buf) orelse return null;
+        var p = std.json.parseFromSlice(std.json.Value, self.alloc, data, .{}) catch return null;
+        defer p.deinit();
+        const root = switch (p.value) {
+            .object => |o| o,
+            else => return null,
+        };
+        const pv = root.get("permission") orelse return null;
+        return std.json.Stringify.valueAlloc(self.alloc, pv, .{ .whitespace = .minified }) catch null;
+    }
+
+    /// defaultTools changed: re-resolve it against the built-in set and
+    /// flip the live registry's active flags (main.zig's startup selection
+    /// semantics), then re-render the <tools> system section.
+    fn applyDefaultTools(self: *Rpc) void {
+        if (self.cfg.default_tools) |entries| {
+            const resolved = selection.resolveDefaultTools(self.alloc, entries) catch return;
+            defer self.alloc.free(resolved);
+            self.session.registry.activateOnly(resolved);
+        } else {
+            // null = back to the built-in default set.
+            self.session.registry.activateOnly(&selection.DEFAULT_TOOL_NAMES);
+        }
+        // activateOnly deactivates EVERYTHING not in the list — that would
+        // include MCP tools, which main.zig registers AFTER the startup
+        // selection and leaves active. Restore them.
+        for (self.session.registry.tools.items) |*t| {
+            if (mcp.isMcpToolName(t.name)) t.active = true;
+        }
+        self.patchModelSection();
+    }
+
+    fn reRegisterCommandTools(self: *Rpc) void {
+        self.session.registry.removeByExecutor(command_tools.execute);
+        for (self.cfg.command_tools) |*ct| {
+            self.session.registry.register(.{
+                .name = ct.name,
+                .description = ct.description,
+                .parameters_json = ct.schema_json,
+                .execute = command_tools.execute,
+                .exposure = "direct",
+                .active = true,
+            }) catch continue;
+        }
+        command_tools.setGlobal(self.cfg.command_tools);
+        command_tools.setEnv(self.alloc, self.io, self.cfg.environ, self.cfg.command_env);
     }
 
     /// catalog_json: the built-in provider catalog (35 providers / ~1300

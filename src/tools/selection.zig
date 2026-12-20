@@ -168,7 +168,8 @@ test "applyToolModifiers add and remove" {
     const entries = [_][]const u8{ "+grep", "-write" };
     const out = applyToolModifiers(gpa, base, &entries) catch return;
     defer gpa.free(out);
-    try std.testing.expectEqual(@as(usize, 5), out.len);
+    // 9 defaults + grep (new) - write = 9.
+    try std.testing.expectEqual(@as(usize, 9), out.len);
     try std.testing.expect(nameIndex(out, "read") != null);
     try std.testing.expect(nameIndex(out, "bash") != null);
     try std.testing.expect(nameIndex(out, "edit") != null);
@@ -179,12 +180,14 @@ test "applyToolModifiers add and remove" {
     const dup = [_][]const u8{ "+read" };
     const out2 = applyToolModifiers(gpa, base, &dup) catch return;
     defer gpa.free(out2);
-    try std.testing.expectEqual(@as(usize, 5), out2.len);
+    // +read is a no-op (already present): still all 9.
+    try std.testing.expectEqual(@as(usize, 9), out2.len);
     // -unknown is a no-op.
     const unk = [_][]const u8{ "-nope" };
     const out3 = applyToolModifiers(gpa, base, &unk) catch return;
     defer gpa.free(out3);
-    try std.testing.expectEqual(@as(usize, 5), out3.len);
+    // -nope is a no-op: still all 9.
+    try std.testing.expectEqual(@as(usize, 9), out3.len);
 }
 
 test "resolveDefaultTools" {
@@ -234,7 +237,8 @@ test "select exclude exact" {
     try std.testing.expect(nameIndex(out, "bash") == null);
     try std.testing.expect(nameIndex(out, "read") != null);
     try std.testing.expect(nameIndex(out, "web_search") != null);
-    try std.testing.expectEqual(@as(usize, 4), out.len);
+    // 9 defaults - bash = 8.
+    try std.testing.expectEqual(@as(usize, 8), out.len);
 }
 
 test "select exclude wildcard" {
