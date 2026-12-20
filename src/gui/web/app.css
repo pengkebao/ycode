@@ -1025,8 +1025,17 @@ body.resizing iframe, body.resizing textarea { pointer-events: none; }
 .mcp-edit-box { margin-top:8px; padding:10px; border-radius:8px;
   border:1px solid var(--border); background:var(--bg-2);
   display:flex; flex-direction:column; gap:8px; }
-.mcp-add .srow { gap:6px; }
-.mcp-add .srow-control { flex:1; }
+/* MCP add/edit forms: the generic .srow (space-between + full-width
+   bottom rule + content-sized inputs) looks ragged here — a fixed two-column
+   grid with full-width inputs aligns the whole form. */
+.mcp-add .srow, .mcp-edit-box .srow {
+  display:grid; grid-template-columns: 80px 1fr; align-items:center;
+  gap:4px 10px; padding:4px 0; border-bottom:none; justify-content:normal;
+}
+.mcp-add .srow-control, .mcp-edit-box .srow-control { flex:none; }
+.mcp-add .srow-control .sfield, .mcp-edit-box .srow-control .sfield { width:100%; }
+.mcp-add .srow-control select, .mcp-edit-box .srow-control select { width:100%; }
+.mcp-add > .btn { align-self:flex-start; margin-top:4px; }
 .mcp-del { min-width:26px; font-size:12px; }
 .prov-src { font-size:11px; color:var(--fg-3); border:1px solid var(--border); border-radius:6px; padding:1px 6px; }
 
