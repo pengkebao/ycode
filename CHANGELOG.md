@@ -7,10 +7,17 @@
 
 ### 新增
 
+- **Web 设置页「工具」section 完整可用**：内置工具开关列表（13 个注册工具，初始状态取自解析后的默认集 `defaultToolSet`，按 +/- 修饰符语义保存 `defaultTools` 并热生效——`resolveDefaultTools` → `activateOnly`，MCP 工具保持 active 不受影响）、权限模式（off/strict/custom）+ 权限规则编辑器（tools/bash 两组 pattern→action 规则，增删改 + default 兜底动作，写全局 settings.json）、commandTools 编辑器（name/command/description/argsStyle/timeoutSec 增删改，保存后后端重注册热生效）、MCP 工具只读小节（由 MCP 设置管理）。`get_settings` 相应补全 `registryTools`（注册表全量 + active/mcp 标志）、`defaultToolSet`、`permission`（合并后）、`permissionGlobal`（全局文件原文，避免项目规则被折叠进全局保存）、`commandTools`。
 - **Web 设置页项目切换**：设置页之前锁定在 GUI 启动目录的项目（`get_settings` 用进程 cwd），现在顶部有项目下拉——默认「跟随当前会话」（侧边栏切换会话时设置页自动跟进该项目），也可手动锁定任意已知项目。项目覆盖设置、项目记忆、项目 MCP、项目技能、信任状态都按目标项目回答；`get_settings`/`set_setting`(project)/`set_memory`/`set_mcp` 接受 `cwd` 参数，信任状态按目标项目动态解析（复用 TUI 的解析顺序：已存决定 → 无受控资源 → defaultProjectTrust）。
+
+### 变更
+
+- **Web「模型设置」section 细化**：供应商列表带模型数角标；API 协议下拉按 wire protocol 过滤；「拉取模型」按钮（OpenAI 兼容端点 `GET {baseUrl}/models`，已有模型保留用户编辑的 ctx/max/reasoning 不覆盖，新模型追加，双重去重）；API Key 留空保留原值（浅合并）。
+- **Web「MCP 服务器」section 细化**：全局（~/.ycode/mcp.json）/项目（.ycode/mcp.json）两段独立列表（`loadSplit` 拆分，不再合并），项目同名条目带「覆盖全局」徽标；每条支持启用/禁用切换、齿轮图标行内编辑（stdio: command/args/env；http: url/headers）、删除；添加表单支持类型（stdio/http）+ 作用域（全局/项目）+ 环境变量；表单两列 grid 对齐。
 
 ### 修复
 
+- **`get_settings` 输出的 `permission.default` 多一个引号（`""allow""`）导致整个响应非法 JSON**：设置页所有 section 永久「加载中…」（前端 `JSON.parse` 静默丢弃），curl 肉眼不可见、浏览器 fetch-stream 才能定位。此前 MCP env 双引号是同类问题的一处，这处是第二处。
 - **`get_settings` 响应被 MCP env 双重引号破坏成非法 JSON**：`jsonMcpServer` 的 env 块在 `escape()`（自带引号）外又手动加了一层引号，生成 `""NODE_PATH"":""/path""`——整个响应变成非法 JSON，前端 `JSON.parse` 静默丢弃，设置页永远「加载中…」。只影响 mcp.json 里带 `env` 的服务器（mock 测试环境没有，之前验证没抓到）。env 键值改走 `escape()` 单引号，加回归测试。
 - **Web 设置页刷新后空白/永远「加载中…」（deep-link 启动竞态）**：刷新/书签直接落在 `#settings/<section>` 时，deep-link 在脚本加载时就 `openSettings()` → `get_settings`，但 app 的 SSE 流要等 `/api/health` 完成后才建立——早发的响应广播给 0 个订阅者即丢失，`await rpc(...)` 永久挂起，页面卡在「加载中…」且无任何报错。现在三层防护：① `openSettings` 立即渲染（菜单是静态数据，不依赖 `data`）+「加载中…」占位，永远不再空白；② `api.rpc` 全局加连接守卫（SSE 未连上时先等，15s 上限）+ 30s 往返超时（回合类命令 prompt/steer/follow_up/bash 豁免——它们的响应本来就要等回合结束才回来），任何 RPC 不再可能永久挂起；③ `ensureLoaded` 失败自动重试 3 次（每次有界），断连窗口/响应丢失都会自动恢复。另外：同文档 hash 导航（地址栏敲 `#settings/…`）现在也会打开设置页。
 
