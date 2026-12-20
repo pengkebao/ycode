@@ -242,7 +242,7 @@ fn freeModel(alloc: std.mem.Allocator, m: *const Config.Model) void {
 
 /// Read <base_dir>/auth.json into an owned AuthEntry list (pi credentials).
 /// Returns an empty slice when the file is absent/invalid. Caller frees.
-fn loadAuthList(alloc: std.mem.Allocator, io: std.Io, base_dir: []const u8) ![]AuthEntry {
+pub fn loadAuthList(alloc: std.mem.Allocator, io: std.Io, base_dir: []const u8) ![]AuthEntry {
     var list = std.array_list.Managed(AuthEntry).init(alloc);
     var buf: [1 << 20]u8 = undefined;
     if (readAgentFile(alloc, io, base_dir, "auth.json", &buf)) |data| {
@@ -2035,8 +2035,13 @@ fn appendJsonString(out: *std.array_list.Managed(u8), s: []const u8) !void {
 
 const catalog_text = @embedFile("../ai/catalog.json");
 
+/// Raw embedded catalog JSON (the web settings page renders it as the
+/// "系统预设" section of the models editor). Borrowed for the process
+/// lifetime.
+pub const catalog_json_text: []const u8 = catalog_text;
+
 /// Parsed catalog handle (valid while `parsed` is alive).
-const Catalog = struct {
+pub const Catalog = struct {
     parsed: std.json.Parsed(std.json.Value),
 
     fn providers(self: *const Catalog) ?std.json.Array {
@@ -2074,7 +2079,7 @@ const Catalog = struct {
         };
     }
 
-    fn envVar(self: *const Catalog, provider_id: []const u8) ?[]const u8 {
+    pub fn envVar(self: *const Catalog, provider_id: []const u8) ?[]const u8 {
         const o = self.find(provider_id) orelse return null;
         return str(o, "env");
     }
@@ -2085,7 +2090,7 @@ const Catalog = struct {
     }
 };
 
-fn parseCatalog(alloc: std.mem.Allocator) ?Catalog {
+pub fn parseCatalog(alloc: std.mem.Allocator) ?Catalog {
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, catalog_text, .{}) catch return null;
     return .{ .parsed = parsed };
 }
@@ -2144,7 +2149,7 @@ fn boolIn(o: std.json.ObjectMap, key: []const u8, default: bool) bool {
     };
 }
 
-const AuthEntry = struct {
+pub const AuthEntry = struct {
     provider: []const u8,
     key: []const u8,
     /// Optional `env` object from the credential (pi credential.env, e.g.
@@ -2160,14 +2165,14 @@ const ProviderInfo = struct {
 };
 
 /// Read a file under the agent dir into buf. Returns null if missing/unreadable.
-fn readAgentFile(alloc: std.mem.Allocator, io: std.Io, dir: []const u8, name: []const u8, buf: []u8) ?[]const u8 {
+pub fn readAgentFile(alloc: std.mem.Allocator, io: std.Io, dir: []const u8, name: []const u8, buf: []u8) ?[]const u8 {
     const path = std.fs.path.join(alloc, &.{ dir, name }) catch return null;
     defer alloc.free(path);
     return std.Io.Dir.cwd().readFile(io, path, buf) catch null;
 }
 
 /// Resolve an apiKey-style config value: literal, "$ENV", or "!command".
-fn resolveValue(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, environ: std.process.Environ) ![]u8 {
+pub fn resolveValue(alloc: std.mem.Allocator, io: std.Io, raw: []const u8, environ: std.process.Environ) ![]u8 {
     if (raw.len == 0) return "";
     if (raw[0] == '!') {
         var child = platform.spawnNoTty(alloc, io, .{
@@ -2474,6 +2479,7 @@ pub const CatalogProvider = struct {
     name: []u8,
     env: []u8,
     default_model: []u8,
+    base_url: []u8,
 };
 
 /// All built-in catalog providers, owned. null when the catalog is missing
@@ -2503,6 +2509,7 @@ pub fn listCatalogProviders(alloc: std.mem.Allocator) ?[]CatalogProvider {
             .name = alloc.dupe(u8, Catalog.str(po, "name") orelse pid) catch continue,
             .env = alloc.dupe(u8, Catalog.str(po, "env") orelse "") catch continue,
             .default_model = alloc.dupe(u8, Catalog.str(po, "defaultModel") orelse "") catch continue,
+            .base_url = alloc.dupe(u8, Catalog.str(po, "baseUrl") orelse "") catch continue,
         }) catch break;
     }
     return list.toOwnedSlice() catch null;
@@ -2513,6 +2520,7 @@ pub fn freeCatalogProviders(alloc: std.mem.Allocator, list: []CatalogProvider) v
         alloc.free(p.id);
         alloc.free(p.name);
         alloc.free(p.env);
+        alloc.free(p.base_url);
         alloc.free(p.default_model);
     }
     alloc.free(list);

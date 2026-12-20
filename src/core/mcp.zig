@@ -1823,6 +1823,35 @@ pub fn loadConfig(
     return try list.toOwnedSlice();
 }
 
+/// Per-source view: the two files parsed SEPARATELY (no merge). The web
+/// settings page renders 全局 / 项目 sections and marks a project entry that
+/// shadows a same-name global one — the merged loadConfig hides that.
+pub const SplitConfig = struct {
+    user: []const ServerConfig,
+    project: []const ServerConfig,
+};
+
+pub fn loadSplit(
+    alloc: std.mem.Allocator,
+    io: Io,
+    user_path: []const u8,
+    project_path: []const u8,
+) SplitConfig {
+    var ul = std.array_list.Managed(ServerConfig).init(alloc);
+    defer ul.deinit();
+    var pl = std.array_list.Managed(ServerConfig).init(alloc);
+    defer pl.deinit();
+    parseFile(alloc, io, user_path, "user", &ul) catch {};
+    parseFile(alloc, io, project_path, "project", &pl) catch {};
+    // Always an OWNED slice (freeConfigs frees it) — a zero-length alloc
+    // keeps &.{} out of the picture (its ptr is non-null and not freeable).
+    const user = ul.toOwnedSlice() catch &.{};
+    const project = pl.toOwnedSlice() catch &.{};
+    const user_slice: []const ServerConfig = if (user.len > 0) user else alloc.alloc(ServerConfig, 0) catch &.{};
+    const project_slice: []const ServerConfig = if (project.len > 0) project else alloc.alloc(ServerConfig, 0) catch &.{};
+    return .{ .user = user_slice, .project = project_slice };
+}
+
 fn parseFile(
     alloc: std.mem.Allocator,
     io: Io,

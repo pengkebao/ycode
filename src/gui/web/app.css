@@ -995,9 +995,36 @@ body.resizing iframe, body.resizing textarea { pointer-events: none; }
 .key-eye { min-width:34px; }
 .models-edit { display:flex; flex-direction:column; gap:6px; }
 .model-row { display:grid; grid-template-columns: 1.2fr 1fr 70px 70px 28px 28px; gap:6px; align-items:center; }
+.model-head { font-size:11px; color:var(--fg-dim); padding:0 0 2px; }
+.model-head span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.model-head .h-reason { text-align:center; }
 .model-row .sfield { width:100%; }
 .m-reason { justify-self:center; }
+/* models: built-in catalog section (系统预设) */
+.models-cat-head { padding:8px 10px 2px; font-size:11px; letter-spacing:.06em;
+  text-transform:uppercase; color:var(--fg-dim); margin-top:6px; }
+.models-row.preset { border-style:dashed; opacity:.92; }
+.models-row.preset .prov-count { font-size:11px; color:var(--fg-dim);
+  background:var(--bg-3, rgba(127,127,127,.14)); border-radius:8px; padding:1px 7px; }
+.preset-note { padding:8px 10px; border-radius:8px; font-size:12px;
+  background:color-mix(in srgb, var(--accent) 10%, var(--bg-2));
+  border:1px solid color-mix(in srgb, var(--accent) 30%, var(--border)); }
+/* API key eye: revealed state */
+.key-eye.on { border-color:var(--accent); color:var(--accent); }
+/* models tools row (add + fetch-from-vendor) */
+.models-tools { display:flex; gap:8px; flex-wrap:wrap; }
+/* long preset model lists scroll inside the box */
+.models-edit.long { max-height:340px; overflow-y:auto; padding-right:4px; }
 .mcp-add { display:flex; flex-direction:column; gap:8px; margin-top:6px; }
+/* MCP: project-override badge + inline edit */
+.mcp-card .prov-dot { cursor:pointer; }
+.prov-ovr { font-size:11px; color:var(--warn, #d97706);
+  border:1px solid color-mix(in srgb, var(--warn, #d97706) 40%, var(--border));
+  border-radius:8px; padding:1px 7px; }
+.mcp-edit { align-self:flex-start; }
+.mcp-edit-box { margin-top:8px; padding:10px; border-radius:8px;
+  border:1px solid var(--border); background:var(--bg-2);
+  display:flex; flex-direction:column; gap:8px; }
 .mcp-add .srow { gap:6px; }
 .mcp-add .srow-control { flex:1; }
 .mcp-del { min-width:26px; font-size:12px; }

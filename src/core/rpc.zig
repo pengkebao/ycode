@@ -44,6 +44,7 @@ const sp = @import("system_prompt.zig");
 const ui_theme = @import("../ui/theme.zig");
 const mcp = @import("mcp.zig");
 const memory = @import("memory.zig");
+const web = @import("../tools/web.zig");
 const trust = @import("trust.zig");
 const gui_server = @import("../gui/server.zig");
 
@@ -67,7 +68,8 @@ fn isReadOnlyCommand(t: []const u8) bool {
         std.mem.eql(u8, t, "list_projects") or
         std.mem.eql(u8, t, "search_files") or
         std.mem.eql(u8, t, "list_themes") or
-        std.mem.eql(u8, t, "get_settings");
+        std.mem.eql(u8, t, "get_settings") or
+        std.mem.eql(u8, t, "catalog_json");
 }
 
 pub const Rpc = struct {
@@ -1134,6 +1136,14 @@ pub const Rpc = struct {
         // the set_setting slot keeps the Job struct unchanged; the handler
         // re-parses it into its own arena (a dynamic Value has no public
         // deinit, so storing the serialized text is the safe pattern).
+        // fetch_models: providerId in name; the whole payload (baseUrl /
+        // apiKey for not-yet-saved providers) rides in json_value, the same
+        // blob pattern as set_provider.
+        if (std.mem.eql(u8, type_raw, "fetch_models")) {
+            job.name = self.strField(v.value, "providerId");
+            const ser = std.json.Stringify.valueAlloc(self.alloc, v.value, .{ .whitespace = .minified }) catch null;
+            if (ser) |st| job.json_value = st;
+        }
         if (std.mem.eql(u8, type_raw, "set_provider") or std.mem.eql(u8, type_raw, "set_mcp") or std.mem.eql(u8, type_raw, "set_memory")) {
             const ser = std.json.Stringify.valueAlloc(self.alloc, v.value, .{ .whitespace = .minified }) catch null;
             if (ser) |st| job.json_value = st;
@@ -1254,7 +1264,7 @@ pub const Rpc = struct {
         list_sessions, list_projects,
         get_commands, takeover_session, delete_session, get_changes, revert_file, search_files,
         peek_messages, list_themes, set_theme, get_settings, set_setting,
-        set_provider, set_mcp, set_memory, unknown,
+        set_provider, set_mcp, set_memory, fetch_models, catalog_json, unknown,
     } {
         return if (std.mem.eql(u8, t, "prompt")) .prompt
         else if (std.mem.eql(u8, t, "steer")) .steer
@@ -1301,6 +1311,8 @@ pub const Rpc = struct {
         else if (std.mem.eql(u8, t, "set_provider")) .set_provider
         else if (std.mem.eql(u8, t, "set_mcp")) .set_mcp
         else if (std.mem.eql(u8, t, "set_memory")) .set_memory
+        else if (std.mem.eql(u8, t, "fetch_models")) .fetch_models
+        else if (std.mem.eql(u8, t, "catalog_json")) .catalog_json
         else .unknown;
     }
 
@@ -1574,6 +1586,12 @@ pub const Rpc = struct {
 
                 self.cmdSetMemory(job) catch |err| self.fail(job.id, "set_memory", @errorName(err)) catch {};
 
+            },
+            .fetch_models => {
+                self.cmdFetchModels(job) catch |err| self.fail(job.id, "fetch_models", @errorName(err)) catch {};
+            },
+            .catalog_json => {
+                self.cmdCatalogJson(job) catch |err| self.fail(job.id, "catalog_json", @errorName(err)) catch {};
             },
             .unknown => {
                 self.fail(job.id, job.type, "unknown command") catch {};
@@ -2140,22 +2158,154 @@ pub const Rpc = struct {
                                     .object => |o2| o2,
                                     else => continue,
                                 };
+                                const mvb: ?[]std.json.Value = blk: {
+                                    if (prov.get("models")) |mvv| {
+                                        if (mvv == .array) break :blk mvv.array.items;
+                                    }
+                                    break :blk null;
+                                };
+                                // Fallbacks for pi-imported entries whose
+                                // provider object carries only api + models
+                                // (name / baseUrl live in the catalog or on
+                                // each model, the key in auth.json): without
+                                // them the settings editor showed an empty
+                                // row and saving would have wiped the data.
+                                const pid_f = e.key_ptr.*;
+                                // Source tracking: .prov = borrowed from the
+                                // parsed models.json (alive until p.deinit),
+                                // .cat = an owned dupe (freed at iteration end).
+                                const Src = enum { prov, cat, none };
+                                var name_src: Src = .none;
+                                var base_src: Src = .none;
+                                var name_cat: ?[]u8 = null;
+                                var base_cat: ?[]u8 = null;
+                                defer {
+                                    if (name_cat) |d| self.alloc.free(d);
+                                    if (base_cat) |d| self.alloc.free(d);
+                                }
+                                if (prov.get("name")) |nv| {
+                                    if (nv == .string and nv.string.len > 0) name_src = .prov;
+                                }
+                                if (prov.get("baseUrl")) |bv| {
+                                    if (bv == .string and bv.string.len > 0) base_src = .prov;
+                                }
+                                if (base_src == .none) {
+                                    if (prov.get("models")) |mv| {
+                                        if (mv == .array) {
+                                            for (mv.array.items) |me| {
+                                                if (me == .object) {
+                                                    if (me.object.get("baseUrl")) |mb| {
+                                                        if (mb == .string and mb.string.len > 0) {
+                                                            base_src = .prov; // model-level, same arena
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if (name_src == .none or base_src == .none) {
+                                    if (config.listCatalogProviders(self.alloc)) |cats| {
+                                        for (cats) |cp| {
+                                            if (std.mem.eql(u8, cp.id, pid_f)) {
+                                                if (name_src == .none) {
+                                                    name_cat = self.alloc.dupe(u8, cp.name) catch null;
+                                                    if (name_cat != null) name_src = .cat;
+                                                }
+                                                if (base_src == .none) {
+                                                    base_cat = self.alloc.dupe(u8, cp.base_url) catch null;
+                                                    if (base_cat != null) base_src = .cat;
+                                                }
+                                                break;
+                                            }
+                                        }
+                                        config.freeCatalogProviders(self.alloc, cats);
+                                    }
+                                }
+                                const name_s = blk: {
+                                    switch (name_src) {
+                                        .prov => break :blk prov.get("name").?.string,
+                                        .cat => break :blk name_cat.?,
+                                        .none => break :blk pid_f,
+                                    }
+                                };
+                                const base_s = blk: {
+                                    switch (base_src) {
+                                        .prov => {
+                                            // provider-level first, then model-level
+                                            if (prov.get("baseUrl")) |bv| {
+                                                if (bv == .string and bv.string.len > 0) break :blk bv.string;
+                                            }
+                                            if (mvb) |items| {
+                                                for (items) |me| {
+                                                    if (me == .object) {
+                                                        if (me.object.get("baseUrl")) |mb| {
+                                                            if (mb == .string and mb.string.len > 0) break :blk mb.string;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            break :blk "";
+                                        },
+                                        .cat => break :blk base_cat.?,
+                                        .none => break :blk "",
+                                    }
+                                };
+                                var key_f: ?[]const u8 = null;
+                                if (prov.get("apiKey")) |ak| {
+                                    if (ak == .string and ak.string.len > 0) key_f = ak.string;
+                                }
+                                var auth_list: []config.AuthEntry = &.{};
+                                defer {
+                                    for (auth_list) |a| {
+                                        self.alloc.free(a.provider);
+                                        self.alloc.free(a.key);
+                                        if (a.env) |en| self.alloc.free(en);
+                                    }
+                                    if (auth_list.len > 0) self.alloc.free(auth_list);
+                                }
+                                if (key_f == null) {
+                                    auth_list = config.loadAuthList(self.alloc, self.io, self.cfg.base_dir) catch &.{};
+                                    for (auth_list) |a| {
+                                        if (std.mem.eql(u8, a.provider, pid_f)) {
+                                            key_f = a.key;
+                                            break;
+                                        }
+                                    }
+                                }
                                 if (!first) try o.append(',');
                                 first = false;
                                 try o.append('{');
                                 try o.appendSlice("\"id\":");
-                                try escape(&o, e.key_ptr.*);
+                                try escape(&o, pid_f);
                                 try o.appendSlice(",\"name\":");
-                                jsonStrOrEmpty(&o, prov, "name") catch try o.appendSlice("\"\"");
+                                try escape(&o, name_s);
                                 try o.appendSlice(",\"baseUrl\":");
-                                jsonStrOrEmpty(&o, prov, "baseUrl") catch try o.appendSlice("\"\"");
+                                try escape(&o, base_s);
                                 try o.appendSlice(",\"api\":");
                                 jsonStrOrEmpty(&o, prov, "api") catch try o.appendSlice("\"\"");
                                 try o.appendSlice(",\"hasApiKey\":");
-                                const has_key = (prov.get("apiKey") != null);
-                                try o.print("{s}", .{if (has_key) "true" else "false"});
+                                try o.print("{s}", .{if (key_f != null) "true" else "false"});
+                                // Full key (the settings page's eye toggle reveals
+                                // it). The GUI is loopback + token-authenticated,
+                                // the same trust level as the TUI's own settings.
+                                if (key_f) |kf| {
+                                    try o.appendSlice(",\"apiKey\":");
+                                    try escape(&o, kf);
+                                }
                                 try o.appendSlice(",\"apiKeyTail\":");
-                                jsonApiKeyTail(&o, prov) catch try o.appendSlice("\"\"");
+                                if (key_f) |kf| {
+                                    if (kf.len <= 4) {
+                                        try o.appendSlice("\"••••\"");
+                                    } else {
+                                        try o.appendSlice("\"••••");
+                                        try o.appendSlice(kf[kf.len - 4 ..]);
+                                        try o.append('"');
+                                    }
+                                } else {
+                                    try o.appendSlice("\"\"");
+                                }
                                 if (prov.get("authHeader")) |ah| {
                                     try o.appendSlice(",\"authHeader\":");
                                     try o.print("{s}", .{if (ah != .bool or ah.bool) "true" else "false"});
@@ -2205,22 +2355,36 @@ pub const Rpc = struct {
         }
         try o.append(']');
 
-        // ---- MCP servers (user + project merged) ------------------------
-        try o.appendSlice(",\"mcp\":[");
+        // ---- MCP servers (per source: the settings page renders 全局 /
+        // 项目 sections and flags project entries that shadow a same-name
+        // global one — the merged view hides that) -----------------------
         const user_mcp = std.fmt.allocPrint(self.alloc, "{s}/mcp.json", .{self.cfg.base_dir}) catch null;
         const proj_mcp = std.fmt.allocPrint(self.alloc, "{s}/.ycode/mcp.json", .{target_cwd}) catch null;
-        if (user_mcp) |up| {
-            defer self.alloc.free(up);
-            if (proj_mcp) |pp| {
-                defer self.alloc.free(pp);
-                if (mcp.loadConfig(self.alloc, self.io, up, pp) catch null) |servers| {
-                    defer mcp.freeConfigs(self.alloc, servers);
-                    for (servers, 0..) |s, i| {
-                        if (i > 0) try o.append(',');
-                        jsonMcpServer(&o, s) catch {};
-                    }
+        const split = blk: {
+            if (user_mcp) |up| {
+                if (proj_mcp) |pp| {
+                    break :blk mcp.loadSplit(self.alloc, self.io, up, pp);
                 }
             }
+            // No mcp.json paths (base_dir missing): owned empty slices.
+            break :blk mcp.SplitConfig{
+                .user = self.alloc.alloc(mcp.ServerConfig, 0) catch &.{},
+                .project = self.alloc.alloc(mcp.ServerConfig, 0) catch &.{},
+            };
+        };
+        defer {
+            mcp.freeConfigs(self.alloc, split.user);
+            mcp.freeConfigs(self.alloc, split.project);
+        }
+        try o.appendSlice(",\"mcpUser\":[");
+        for (split.user, 0..) |s, i| {
+            if (i > 0) try o.append(',');
+            jsonMcpServer(&o, s) catch {};
+        }
+        try o.appendSlice("],\"mcpProject\":[");
+        for (split.project, 0..) |s, i| {
+            if (i > 0) try o.append(',');
+            jsonMcpServer(&o, s) catch {};
         }
         try o.append(']');
 
@@ -2339,6 +2503,16 @@ pub fn jsonMcpServer(o: *std.array_list.Managed(u8), s: mcp.ServerConfig) !void 
             }
             try o.append('}');
         }
+        if (s.headers.len > 0) {
+            try o.appendSlice(",\"headers\":{");
+            for (s.headers, 0..) |e, i| {
+                if (i > 0) try o.append(',');
+                try escape(o, e.key);
+                try o.append(':');
+                try escape(o, e.value);
+            }
+            try o.append('}');
+        }
         try o.print(",\"enabled\":{s},\"source\":", .{if (s.enabled) "true" else "false"});
         // escape() emits the value WITH its own quotes.
         try escape(o, s.source);
@@ -2442,6 +2616,264 @@ fn jsonSkill(o: *std.array_list.Managed(u8), sk: skills.Skill) !void {
             self.cfg.reloadSettings(self.alloc, self.io, self.cwd_abs, self.project_trusted) catch {};
         }
         self.ok(job.id, "set_setting") catch {};
+    }
+
+    /// catalog_json: the built-in provider catalog (35 providers / ~1300
+    /// models, 4 wire protocols) as its raw JSON text. The web settings
+    /// page renders it as the "系统预设" section of the models editor —
+    /// one click pre-fills the provider form. Read-only: bypasses the job
+    /// queue like list_themes.
+    fn cmdCatalogJson(self: *Rpc, job: *const Job) !void {
+        var o = std.array_list.Managed(u8).init(self.alloc);
+        defer o.deinit();
+        try o.appendSlice("{\"catalog\":");
+        try o.appendSlice(config.catalog_json_text);
+        try o.appendSlice("}");
+        self.okData(job.id, "catalog_json", o.items) catch {};
+    }
+
+    /// fetch_models: pull the live model list from a models.json provider's
+    /// OpenAI-compatible endpoint (GET {baseUrl}/v1/models, Bearer key).
+    /// The settings page offers it as "从厂商获取模型" — the result fills
+    /// the editor's model rows (the user still has to save). Non-OpenAI
+    /// protocols have no standard list endpoint: they answer an error.
+    fn cmdFetchModels(self: *Rpc, job: *const Job) !void {
+        const pid = job.name orelse return self.fail(job.id, "fetch_models", "missing providerId") catch {};
+
+        // Provider config: prefer the payload (the settings editor may be
+        // fetching for a provider that is not saved yet), fall back to
+        // models.json.
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const palloc = arena.allocator();
+        var payload: ?std.json.Value = null;
+        if (job.json_value) |jv| {
+            if (std.json.parseFromSlice(std.json.Value, palloc, jv, .{}) catch null) |parsed| {
+                payload = parsed.value;
+            }
+        }
+        const pobj = blk: {
+            if (payload) |pv| {
+                if (pv == .object) break :blk pv;
+            }
+            break :blk null;
+        };
+        var payload_base: ?[]const u8 = null;
+        var payload_key: ?[]const u8 = null;
+        var payload_api: ?[]const u8 = null;
+        const pmap = blk: {
+            if (pobj) |po| {
+                if (po == .object) break :blk po.object;
+            }
+            break :blk null;
+        };
+        if (pmap) |po| {
+            if (po.get("baseUrl")) |b| {
+                if (b == .string) payload_base = b.string;
+            }
+            if (po.get("apiKey")) |k| {
+                if (k == .string and k.string.len > 0) payload_key = k.string;
+            }
+            if (po.get("api")) |a| {
+                if (a == .string) payload_api = a.string;
+            }
+        }
+
+        // OpenAI-compatible only: the other three protocols have no standard
+        // public "list models" endpoint.
+        const api = blk: {
+            if (payload_api) |a| break :blk a;
+            break :blk "openai-completions";
+        };
+        if (!std.mem.eql(u8, api, "openai-completions")) {
+            return self.fail(job.id, "fetch_models", "仅 OpenAI 兼容协议（openai-completions）支持从厂商拉取模型列表") catch {};
+        }
+
+        var base: ?[]const u8 = null;
+        if (payload_base) |b| {
+            if (b.len > 0) base = b;
+        }
+        if (base == null) {
+            var buf: [1 << 20]u8 = undefined;
+            // readAgentFile returns a slice INTO buf (the caller owns the
+            // bytes) — do NOT alloc.free it (that is a stack pointer).
+            const data = config.readAgentFile(self.alloc, self.io, self.cfg.base_dir, "models.json", &buf) orelse {
+                return self.fail(job.id, "fetch_models", "该供应商没有 baseUrl（表单里先填 Base URL）") catch {};
+            };
+            var parsed = std.json.parseFromSlice(std.json.Value, self.alloc, data, .{}) catch {
+                return self.fail(job.id, "fetch_models", "models.json is not valid JSON") catch {};
+            };
+            defer parsed.deinit();
+            const prov = blk: {
+                const root = switch (parsed.value) {
+                    .object => |o| o,
+                    else => break :blk null,
+                };
+                const providers = switch (root.get("providers") orelse break :blk null) {
+                    .object => |o| o,
+                    else => break :blk null,
+                };
+                const p = switch (providers.get(pid) orelse break :blk null) {
+                    .object => |o| o,
+                    else => break :blk null,
+                };
+                break :blk p;
+            } orelse return self.fail(job.id, "fetch_models", "该供应商没有 baseUrl（表单里先填 Base URL）") catch {};
+            if (prov.get("baseUrl")) |b| {
+                if (b == .string) base = b.string;
+            }
+        }
+        const base_u8 = base.?;
+        // OpenAI SDK convention: GET {baseUrl}/models. The baseUrl already
+        // carries the version path (".../v1", ".../v4") — appending /v1
+        // would 404 on every vendor that versions its base.
+        var end = base_u8.len;
+        while (end > 0 and base_u8[end - 1] == '/') end -= 1;
+        const url = std.fmt.allocPrint(self.alloc, "{s}/models", .{base_u8[0..end]}) catch return;
+        defer self.alloc.free(url);
+
+        // Key: payload apiKey (unsaved editor form), else models.json apiKey
+        // (env-expanded), else auth.json, else the catalog's env var — the
+        // same chain reloadModels uses.
+        var key: []const u8 = "";
+        if (payload_key) |pk| key = pk;
+        if (key.len == 0) {
+            var mbuf: [1 << 20]u8 = undefined;
+            const mdata = config.readAgentFile(self.alloc, self.io, self.cfg.base_dir, "models.json", &mbuf);
+            if (mdata) |md| {
+                // slice into mbuf (stack) — no free.
+                if (std.json.parseFromSlice(std.json.Value, self.alloc, md, .{}) catch null) |mp| {
+                    defer mp.deinit();
+                    const mk: ?[]const u8 = blk: {
+                        const mroot = switch (mp.value) {
+                            .object => |o| o,
+                            else => break :blk null,
+                        };
+                        const mprov = switch (mroot.get("providers") orelse break :blk null) {
+                            .object => |o| o,
+                            else => break :blk null,
+                        };
+                        const mpid = switch (mprov.get(pid) orelse break :blk null) {
+                            .object => |o| o,
+                            else => break :blk null,
+                        };
+                        const mkey = switch (mpid.get("apiKey") orelse break :blk null) {
+                            .string => |s| s,
+                            else => break :blk null,
+                        };
+                        break :blk config.resolveValue(self.alloc, self.io, mkey, self.cfg.environ) catch "";
+                    };
+                    if (mk) |resolved| key = resolved;
+                }
+            }
+        }
+        if (key.len == 0) {
+            const auth = config.loadAuthList(self.alloc, self.io, self.cfg.base_dir) catch &.{};
+            defer {
+                for (auth) |a| {
+                    self.alloc.free(a.provider);
+                    self.alloc.free(a.key);
+                    if (a.env) |e| self.alloc.free(e);
+                }
+                if (auth.len > 0) self.alloc.free(auth);
+            }
+            for (auth) |a| {
+                if (std.mem.eql(u8, a.provider, pid)) {
+                    key = a.key;
+                    break;
+                }
+            }
+        }
+        if (key.len == 0) {
+            var cat_holder: ?config.Catalog = config.parseCatalog(self.alloc);
+            defer if (cat_holder) |*c| c.parsed.deinit();
+            if (cat_holder) |*c| {
+                if (c.envVar(pid)) |env_name| {
+                    if (platform.envGet(self.cfg.environ, env_name)) |v| {
+                        key = std.mem.sliceTo(v, 0);
+                    }
+                }
+            }
+        }
+        if (key.len == 0) {
+            return self.fail(job.id, "fetch_models", "该供应商没有可用的 API Key（models.json / auth.json / 环境变量都没找到）") catch {};
+        }
+
+        const res = blk: {
+            // "Bearer {key}" — built once, freed after the request.
+            const auth = std.fmt.allocPrint(self.alloc, "Bearer {s}", .{key}) catch return;
+            defer self.alloc.free(auth);
+            break :blk web.httpGet(self.alloc, self.io, self.cfg.environ, url, 4 << 20, null, null, auth);
+        } catch |e| {
+            const em = std.fmt.allocPrint(self.alloc, "请求失败：{s}（{s}）", .{ @errorName(e), url }) catch "请求失败";
+            defer self.alloc.free(em);
+            return self.fail(job.id, "fetch_models", em) catch {};
+        };
+        defer self.alloc.free(res.body);
+        if (res.status != 200) {
+            var eb: [256]u8 = undefined;
+            const em = std.fmt.bufPrint(&eb, "HTTP {d}（{s}）", .{ res.status, url }) catch "请求失败";
+            return self.fail(job.id, "fetch_models", em) catch {};
+        }
+
+        var m = std.json.parseFromSlice(std.json.Value, self.alloc, res.body, .{}) catch {
+            return self.fail(job.id, "fetch_models", "响应不是合法 JSON（该端点可能不是 OpenAI 兼容的 /models）") catch {};
+        };
+        defer m.deinit();
+        const target: std.json.Value = blk: {
+            const data = switch (m.value) {
+                .object => |o| o.get("data"),
+                else => null,
+            };
+            break :blk data orelse m.value;
+        };
+        const maybe_arr = switch (target) {
+            .array => |a| a,
+            else => null,
+        };
+        if (maybe_arr == null) {
+            return self.fail(job.id, "fetch_models", "响应里没有模型列表（data 字段缺失）") catch {};
+        }
+        const arr = maybe_arr.?;
+
+        var o = std.array_list.Managed(u8).init(self.alloc);
+        defer o.deinit();
+        try o.appendSlice("{\"models\":[");
+        var n: usize = 0;
+        for (arr.items) |item| {
+            const mo = switch (item) {
+                .object => |o2| o2,
+                else => continue,
+            };
+            const mid = blk: {
+                const v = mo.get("id") orelse break :blk null;
+                break :blk if (v == .string) v.string else null;
+            } orelse continue;
+            // Skip non-chat models: embeddings / moderation / rerank / STT
+            // have no place in the chat model list.
+            const lmid = self.alloc.alloc(u8, mid.len) catch continue;
+            defer self.alloc.free(lmid);
+            for (mid, lmid) |c, *d| d.* = std.ascii.toLower(c);
+            if (std.mem.indexOf(u8, lmid, "embed") != null or
+                std.mem.indexOf(u8, lmid, "moderation") != null or
+                std.mem.indexOf(u8, lmid, "rerank") != null or
+                std.mem.indexOf(u8, lmid, "whisper") != null) continue;
+            if (n >= 300) break; // sane cap
+            if (n > 0) try o.append(',');
+            n += 1;
+            try o.append('{');
+            try o.appendSlice("\"id\":");
+            try escape(&o, mid);
+            try o.appendSlice(",\"name\":");
+            if (mo.get("name")) |nv| {
+                if (nv == .string) {
+                    try escape(&o, nv.string);
+                } else try escape(&o, mid);
+            } else try escape(&o, mid);
+            try o.appendSlice(",\"contextWindow\":0,\"maxTokens\":0,\"reasoning\":false,\"input\":[\"text\"]}");
+        }
+        try o.appendSlice("]}");
+        self.okData(job.id, "fetch_models", o.items) catch {};
     }
 
     /// set_provider: add / update / remove a custom provider in

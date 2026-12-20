@@ -291,7 +291,13 @@ pub const GuiServer = struct {
                 else => continue,
             };
             _ = self.conns.fetchAdd(1, .monotonic);
-            const th = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, handleConn, .{ self, stream }) catch {
+            // NO stack_size override: the platform default (8 MB on macOS).
+            // Read-only RPC commands run INLINE on this connection thread
+            // (get_state / list_projects → std.Io reader frames), and Zig's
+            // std.Io call chain puts large per-frame buffers on the stack —
+            // 256 KB and even 2 MB overflowed it (KERN_PROTECTION_FAILURE,
+            // observed in mem.sort and inside execJobType's switch).
+            const th = std.Thread.spawn(.{}, handleConn, .{ self, stream }) catch {
                 stream.close(self.io);
                 _ = self.conns.fetchSub(1, .monotonic);
                 continue;

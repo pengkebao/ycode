@@ -113,7 +113,7 @@ pub fn loopbackTarget(url: []const u8) bool {
 /// GET `url` (with a browser-ish UA) and return the whole body up to
 /// `max_bytes`. Watchdog-protected; every failure returns an error (the
 /// caller renders it).
-pub fn httpGet(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, url: []const u8, max_bytes: usize, abort_check: ?*const fn (?*anyopaque) bool, abort_ctx: ?*anyopaque) !GetResult {
+pub fn httpGet(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, url: []const u8, max_bytes: usize, abort_check: ?*const fn (?*anyopaque) bool, abort_ctx: ?*anyopaque, authorization: ?[]const u8) !GetResult {
     if (!std.ascii.startsWithIgnoreCase(url, "http://") and !std.ascii.startsWithIgnoreCase(url, "https://"))
         return error.UnsupportedScheme;
     const uri = std.Uri.parse(url) catch return error.BadUrl;
@@ -136,7 +136,13 @@ pub fn httpGet(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
         .GET,
         uri,
         .{
-            .headers = .{ .user_agent = .{ .override = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" } },
+            .headers = .{
+                .user_agent = .{ .override = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" },
+                .authorization = blk: {
+                    if (authorization) |a| break :blk .{ .override = a };
+                    break :blk .default;
+                },
+            },
             .keep_alive = false,
         },
         AbortSession.abortCheckPub,
@@ -1257,12 +1263,12 @@ fn executeFetchContent(_: *const Tool, args_json: []const u8, ctx: *tools.Execut
     // to stop, and the watchdog may have killed the socket mid-flight —
     // the retry would just hang on the next connection.
     const res = blk: {
-        if (httpGet(ctx.alloc, ctx.io, ctx.environ, url, 2 * 1024 * 1024, ctx.abort_check, ctx.abort_ctx)) |r| break :blk r else |err1| {
+        if (httpGet(ctx.alloc, ctx.io, ctx.environ, url, 2 * 1024 * 1024, ctx.abort_check, ctx.abort_ctx, null)) |r| break :blk r else |err1| {
             if (ctx.abort_check != null and ctx.abort_check.?(ctx.abort_ctx)) {
                 const msg = std.fmt.allocPrint(ctx.alloc, "error: fetch aborted by user", .{}) catch "error: fetch aborted by user";
                 return .{ .content = msg, .is_error = true };
             }
-            if (httpGet(ctx.alloc, ctx.io, ctx.environ, url, 2 * 1024 * 1024, ctx.abort_check, ctx.abort_ctx)) |r| break :blk r else |err2| {
+            if (httpGet(ctx.alloc, ctx.io, ctx.environ, url, 2 * 1024 * 1024, ctx.abort_check, ctx.abort_ctx, null)) |r| break :blk r else |err2| {
                 // NoResponse is usually std-TLS-vs-server incompatibility,
                 // not a dead network: curl on the same URL works. Tell the
                 // model the fallback instead of leaving it to guess.

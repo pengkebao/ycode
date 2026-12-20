@@ -2811,10 +2811,17 @@ pub fn listProjects(alloc: std.mem.Allocator, io: std.Io, sessions_dir: []const 
 pub fn headerCwd(alloc: std.mem.Allocator, io: std.Io, path: []const u8) ?[]u8 {
     var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
     defer file.close(io);
-    var rbuf: [65536]u8 = undefined; // reader's working buffer
-    var out: [65536]u8 = undefined; // destination (separate, no self-copy)
-    var reader = file.reader(io, &rbuf);
-    const n = std.Io.Reader.readSliceShort(&reader.interface, &out) catch return null;
+    // Heap buffers: this runs on the GUI's per-connection thread, whose stack
+    // is only 256 KB (server.zig). Two 64 KB stack arrays here (128 KB) plus
+    // the listProjects loop + sort frame overflow that stack (observed as
+    // KERN_PROTECTION_FAILURE in mem.sort when the settings page loads
+    // list_projects). A header line is at most a few KB; 64 KB is generous.
+    const rbuf = alloc.alloc(u8, 65536) catch return null;
+    defer alloc.free(rbuf);
+    var out = alloc.alloc(u8, 65536) catch return null;
+    errdefer alloc.free(out);
+    var reader = file.reader(io, rbuf);
+    const n = std.Io.Reader.readSliceShort(&reader.interface, out) catch return null;
     if (n == 0) return null;
     const data = out[0..n];
     const nl = std.mem.indexOfScalar(u8, data, '\n') orelse data.len;

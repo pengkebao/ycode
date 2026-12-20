@@ -22,6 +22,9 @@ const SECTIONS = [
 ];
 
 // ---- module state -----------------------------------------------------------
+// Local escape (app.js's escapeHtml is in that module's scope; settings.js
+// is a separate ES module and cannot see it).
+function esc(s) { return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 let open = false;
 let data = null;        // last get_settings payload (cached while open)
 let activeId = 'general';
@@ -472,6 +475,20 @@ async function renderAppearance(d, el, api2) {
 // set_provider (remove). After any change we re-fetch get_settings so the list
 // and the chat model dropdown stay in sync.
 let modelsSel = null; // currently selected provider id in the editor
+let presetSel = null; // catalog provider id being added as a new custom one
+let catalogCache = null; // built-in provider catalog (catalog_json, cached)
+const API_KINDS = ['openai-completions', 'anthropic-messages', 'openai-responses', 'google-generative-ai'];
+
+// Built-in catalog (35 providers / ~1300 models): the "系统预设" section of
+// the models editor. Fetched once per page session.
+async function ensureCatalog(api2) {
+  if (catalogCache) return catalogCache;
+  const r = await api2.rpc('catalog_json');
+  if (r.success && r.data && r.data.catalog) {
+    catalogCache = r.data.catalog.providers || [];
+  }
+  return catalogCache;
+}
 
 function renderModels(d, el, api2) {
   const wrap = document.createElement('div');
@@ -498,21 +515,51 @@ function renderModels(d, el, api2) {
   if (!providers.length) {
     const empty = document.createElement('div');
     empty.className = 'smsg';
-    empty.textContent = '还没有自定义供应商。点上方「＋ 添加供应商」创建，或在 ~/.ycode/models.json 里手写。';
+    empty.textContent = '还没有自定义供应商。点上方「＋ 添加供应商」，或从下方系统预设一键创建。';
     list.appendChild(empty);
   }
   for (const p of providers) {
     const b = document.createElement('button');
-    b.className = 'models-row' + (modelsSel === p.id ? ' active' : '');
+    b.className = 'models-row' + (modelsSel === p.id && !presetSel ? ' active' : '');
     const nm = document.createElement('span');
     nm.className = 'prov-name';
     nm.textContent = p.name || p.id;
+    const ct = document.createElement('span');
+    ct.className = 'prov-count';
+    ct.textContent = String((p.models || []).length);
+    ct.title = '模型数';
     const dot = document.createElement('span');
     dot.className = 'prov-dot' + (p.hasApiKey ? ' on' : '');
     dot.title = p.hasApiKey ? '已配置 API Key' : '未配置 API Key';
-    b.append(nm, dot);
-    b.addEventListener('click', () => { modelsSel = p.id; paintModels(d, wrap, api2); });
+    b.append(nm, ct, dot);
+    b.addEventListener('click', () => { modelsSel = p.id; presetSel = null; paintModels(d, wrap, api2); });
     list.appendChild(b);
+  }
+
+  // 系统预设 (built-in catalog): one click pre-fills the add form (name /
+  // baseUrl / 协议 / 全部模型含 ctx·max), the user only supplies an API key.
+  const catHead = document.createElement('div');
+  catHead.className = 'sm-group models-cat-head';
+  catHead.textContent = catalogCache ? `系统预设（${catalogCache.length}，点选预填）` : '系统预设（加载中…）';
+  list.appendChild(catHead);
+  for (const cp of catalogCache || []) {
+    const b = document.createElement('button');
+    b.className = 'models-row preset' + (presetSel === cp.id ? ' active' : '');
+    const nm = document.createElement('span');
+    nm.className = 'prov-name';
+    nm.textContent = cp.name || cp.id;
+    const ct = document.createElement('span');
+    ct.className = 'prov-count';
+    ct.textContent = String((cp.models || []).length);
+    ct.title = '内置模型数（添加时全部预填）';
+    b.append(nm, ct);
+    b.title = (cp.baseUrl || '') + ' · 环境变量 ' + (cp.env || '—');
+    b.addEventListener('click', () => { presetSel = cp.id; modelsSel = null; paintModels(d, wrap, api2); });
+    list.appendChild(b);
+  }
+  if (!catalogCache) {
+    // First paint: fetch the catalog, then re-render this section.
+    ensureCatalog(api2).then(() => { if (open && activeId === 'models') render(); });
   }
   paintModelsDetail(d, detail, api2);
 }
@@ -526,13 +573,23 @@ function paintModels(d, wrap, api2) {
 function paintModelsDetail(d, detail, api2) {
   detail.textContent = '';
   const providers = d.providers || [];
-  const isNew = modelsSel === '__new__';
-  const p = isNew ? null : providers.find((x) => x.id === modelsSel);
+  const preset = presetSel ? (catalogCache || []).find((x) => x.id === presetSel) : null;
+  const isNew = modelsSel === '__new__' || !!preset;
+  const p = (!isNew && !preset) ? providers.find((x) => x.id === modelsSel) : null;
   if (!p && !isNew) return;
 
   const form = document.createElement('div');
   form.className = 'prov-form';
   detail.appendChild(form);
+
+  if (preset) {
+    const note = document.createElement('div');
+    note.className = 'smsg preset-note';
+    note.innerHTML = '系统预设 <b>' + esc(preset.name) + '</b>：名称、Base URL、协议和全部 ' +
+      String((preset.models || []).length) + ' 个模型已预填，填好 API Key 即可添加。' +
+      (preset.env ? '（也可用环境变量 <code>' + esc(preset.env) + '</code>）' : '');
+    form.appendChild(note);
+  }
 
   const field = (label, key, placeholder, value) => {
     const r = row(form, label, null);
@@ -545,45 +602,148 @@ function paintModelsDetail(d, detail, api2) {
     return inp;
   };
 
-  const nameInp = field('名称', 'name', '显示名（如 My Provider）', p ? p.name : '');
-  const idInp = field('ID', 'id', 'provider id（如 my-provider）', p ? p.id : '');
+  const nameInp = field('名称', 'name', '显示名（如 My Provider）',
+    preset ? preset.name : (p ? p.name : ''));
+  const idInp = field('ID', 'id', 'provider id（如 my-provider）',
+    preset ? preset.id : (p ? p.id : ''));
   idInp.disabled = !isNew; // id is the map key; immutable after add
-  const baseInp = field('Base URL', 'baseUrl', 'https://api.example.com/v1', p ? p.baseUrl : '');
-  const apiInp = field('API 协议', 'api', 'openai-completions / anthropic / …', p ? p.api : '');
+  const baseInp = field('Base URL', 'baseUrl', 'https://api.example.com/v1',
+    preset ? preset.baseUrl : (p ? p.baseUrl : ''));
 
-  // API key: masked. value shows ••••tail when present; typing replaces it.
+  // API 协议: dropdown of the four wire protocols ycode implements.
+  const apiRow = row(form, 'API 协议', null);
+  const apiSel = document.createElement('select');
+  apiSel.className = 'sfield text api-select';
+  for (const k of API_KINDS) {
+    const op = document.createElement('option');
+    op.value = k;
+    op.textContent = k;
+    apiSel.appendChild(op);
+  }
+  const curApi = preset ? (preset.api || 'openai-completions') : (p ? (p.api || 'openai-completions') : 'openai-completions');
+  if (!API_KINDS.includes(curApi)) {
+    const op = document.createElement('option');
+    op.value = curApi;
+    op.textContent = curApi + '（自定义）';
+    apiSel.appendChild(op);
+  }
+  apiSel.value = curApi;
+  apiRow.querySelector('.srow-control').appendChild(apiSel);
+
+  // API key: masked by default; the eye toggle switches to the full value
+  // (get_settings returns it — the GUI is loopback + token-authenticated).
+  // Typing anything clears the revealed state and edits a new key.
+  const realKey = p ? (p.apiKey || '') : '';
+  let keyShown = false;
   const keyRow = row(form, 'API Key', null);
   const keyWrap = document.createElement('span');
   keyWrap.className = 'key-wrap';
   const keyInp = document.createElement('input');
   keyInp.className = 'sfield text';
   keyInp.type = 'password';
-  keyInp.placeholder = p && p.hasApiKey ? '（已配置，留空保留）' : 'sk-…';
+  keyInp.placeholder = realKey ? '（已配置，留空保留）' : 'sk-…';
   keyInp.value = '';
   const eye = document.createElement('button');
   eye.className = 'btn ghost icon key-eye';
   eye.textContent = '👁';
-  eye.title = '显示/隐藏';
+  eye.title = '显示/隐藏 API Key';
+  eye.addEventListener('click', () => {
+    if (!realKey) { api2.toast('该供应商还没有保存 API Key', true); return; }
+    keyShown = !keyShown;
+    keyInp.type = keyShown ? 'text' : 'password';
+    keyInp.value = keyShown ? realKey : '';
+    keyInp.placeholder = keyShown ? '' : '（已配置，留空保留）';
+    eye.classList.toggle('on', keyShown);
+  });
+  keyInp.addEventListener('input', () => {
+    if (keyShown) { keyShown = false; eye.classList.remove('on'); keyInp.type = 'password'; }
+  });
   keyWrap.append(keyInp, eye);
   keyRow.querySelector('.srow-control').appendChild(keyWrap);
 
   // Models editor
   const mh = document.createElement('h3');
   mh.className = 'sub-h';
-  mh.textContent = '模型';
+  mh.textContent = '模型（' + ((preset && preset.models) || (p && p.models) || []).length + '）';
   form.appendChild(mh);
+
+  const modelRows = (preset && preset.models)
+    ? preset.models.map((m) => ({ id: m.id, name: m.name || m.id, contextWindow: m.ctx || m.contextWindow || 0, maxTokens: m.max || m.maxTokens || 0, reasoning: !!m.reasoning, input: m.input || ['text'] }))
+    : ((p && p.models) ? p.models.slice() : []);
+
+  const tools = document.createElement('div');
+  tools.className = 'models-tools';
+  const addModelBtn = document.createElement('button');
+  addModelBtn.className = 'btn ghost models-add';
+  addModelBtn.textContent = '＋ 添加模型';
+  addModelBtn.addEventListener('click', () => { modelRows.push({ id: '', name: '', contextWindow: 128000, maxTokens: 16384, reasoning: false, input: ['text'] }); paintModelRows(); mh.textContent = '模型（' + modelRows.length + '）'; });
+  tools.appendChild(addModelBtn);
+
+  // 从厂商获取: pull the live list from the provider's OpenAI-compatible
+  // /models endpoint (backend fetch_models). Replaces the rows; the user
+  // still has to save.
+  const fetchBtn = document.createElement('button');
+  fetchBtn.className = 'btn ghost models-add';
+  fetchBtn.textContent = '⟳ 从厂商获取模型列表';
+  fetchBtn.title = 'GET {baseUrl}/v1/models（仅 OpenAI 兼容协议）';
+  fetchBtn.addEventListener('click', async () => {
+    const id = idInp.value.trim();
+    const base = baseInp.value.trim();
+    const api = apiSel.value;
+    if (!id || !base) { api2.toast('先填好 ID 和 Base URL 再拉取', true); return; }
+    if (api !== 'openai-completions') { api2.toast('仅 OpenAI 兼容协议支持拉取模型列表', true); return; }
+    fetchBtn.disabled = true;
+    fetchBtn.textContent = '拉取中…';
+    const r = await api2.rpc('fetch_models', { providerId: id, baseUrl: base, apiKey: keyInp.value.trim() || undefined });
+    fetchBtn.disabled = false;
+    fetchBtn.textContent = '⟳ 从厂商获取模型列表';
+    if (!r.success) { api2.toast('拉取失败：' + (r.error || ''), true); return; }
+    const got = (r.data && r.data.models) || [];
+    if (!got.length) { api2.toast('厂商没有返回任何模型', true); return; }
+    // Merge: existing rows are kept as-is (user-edited ctx/max/reasoning
+    // survive); vendor models are appended only when their id is not
+    // already present. Duplicates WITHIN the vendor list are dropped too.
+    const have = new Set(modelRows.map((m) => m.id.trim()).filter(Boolean));
+    let added = 0;
+    for (const m of got) {
+      const mid = (m.id || '').trim();
+      if (!mid || have.has(mid)) continue;
+      have.add(mid);
+      modelRows.push(m);
+      added += 1;
+    }
+    paintModelRows();
+    mh.textContent = '模型（' + modelRows.length + '）';
+    api2.toast(added > 0 ? '新增 ' + added + ' 个模型（已有 ' + (modelRows.length - added) + ' 个保留），记得点「保存」' : '厂商的 ' + got.length + ' 个模型都已存在，无新增', false);
+  });
+  tools.appendChild(fetchBtn);
+  form.appendChild(tools);
+
   const modelsBox = document.createElement('div');
   modelsBox.className = 'models-edit';
   form.appendChild(modelsBox);
 
-  const modelRows = (p && p.models) ? p.models.slice() : [];
-  const addModelBtn = document.createElement('button');
-  addModelBtn.className = 'btn ghost models-add';
-  addModelBtn.textContent = '＋ 添加模型';
-  addModelBtn.addEventListener('click', () => { modelRows.push({ id: '', name: '', contextWindow: 128000, maxTokens: 16384, reasoning: false, input: ['text'] }); paintModelRows(); });
-
   function paintModelRows() {
     modelsBox.textContent = '';
+    // Column header: the grid below is id / 显示名 / ctx / max / 推理 / (删除).
+    const head = document.createElement('div');
+    head.className = 'model-row model-head';
+    const cols = [
+      ['模型 ID', 'h-id', ''],
+      ['显示名', 'h-name', ''],
+      ['ctx', 'h-ctx', '上下文窗口（token 数，如 1M 模型填 1000000）'],
+      ['max', 'h-max', '单次回复最大输出 token（如 16384）'],
+      ['推理', 'h-reason', '推理/思考模型（勾选后支持思考级别）'],
+      ['', 'h-rmv', ''],
+    ];
+    for (const [txt, cls, tip] of cols) {
+      const c = document.createElement('span');
+      c.className = cls;
+      c.textContent = txt;
+      if (tip) c.title = tip;
+      head.appendChild(c);
+    }
+    modelsBox.appendChild(head);
     for (let i = 0; i < modelRows.length; i++) {
       const m = modelRows[i];
       const mr = document.createElement('div');
@@ -599,13 +759,14 @@ function paintModelsDetail(d, detail, api2) {
       const mz = document.createElement('input'); mz.type = 'checkbox'; mz.className = 'm-reason'; mz.checked = !!m.reasoning; mz.title = '推理';
       mz.addEventListener('change', () => { m.reasoning = mz.checked; });
       const rmv = document.createElement('button'); rmv.className = 'btn ghost icon'; rmv.textContent = '✕'; rmv.title = '删除模型';
-      rmv.addEventListener('click', () => { modelRows.splice(i, 1); paintModelRows(); });
+      rmv.addEventListener('click', () => { modelRows.splice(i, 1); paintModelRows(); mh.textContent = '模型（' + modelRows.length + '）'; });
       mr.append(mk, mn, mc, mt, mz, rmv);
       modelsBox.appendChild(mr);
     }
+    // Long preset lists: cap the visible rows and scroll inside the box.
+    if (modelRows.length > 40) modelsBox.classList.add('long');
   }
   paintModelRows();
-  form.appendChild(addModelBtn);
 
   // Save / delete actions
   const actions = document.createElement('div');
@@ -624,11 +785,12 @@ function paintModelsDetail(d, detail, api2) {
     const id = idInp.value.trim();
     if (!id) { api2.toast('ID 不能为空', true); return; }
     const provObj = {
-      name: nameInp.value.trim(),
+      name: nameInp.value.trim() || id,
       baseUrl: baseInp.value.trim(),
-      api: apiInp.value.trim(),
+      api: apiSel.value,
       models: modelRows.filter((m) => m.id.trim()),
     };
+    if (!provObj.models.length) { api2.toast('至少需要一个模型', true); return; }
     // Only send apiKey when the user typed a new one (empty = keep existing).
     if (keyInp.value.trim()) provObj.apiKey = keyInp.value.trim();
     saveBtn.disabled = true;
@@ -640,6 +802,7 @@ function paintModelsDetail(d, detail, api2) {
     if (!r.success) { api2.toast(r.error || '保存失败', true); return; }
     api2.toast(isNew ? '供应商已添加' : '供应商已保存', false);
     modelsSel = id;
+    presetSel = null;
     // The backend hot-reloaded cfg.models; re-fetch so the chat model dropdown
     // picks up the new list (app.js reduce consumes get_available_models).
     api2.rpc('get_available_models');
@@ -808,76 +971,282 @@ function renderTools(d, el, api2) {
 }
 
 function renderMcp(d, el, api2) {
-  const servers = d.mcp || [];
-  if (!servers.length) {
-    el.appendChild(elMsg('还没有 MCP 服务器。在下方添加，或直接编辑 ~/.ycode/mcp.json 的 mcpServers。'));
+  const users = d.mcpUser || [];
+  const projs = d.mcpProject || [];
+  // Project entries that shadow a same-name global one (merged view would
+  // hide the global entry; the badge makes the override visible).
+  const userNames = new Set(users.map((s) => s.name));
+
+  const section = (title, list, scope) => {
+    if (!list.length) return;
+    const h = document.createElement('h3');
+    h.className = 'sub-h';
+    h.textContent = title + '（' + list.length + '）';
+    el.appendChild(h);
+    for (const s of list) {
+      const card = document.createElement('div');
+      card.className = 'prov-card mcp-card';
+      const head = document.createElement('div');
+      head.className = 'prov-head';
+      const nm = document.createElement('span');
+      nm.className = 'prov-name';
+      nm.textContent = s.name;
+      const st = document.createElement('span');
+      st.className = 'prov-dot' + (s.enabled ? ' on' : '');
+      st.title = s.enabled ? '已启用（点击禁用）' : '已禁用（点击启用）';
+      st.style.cursor = 'pointer';
+      st.addEventListener('click', async (ev) => {
+        ev.stopPropagation();
+        const r = await api2.rpc('set_mcp', {
+          action: 'add', name: s.name, scope, cwd: targetProjectCwd(),
+          server: mcpServerPayload(s, !s.enabled),
+        });
+        if (!r.success) { api2.toast(r.error || '切换失败', true); return; }
+        api2.toast(s.name + (s.enabled ? ' 已禁用' : ' 已启用'), false);
+        await refreshSettings(api2);
+      });
+      head.append(nm, st);
+      if (scope === 'project' && userNames.has(s.name)) {
+        const ov = document.createElement('span');
+        ov.className = 'prov-ovr';
+        ov.textContent = '覆盖全局';
+        ov.title = '存在同名全局服务器，运行时以本条（项目）为准';
+        head.appendChild(ov);
+      }
+      const srcTag = document.createElement('span');
+      srcTag.className = 'prov-src';
+      srcTag.textContent = scope === 'project' ? '项目' : '全局';
+      const del = document.createElement('button');
+      del.className = 'btn ghost icon mcp-del';
+      del.textContent = '✕';
+      del.title = '删除';
+      del.addEventListener('click', async () => {
+        if (!confirm('删除 MCP 服务器 ' + s.name + '（' + (scope === 'project' ? '项目' : '全局') + '）？')) return;
+        const r = await api2.rpc('set_mcp', { action: 'remove', name: s.name, scope, cwd: targetProjectCwd() });
+        if (!r.success) { api2.toast(r.error || '删除失败', true); return; }
+        api2.toast('已删除', false);
+        await refreshSettings(api2);
+      });
+      head.append(srcTag, del);
+      card.appendChild(head);
+      const cmd = document.createElement('div');
+      cmd.className = 'prov-meta';
+      cmd.textContent = s.command ? [s.command, ...(s.args || [])].join(' ') : (s.url || s.kind);
+      card.appendChild(cmd);
+      // Click the card → inline edit form (add with the same name IS an
+      // update: mcp.addServer replaces the entry in place).
+      const edit = document.createElement('button');
+      edit.className = 'btn ghost mcp-edit';
+      edit.textContent = '编辑';
+      edit.addEventListener('click', () => {
+        const box = document.createElement('div');
+        box.className = 'mcp-edit-box';
+        card.appendChild(box);
+        paintMcpForm(box, s, scope, api2, () => { edit.style.display = 'none'; box.remove(); });
+      });
+      card.appendChild(edit);
+      el.appendChild(card);
+    }
+  };
+  section('全局服务器（~/.ycode/mcp.json）', users, 'global');
+  section('项目服务器（.ycode/mcp.json）', projs, 'project');
+  if (!users.length && !projs.length) {
+    el.appendChild(elMsg('还没有 MCP 服务器。在下方添加，或直接编辑 ~/.ycode/mcp.json / 项目 .ycode/mcp.json 的 mcpServers。'));
   }
-  for (const s of servers) {
-    const card = document.createElement('div');
-    card.className = 'prov-card';
-    const head = document.createElement('div');
-    head.className = 'prov-head';
-    const nm = document.createElement('span');
-    nm.className = 'prov-name';
-    nm.textContent = s.name;
-    const st = document.createElement('span');
-    st.className = 'prov-dot' + (s.enabled ? ' on' : '');
-    st.title = s.enabled ? '已启用' : '已禁用';
-    const src = document.createElement('span');
-    src.className = 'prov-src';
-    src.textContent = s.source === 'project' ? '项目' : '全局';
-    const del = document.createElement('button');
-    del.className = 'btn ghost icon mcp-del';
-    del.textContent = '✕';
-    del.title = '删除';
-    del.addEventListener('click', async () => {
-      if (!confirm('删除 MCP 服务器 ' + s.name + '？')) return;
-      const r = await api2.rpc('set_mcp', { action: 'remove', name: s.name, scope: s.source === 'project' ? 'project' : 'global', cwd: targetProjectCwd() });
-      if (!r.success) { api2.toast(r.error || '删除失败', true); return; }
-      api2.toast('已删除', false);
-      await refreshSettings(api2);
-    });
-    head.append(nm, st, src, del);
-    card.appendChild(head);
-    const cmd = document.createElement('div');
-    cmd.className = 'prov-meta';
-    cmd.textContent = s.command ? [s.command, ...(s.args || [])].join(' ') : (s.url || s.kind);
-    card.appendChild(cmd);
-    el.appendChild(card);
-  }
-  // Add form (stdio server: name + command + args).
+
+  // ---- add form ------------------------------------------------------
   const h = document.createElement('h3');
   h.className = 'sub-h';
-  h.textContent = '添加 MCP 服务器（stdio）';
+  h.textContent = '添加 MCP 服务器';
   el.appendChild(h);
   const form = document.createElement('div');
   form.className = 'mcp-add';
   const f = (label, ph) => {
     const inp = document.createElement('input');
     inp.className = 'sfield text';
-    inp.placeholder = ph;
+    inp.placeholder = ph || '';
     const r = row(form, label, null);
     r.querySelector('.srow-control').appendChild(inp);
     return inp;
   };
+  // kind: stdio / http
+  const kindRow = row(form, '类型', null);
+  const kindSel = document.createElement('select');
+  kindSel.className = 'sfield text';
+  for (const [v, t] of [['stdio', 'stdio（本地命令）'], ['http', 'http（远程 URL）']]) {
+    const op = document.createElement('option');
+    op.value = v; op.textContent = t;
+    kindSel.appendChild(op);
+  }
+  kindRow.querySelector('.srow-control').appendChild(kindSel);
+  // scope: global / project
+  const scopeRow = row(form, '作用域', null);
+  const scopeSel = document.createElement('select');
+  scopeSel.className = 'sfield text';
+  for (const [v, t] of [['global', '全局（~/.ycode/mcp.json）'], ['project', '项目（.ycode/mcp.json）']]) {
+    const op = document.createElement('option');
+    op.value = v; op.textContent = t;
+    scopeSel.appendChild(op);
+  }
+  scopeRow.querySelector('.srow-control').appendChild(scopeSel);
   const nInp = f('名称', 'server name');
   const cInp = f('命令', 'command，如 npx');
   const aInp = f('参数', 'args，空格分隔，如 -y @modelcontextprotocol/server-filesystem /path');
+  const uInp = f('URL', 'https://…（http 类型必填）');
+  uInp.style.display = 'none';
+  const eInp = f('环境变量', 'KEY=VALUE 空格分隔（可选）');
+  kindSel.addEventListener('change', () => {
+    const isHttp = kindSel.value === 'http';
+    uInp.style.display = isHttp ? '' : 'none';
+    cInp.closest('.srow').style.display = isHttp ? 'none' : '';
+    aInp.closest('.srow').style.display = isHttp ? 'none' : '';
+  });
   const addBtn = document.createElement('button');
   addBtn.className = 'btn primary';
   addBtn.textContent = '添加';
   addBtn.addEventListener('click', async () => {
     const name = nInp.value.trim();
-    const cmd = cInp.value.trim();
-    if (!name || !cmd) { api2.toast('名称和命令必填', true); return; }
-    const args = aInp.value.trim() ? aInp.value.trim().split(/\s+/) : [];
-    const r = await api2.rpc('set_mcp', { action: 'add', name, scope: 'global', server: { command: cmd, args, enabled: true }, cwd: targetProjectCwd() });
+    if (!name) { api2.toast('名称必填', true); return; }
+    const server = {};
+    if (kindSel.value === 'http') {
+      const url = uInp.value.trim();
+      if (!url) { api2.toast('http 类型需要 URL', true); return; }
+      server.url = url;
+    } else {
+      const cmd = cInp.value.trim();
+      if (!cmd) { api2.toast('stdio 类型需要命令', true); return; }
+      server.command = cmd;
+      const args = aInp.value.trim() ? aInp.value.trim().split(/\s+/) : [];
+      if (args.length) server.args = args;
+    }
+    const env = parseKv(eInp.value.trim());
+    if (env.length) server.env = kvToObj(env);
+    server.enabled = true;
+    const r = await api2.rpc('set_mcp', { action: 'add', name, scope: scopeSel.value, server, cwd: targetProjectCwd() });
     if (!r.success) { api2.toast(r.error || '添加失败', true); return; }
-    api2.toast('已添加', false);
+    api2.toast('已添加（' + (scopeSel.value === 'project' ? '项目' : '全局') + '）', false);
     await refreshSettings(api2);
   });
   form.appendChild(addBtn);
   el.appendChild(form);
+}
+
+// "KEY=VALUE KEY2=V2" → [{key, value}] (the mcp.json env shape).
+function parseKv(s) {
+  const out = [];
+  for (const part of (s || '').split(/\s+/)) {
+    if (!part) continue;
+    const i = part.indexOf('=');
+    if (i <= 0) continue;
+    out.push({ key: part.slice(0, i), value: part.slice(i + 1) });
+  }
+  return out;
+}
+
+// The mcp.json entry shape for a server (used by the edit form's save).
+// env / headers are OBJECTS in mcp.json ({"KEY":"VALUE"}) — the settings
+// payload carries them as [{key,value}] arrays, so convert on the way in.
+function mcpServerPayload(s, enabled) {
+  const out = { enabled: enabled !== false };
+  if (s.kind === 'http') {
+    if (s.url) out.url = s.url;
+    const h = kvFromObj(s.headers);
+    if (h.length) out.headers = kvToObj(h);
+  } else {
+    if (s.command) out.command = s.command;
+    if (s.args && s.args.length) out.args = s.args;
+    const e = kvFromObj(s.env);
+    if (e.length) out.env = kvToObj(e);
+  }
+  if (s.exposure) out.exposure = s.exposure;
+  return out;
+}
+
+function kvToObj(arr) {
+  const o = {};
+  for (const x of arr) o[x.key] = x.value;
+  return o;
+}
+
+// get_settings carries env/headers as OBJECTS (the mcp.json shape); the
+// forms edit them as [{key, value}] arrays.
+function kvFromObj(o) {
+  if (Array.isArray(o)) return o;
+  if (!o) return [];
+  return Object.entries(o).map(([key, value]) => ({ key, value }));
+}
+
+// Inline edit form inside a card. Saves via set_mcp add (same name =
+// replace-in-place), so one path covers add + update.
+function paintMcpForm(box, s, scope, api2, onDone) {
+  const kvInp = (label, ph, arr) => {
+    const r = row(box, label, null);
+    const inp = document.createElement('input');
+    inp.className = 'sfield text';
+    inp.placeholder = ph || '';
+    inp.value = (arr || []).map((x) => [x.key, x.value].join('=')).join(' ');
+    r.querySelector('.srow-control').appendChild(inp);
+    return inp;
+  };
+  const nameEl = document.createElement('div');
+  nameEl.className = 'prov-meta';
+  nameEl.textContent = s.name;
+  box.appendChild(nameEl);
+  let urlInp = null, cmdInp = null, argsInp = null, hdrInp = null, envInp = null;
+  const f = (label, ph, val) => {
+    const r = row(box, label, null);
+    const inp = document.createElement('input');
+    inp.className = 'sfield text';
+    inp.placeholder = ph || '';
+    inp.value = val || '';
+    r.querySelector('.srow-control').appendChild(inp);
+    return inp;
+  };
+  if (s.kind === 'http') {
+    urlInp = f('URL', 'https://…', s.url || '');
+    hdrInp = kvInp('请求头', 'Authorization=Bearer …', kvFromObj(s.headers));
+  } else {
+    cmdInp = f('命令', 'npx', s.command || '');
+    argsInp = f('参数', (s.args || []).join(' '), (s.args || []).join(' '));
+    envInp = kvInp('环境变量', 'KEY=VALUE', kvFromObj(s.env));
+  }
+  const expInp = f('工具暴露', 'codemode / deferred / direct / hidden（留空默认）', s.exposure || '');
+  const btns = document.createElement('div');
+  btns.className = 'prov-actions';
+  const save = document.createElement('button');
+  save.className = 'btn primary';
+  save.textContent = '保存';
+  const cancel = document.createElement('button');
+  cancel.className = 'btn ghost';
+  cancel.textContent = '取消';
+  btns.append(save, cancel);
+  box.appendChild(btns);
+  cancel.addEventListener('click', onDone);
+  save.addEventListener('click', async () => {
+    const server = { enabled: s.enabled };
+    if (s.kind === 'http') {
+      const url = urlInp.value.trim();
+      if (!url) { api2.toast('URL 必填', true); return; }
+      server.url = url;
+      const h = parseKv(hdrInp.value);
+      if (h.length) server.headers = kvToObj(h);
+    } else {
+      const cmd = cmdInp.value.trim();
+      if (!cmd) { api2.toast('命令必填', true); return; }
+      server.command = cmd;
+      const a = argsInp.value.trim() ? argsInp.value.trim().split(/\s+/) : [];
+      if (a.length) server.args = a;
+      const e = parseKv(envInp.value);
+      if (e.length) server.env = kvToObj(e);
+    }
+    const ex = expInp.value.trim();
+    if (ex) server.exposure = ex;
+    const r = await api2.rpc('set_mcp', { action: 'add', name: s.name, scope, server, cwd: targetProjectCwd() });
+    if (!r.success) { api2.toast(r.error || '保存失败', true); return; }
+    api2.toast('已保存', false);
+    onDone();
+    await refreshSettings(api2);
+  });
 }
 
 function renderSkills(d, el, api2) {

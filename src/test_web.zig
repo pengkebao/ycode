@@ -26,7 +26,7 @@ test "httpGet: loopback target deinit-safe (no ProxyState segfault)" {
     var got_err = false;
     var success = false;
     blk: {
-        const res = web.httpGet(gpa, io, std.process.Environ.empty, "http://127.0.0.1:1/", 1024, null, null) catch break :blk;
+        const res = web.httpGet(gpa, io, std.process.Environ.empty, "http://127.0.0.1:1/", 1024, null, null, null) catch break :blk;
         // Success is unexpected for a closed port; free and fall through.
         gpa.free(res.body);
         gpa.free(res.content_type);
