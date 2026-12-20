@@ -1022,9 +1022,9 @@ body.resizing iframe, body.resizing textarea { pointer-events: none; }
   border:1px solid color-mix(in srgb, var(--warn, #d97706) 40%, var(--border));
   border-radius:8px; padding:1px 7px; }
 .mcp-edit { align-self:flex-start; display:inline-flex; align-items:center; justify-content:center; }
-/* 16px + 1.5-unit stroke on a 24 viewBox: exactly 1px at 1x and 2 device
-   px at 2x — integer-aligned on both, no sub-pixel fuzz. */
-.mcp-gear { width:16px; height:16px; display:block; }
+/* Solid gear at 20px: at 16px the multi-lobe outline renders fuzzy no
+   matter the vector precision; 20px gives the lobes room to resolve. */
+.mcp-gear { width:20px; height:20px; display:block; }
 .mcp-edit-box { margin-top:8px; padding:10px; border-radius:8px;
   border:1px solid var(--border); background:var(--bg-2);
   display:flex; flex-direction:column; gap:8px; }
