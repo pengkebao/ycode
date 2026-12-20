@@ -984,6 +984,16 @@ function renderTools(d, el, api2) {
     // registry: tool_search flips `active` at runtime, and saving an
     // untouched switch must not write a modifier for it.
     const cb = toggle(el, t.name, def, () => saveToolSwitches(), '');
+    // Tool list layout: NAME on the left, switch in a right-aligned column.
+    // (The shared toggle() puts the label after the track; moving the name
+    // into the srow label column lines every switch up regardless of name
+    // length.)
+    const r = cb.closest('.srow');
+    const lab = r.querySelector('.switch-label');
+    const sl = r.querySelector('.srow-label');
+    sl.textContent = t.name;
+    sl.style.fontFamily = 'var(--mono)';
+    lab.remove();
     cb.title = '默认集：' + (def ? '是' : '否') + (t.active !== def ? '（运行中已变更）' : '');
     switches.set(t.name, cb);
   }
@@ -1046,11 +1056,9 @@ function renderTools(d, el, api2) {
   defSel.className = 'select sfield';
   defSel.innerHTML = '<option value="allow">allow（默认放行）</option><option value="ask">ask（默认询问）</option><option value="deny">deny（默认拒绝）</option>';
   defSel.value = pg.default || 'allow';
-  row(el, '未匹配时', defSel, '没有任何规则命中时的动作（permission.default）');
-  const savePerm = document.createElement('button');
-  savePerm.className = 'btn primary';
-  savePerm.textContent = '保存权限规则';
-  savePerm.addEventListener('click', async () => {
+  // Save the whole permission object (rules + default). Shared by the
+  // 未匹配时 select (immediate, like every other control) and the button.
+  const persistPermission = async () => {
     const obj = {
       tools: Object.fromEntries(ruleState.tools.filter(([p]) => p.trim())),
       bash: Object.fromEntries(ruleState.bash.filter(([p]) => p.trim())),
@@ -1058,7 +1066,13 @@ function renderTools(d, el, api2) {
     };
     const ok = await api2.saveSetting('permission', obj, 'global');
     if (ok) api2.toast('权限规则已保存', false);
-  });
+  };
+  defSel.addEventListener('change', () => persistPermission());
+  row(el, '未匹配时', defSel, '没有任何规则命中时的动作（permission.default），即改即存');
+  const savePerm = document.createElement('button');
+  savePerm.className = 'btn primary';
+  savePerm.textContent = '保存权限规则';
+  savePerm.addEventListener('click', () => persistPermission());
   el.appendChild(savePerm);
 
   // ---- 4. command tools ---------------------------------------------
