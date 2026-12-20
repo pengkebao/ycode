@@ -2158,6 +2158,16 @@ pub const Rpc = struct {
             }
         }
         try o.append(']');
+        // builtinDefaultTools: the built-in default set (selection.DEFAULT_TOOL_NAMES).
+        // The tools page diffs the switches against THIS (not defaultToolSet,
+        // which already absorbs earlier customizations) so saving one tool
+        // never drops another tool's modifier.
+        try o.appendSlice(",\"builtinDefaultTools\":[");
+        for (selection.DEFAULT_TOOL_NAMES, 0..) |t, i| {
+            if (i > 0) try o.append(',');
+            try escape(&o, t);
+        }
+        try o.appendSlice("]");
         // permissionGlobal: the RAW "permission" object from the GLOBAL
         // settings.json only (not the merged live config — the tools page
         // edits that file read-modify-write, and the project's rules must
@@ -2708,6 +2718,13 @@ fn jsonSkill(o: *std.array_list.Managed(u8), sk: skills.Skill) !void {
             self.cfg.reloadSettings(self.alloc, self.io, self.cwd_abs, self.project_trusted) catch {};
             self.reRegisterCommandTools();
         }
+        // permissionMode saved GLOBALLY: a project overlay that also pins
+        // "permissionMode" would mask the global value on every reload (the
+        // page reads the merged live cfg, so the save looked like it was
+        // ignored). Strip the project entry so the global value wins.
+        if (!project and std.mem.eql(u8, key, "permissionMode")) {
+            self.stripProjectPermissionMode();
+        }
         // defaultTools: re-resolve against the built-in set and flip the
         // live registry's active flags (same semantics as main.zig's
         // startup selection), then re-render the <tools> system section so
@@ -2738,6 +2755,32 @@ fn jsonSkill(o: *std.array_list.Managed(u8), sk: skills.Skill) !void {
         };
         const pv = root.get("permission") orelse return null;
         return std.json.Stringify.valueAlloc(self.alloc, pv, .{ .whitespace = .minified }) catch null;
+    }
+
+    /// Remove "permissionMode" from <project>/.ycode/settings.json (it was
+    /// masking a freshly-saved global value). No-op when the file or key
+    /// is absent.
+    fn stripProjectPermissionMode(self: *Rpc) void {
+        const dir = std.Io.Dir.cwd();
+        const ppath = std.fmt.allocPrint(self.alloc, "{s}/.ycode/settings.json", .{self.cwd_abs}) catch return;
+        defer self.alloc.free(ppath);
+        const buf = dir.readFileAlloc(self.io, ppath, self.alloc, .limited(1 << 20)) catch return;
+        defer self.alloc.free(buf);
+        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var p = std.json.parseFromSlice(std.json.Value, arena, buf, .{}) catch return;
+        const rm = struct {
+            fn run(v: *std.json.Value) void {
+                if (v.* != .object) return;
+                const root = &v.object;
+                if (root.get("permissionMode") == null) return;
+                _ = root.swapRemove("permissionMode");
+            }
+        };
+        rm.run(&p.value);
+        const out = std.json.Stringify.valueAlloc(arena, p.value, .{ .whitespace = .indent_2 }) catch return;
+        dir.writeFile(self.io, .{ .sub_path = ppath, .data = out }) catch {};
     }
 
     /// defaultTools changed: re-resolve it against the built-in set and

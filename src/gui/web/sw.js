@@ -67,7 +67,12 @@ self.addEventListener('fetch', (event) => {
   // 1. API: never cache, never intercept. SSE streams + RPC must stay live.
   if (url.pathname.startsWith('/api/')) return;
 
-  // 2. Navigation (top-level document): network-first, offline → cached shell.
+  // 2. Navigation (top-level document): NETWORK-ONLY. A cached-shell
+  //    fallback is how a pre-v0.4.8 index.html (no ⚙ button, no stale-worker
+  //    guard) kept coming back after upgrades: dead/old server → fetch
+  //    rejected → the OLD cached shell was served, and that old HTML has no
+  //    guard to detect it. Failing fast (ERR) is honest; the cached shell is
+  //    still refreshed from the network on every successful load.
   if (req.mode === 'navigate') {
     event.respondWith(
       fetch(req)
@@ -75,8 +80,7 @@ self.addEventListener('fetch', (event) => {
           const copy = res.clone();
           caches.open(CACHE).then((c) => c.put('/', copy)).catch(() => {});
           return res;
-        })
-        .catch(() => caches.match('/').then((hit) => hit || Response.error())),
+        }),
     );
     return;
   }

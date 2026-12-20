@@ -935,6 +935,11 @@ function renderTools(d, el, api2) {
   const s = d.settings || {};
   const reg = s.registryTools || [];
   const defaultSet = s.defaultToolSet || [];
+  // The modifier list is diffed against the BUILT-IN set, not the resolved
+  // one: defaultToolSet already absorbs earlier customizations, so diffing
+  // against it made saving one tool drop another's modifier (only one
+  // non-default tool could ever be on).
+  const builtinSet = s.builtinDefaultTools || [];
   const builtin = reg.filter((t) => !t.mcp);
   const mcpTools = reg.filter((t) => t.mcp);
 
@@ -966,9 +971,9 @@ function renderTools(d, el, api2) {
   const saveToolSwitches = async () => {
     const mods = [];
     for (const [name, cb] of switches) {
-      const def = defaultSet.includes(name);
-      if (!def && cb.checked) mods.push('+' + name);
-      else if (def && !cb.checked) mods.push('-' + name);
+      const base = builtinSet.includes(name);
+      if (!base && cb.checked) mods.push('+' + name);
+      else if (base && !cb.checked) mods.push('-' + name);
     }
     const ok = await api2.saveSetting('defaultTools', mods.length ? mods : null, 'global');
     if (ok) api2.toast(mods.length ? '已保存：' + mods.join(' ') : '已恢复默认工具集', false);
