@@ -4670,27 +4670,15 @@ fn readAgentFile(alloc: std.mem.Allocator, io: std.Io, base_dir: []const u8, nam
 
     fn cmdGetCommands(self: *Rpc, job: *const Job) !void {
         // pi lists extension commands + prompt templates + skills. ycode's
-        // equivalent: the built-in slash command set (no extension system).
-        const builtins = [_][]const u8{
-            "model", "thinking", "settings", "session", "name", "tree", "fork",
-            "clone", "resume", "new", "export", "import", "copy",
-            "reload", "skill", "mcp", "trust", "login", "logout",
-            "scoped-models", "hotkeys", "changelog",
-        };
-        // Only commands the BACKEND actually intercepts belong in the web
-        // palette (/model etc. are toolbar buttons — typing "/model" would
-        // reach the model as plain text). /plan is handled in cmdPrompt.
-        // (Appended with a desc; the builtins loop emits bare names.)
+        // equivalent for the WEB client: only the commands cmdPrompt actually
+        // intercepts. The old list carried 21 TUI builtins (/model, /thinking,
+        // /settings, /session, …) that the web backend never handles — typing
+        // one sent the literal text to the model. Those live in the toolbar /
+        // settings page now, so they are gone from the palette.
         var o = std.array_list.Managed(u8).init(self.alloc);
         defer o.deinit();
         try o.appendSlice("{\"commands\":[");
-        for (builtins, 0..) |c, i| {
-            if (i > 0) try o.append(',');
-            try o.appendSlice("{\"name\":\"/");
-            try o.appendSlice(c);
-            try o.appendSlice("\"}");
-        }
-        try o.appendSlice(",{\"name\":\"/plan\",\"desc\":\"Toggle plan mode (read-only exploration)\",\"takesArg\":true}");
+        try o.appendSlice("{\"name\":\"/plan\",\"desc\":\"Toggle plan mode (read-only exploration)\",\"takesArg\":true}");
         try o.appendSlice(",{\"name\":\"/goal\",\"desc\":\"Set a goal the session keeps working toward (/goal clear to stop)\",\"takesArg\":true}");
         try o.appendSlice(",{\"name\":\"/rewind\",\"desc\":\"List code checkpoints, or /rewind <n> to restore (newest = 1)\",\"takesArg\":true}");
         try o.appendSlice(",{\"name\":\"/compact\",\"desc\":\"Summarize the conversation into a shorter context (optional instruction after)\",\"takesArg\":true}");
