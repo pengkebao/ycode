@@ -490,6 +490,11 @@ pub const CacheWarmer = struct {
     }
 };
 
+/// Loop-guard thresholds (pi loop-guard extension #9539 defaults): warn at
+/// the 3rd consecutive identical tool call, block from the 6th.
+const loop_guard_warn_at: u32 = 3;
+const loop_guard_block_at: u32 = 6;
+
 /// FNV-1a over a message's role, block tags and content strings (image data
 /// excluded). Used by the cache warmer's isCurrent prefix check.
 fn messageHash(m: *const msg.Message) u64 {
@@ -877,6 +882,14 @@ pub const Session = struct {
     /// Turn engine read by the goal loop: last turn used any tool (stall
     /// detection feeds goal.stalled). Set by runPrompt's round loop.
     goal_turn_used_tools: bool = false,
+    /// Loop guard (pi issue #9637 / loop-guard extension #9539): fingerprint
+    /// of the most recent tool call and how many CONSECUTIVE calls share it.
+    /// A degenerate model re-issues the same call forever; warn at 3, block
+    /// at 6 (error result the model sees), any differing call resets. Mutex:
+    /// execToolTimed runs on parallel tool worker threads. Reset per prompt.
+    loop_guard_mutex: std.Io.Mutex = .init,
+    loop_fp: u64 = 0,
+    loop_count: u32 = 0,
     /// Checkpoints (native /rewind): files the session's write/edit tools
     /// touched this turn (normalized cwd-relative). Mutex-guarded — tool
     /// workers append from parallel threads. Committed to the shadow repo
@@ -2661,6 +2674,8 @@ pub const Session = struct {
         if (self.model.id.len == 0) return error.NoModelSelected;
         self.clearAbort();
         self.goal_turn_used_tools = false;
+        self.loop_fp = 0;
+        self.loop_count = 0;
         self.turn_running.store(true, .release);
         self.turn_started_ms.store(ss.nowMs(self.io), .release);
         defer {
@@ -3461,6 +3476,46 @@ pub const Session = struct {
     /// a tool error; post_tool_call runs observe-only. `slot` + `id` wire up
     /// the live output stream (bash streaming, pi tool_execution_update).
     fn execToolTimed(self: *Session, slot: usize, name: []const u8, id: []const u8, args_json: []const u8) tools.ToolResult {
+        // Loop guard (pi #9637): fingerprint tool+args; N consecutive
+        // identical calls mean a degenerate model burning tokens on a call
+        // that never progresses. Warn once at 3, BLOCK at 6 with an error
+        // result the model sees (it can then change course); any differing
+        // call resets the counter. Cheap: one FNV pass over the args.
+        {
+            var h: u64 = 0xcbf29ce484222325;
+            for (name) |c| {
+                h ^= c;
+                h *= 0x100000001b3;
+            }
+            h ^= 0;
+            h *= 0x100000001b3;
+            for (args_json) |c| {
+                h ^= c;
+                h *= 0x100000001b3;
+            }
+            self.loop_guard_mutex.lock(self.io) catch {};
+            if (h == self.loop_fp) {
+                self.loop_count += 1;
+            } else {
+                self.loop_fp = h;
+                self.loop_count = 1;
+            }
+            const n = self.loop_count;
+            self.loop_guard_mutex.unlock(self.io);
+            if (n == loop_guard_warn_at) {
+                self.emit(.tool_info, std.fmt.allocPrint(self.alloc, "\n[loop guard: {s} called {d}× with identical arguments]\n", .{ name, n }) catch "");
+            } else if (n >= loop_guard_block_at) {
+                return .{
+                    .content = std.fmt.allocPrint(
+                        self.alloc,
+                        "loop guard: \"{s}\" has now been called {d} times in a row with IDENTICAL arguments and is blocked. The call is not making progress — do NOT repeat it. Change the arguments, use a different tool, or finish with a text answer explaining what you found.",
+                        .{ name, n },
+                    ) catch "loop guard: identical repeated tool call blocked",
+                    .is_error = true,
+                    .duration_ms = 0,
+                };
+            }
+        }
         // pi executePreparedToolCall: performance.now() (monotonic) before
         // the call, `Math.round(now - startedAt)` after it.
         const start = ss.monoMs(self.io);
