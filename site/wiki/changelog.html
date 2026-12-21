@@ -40,6 +40,33 @@
 <p class="lede">每个版本的变更摘要。完整提交历史见 <a href="https://github.com/pengkebao/ycode/commits/main">GitHub</a>；本页由仓库根的 CHANGELOG.md 自动生成。</p>
 <p>所有显著变更都会记录在本文件。格式基于 <a href="https://keepachangelog.com/zh-CN/1.1.0/">Keep a Changelog</a>，</p>
 <p>版本号遵循 <a href="https://semver.org/lang/zh-CN/">语义化版本</a>。</p>
+<h2 id="0.5.0">[0.5.0] - 2026-12-21</h2>
+<h3>新增</h3>
+<ul>
+<li><strong>Web 设置页「工具」section 完整可用</strong>：内置工具开关列表（13 个注册工具，初始状态取自解析后的默认集 <code>defaultToolSet</code>，按 +/- 修饰符语义保存 <code>defaultTools</code> 并热生效——<code>resolveDefaultTools</code> → <code>activateOnly</code>，MCP 工具保持 active 不受影响）、权限模式（off/strict/custom）+ 权限规则编辑器（tools/bash 两组 pattern→action 规则，增删改 + default 兜底动作，写全局 settings.json）、commandTools 编辑器（name/command/description/argsStyle/timeoutSec 增删改，保存后后端重注册热生效）、MCP 工具只读小节（由 MCP 设置管理）。<code>get_settings</code> 相应补全 <code>registryTools</code>（注册表全量 + active/mcp 标志）、<code>defaultToolSet</code>、<code>permission</code>（合并后）、<code>permissionGlobal</code>（全局文件原文，避免项目规则被折叠进全局保存）、<code>commandTools</code>。</li>
+<li><strong>Web 设置页项目切换</strong>：设置页之前锁定在 GUI 启动目录的项目（<code>get_settings</code> 用进程 cwd），现在顶部有项目下拉——默认「跟随当前会话」（侧边栏切换会话时设置页自动跟进该项目），也可手动锁定任意已知项目。项目覆盖设置、项目记忆、项目 MCP、项目技能、信任状态都按目标项目回答；<code>get_settings</code>/<code>set_setting</code>(project)/<code>set_memory</code>/<code>set_mcp</code> 接受 <code>cwd</code> 参数，信任状态按目标项目动态解析（复用 TUI 的解析顺序：已存决定 → 无受控资源 → defaultProjectTrust）。</li>
+</ul>
+<h3>变更</h3>
+<ul>
+<li><strong>Web「模型设置」section 细化</strong>：供应商列表带模型数角标；API 协议下拉按 wire protocol 过滤；「拉取模型」按钮（OpenAI 兼容端点 <code>GET {baseUrl}/models</code>，已有模型保留用户编辑的 ctx/max/reasoning 不覆盖，新模型追加，双重去重）；API Key 留空保留原值（浅合并）。</li>
+<li><strong>Web「MCP 服务器」section 细化</strong>：全局（~/.ycode/mcp.json）/项目（.ycode/mcp.json）两段独立列表（<code>loadSplit</code> 拆分，不再合并），项目同名条目带「覆盖全局」徽标；每条支持启用/禁用切换、齿轮图标行内编辑（stdio: command/args/env；http: url/headers）、删除；添加表单支持类型（stdio/http）+ 作用域（全局/项目）+ 环境变量；表单两列 grid 对齐。</li>
+<li><strong>循环守卫（loop guard）</strong>：模型有时会用完全相同的参数反复调用同一个工具（pi issue #9637 实测 220+ 次 <code>bash echo noop</code>），每次重读全量缓存上下文、毫无进展。pi 核心至今没有防护（loop-guard 扩展 #9539 未合入），ycode 原生实现：FNV 指纹 + 连续计数，第 3 次相同调用警告，第 6 次起直接 block（返回模型可见的 error 提示换参数/换工具/文字作答），任何不同的调用重置计数，每个 prompt 重置。</li>
+<li><strong>Web 常规页「Web 搜索」细化</strong>：开关之外新增「搜索引擎」下拉（auto/tavily/brave/bocha，auto = 依次尝试已配置密钥的引擎）+「搜索 API Key」输入（get_settings 返回掩码 ••••+后 4 位，留空保留原密钥，填 <code>__CLEAR__</code> 清除）。<code>set_setting</code> 对 webSearch 浅合并，页面只发 <code>{provider}</code> 或 <code>{apiKey}</code> 不会丢 <code>enabled</code>。</li>
+<li><strong>Web 设置页输入框/下拉框统一美化</strong>：MCP 添加/编辑表单的控件用 <code>sfield text</code> 类但 CSS 只定义了 <code>.select.sfield</code>，这些控件完全没样式、回退到浏览器原生外观。改为统一 <code>.sfield</code> 基础规则：圆角 8px、subtle 底色、hover 边框提亮、focus 紫色光晕、placeholder 淡化；select 去掉原生箭头改自绘 SVG 箭头；textarea 可纵向拉伸。</li>
+<li><strong>Web 设置页开关行对齐</strong>：toggle() 之前把名称+开关整体塞右列，各行开关位置随名称长度浮动。改为名称+提示放左列、开关本体右对齐——与下拉/输入行同一布局，常规/项目设置/工具三页统一。</li>
+<li><strong>Web 工具开关拨动即保存</strong>：内置工具开关之前只改本地状态、要点「应用工具开关」按钮才落盘——拨了不点按钮，重进页面还是原状态，容易被误认为开关不生效。现在与其余 section 一致：拨动即持久化 + 热生效，按钮移除。</li>
+</ul>
+<h3>修复</h3>
+<ul>
+<li><strong>工具开关「只能开一个」</strong>：+/- 修饰符的 diff 基准之前是解析后的当前集（已吸收早期自定义），保存 B 时 A 的修饰符丢失——开 find 就把 grep 关掉。基准改为内置默认集（<code>get_settings</code> 新增 <code>builtinDefaultTools</code>）。</li>
+<li><strong>记忆工具/项目记忆开不了（项目 overlay 遮蔽）</strong>：与权限模式同根因——项目 <code>.ycode/settings.json</code> 的 <code>memory</code> 条目在 reload（全局→项目）时遮蔽全局值，设置页读合并结果，保存后立即被弹回。全局保存 <code>memory</code>/<code>webSearch</code> 时自动 strip 项目 overlay 的同名键（<code>stripProjectKey</code> 泛化自 permissionMode 版）。</li>
+<li><strong>权限模式保存无效（项目 overlay 遮蔽）</strong>：项目 <code>.ycode/settings.json</code> 里的 <code>permissionMode</code> 在 reload 时总是覆盖全局值，UI 弹回原值。全局作用域保存 <code>permissionMode</code> 时自动 strip 项目 overlay 的同名键。</li>
+<li><strong>旧 Service Worker 回退无 ⚙ 按钮的旧页面</strong>：sw.js 导航请求是 network-first + 缓存回退，服务器不可达时端出 v0.4.7 时代的缓存 index.html（无 ⚙ 按钮、无 stale-worker guard），旧页面又永远检测不到自己过期。导航改 network-only：服务器死了就诚实失败，不再回退旧壳。</li>
+<li><strong>设置页保存后切 section 往返显示旧值</strong>：<code>data</code> 是打开设置页时缓存的 <code>get_settings</code> 快照，保存成功后不刷新——拨工具开关 toast 显示已保存（settings.json 确实改了），切到别的 section 再切回却显示保存前的值，看起来像保存没生效。<code>saveSetting</code> 成功后现在失效快照并重新拉取渲染，所有 section 的即时保存都受益。</li>
+<li><strong><code>get_settings</code> 输出的 <code>permission.default</code> 多一个引号（<code>""allow""</code>）导致整个响应非法 JSON</strong>：设置页所有 section 永久「加载中…」（前端 <code>JSON.parse</code> 静默丢弃），curl 肉眼不可见、浏览器 fetch-stream 才能定位。此前 MCP env 双引号是同类问题的一处，这处是第二处。</li>
+<li><strong><code>get_settings</code> 响应被 MCP env 双重引号破坏成非法 JSON</strong>：<code>jsonMcpServer</code> 的 env 块在 <code>escape()</code>（自带引号）外又手动加了一层引号，生成 <code>""NODE_PATH"":""/path""</code>——整个响应变成非法 JSON，前端 <code>JSON.parse</code> 静默丢弃，设置页永远「加载中…」。只影响 mcp.json 里带 <code>env</code> 的服务器（mock 测试环境没有，之前验证没抓到）。env 键值改走 <code>escape()</code> 单引号，加回归测试。</li>
+<li><strong>Web 设置页刷新后空白/永远「加载中…」（deep-link 启动竞态）</strong>：刷新/书签直接落在 <code>#settings/&lt;section&gt;</code> 时，deep-link 在脚本加载时就 <code>openSettings()</code> → <code>get_settings</code>，但 app 的 SSE 流要等 <code>/api/health</code> 完成后才建立——早发的响应广播给 0 个订阅者即丢失，<code>await rpc(...)</code> 永久挂起，页面卡在「加载中…」且无任何报错。现在三层防护：① <code>openSettings</code> 立即渲染（菜单是静态数据，不依赖 <code>data</code>）+「加载中…」占位，永远不再空白；② <code>api.rpc</code> 全局加连接守卫（SSE 未连上时先等，15s 上限）+ 30s 往返超时（回合类命令 prompt/steer/follow_up/bash 豁免——它们的响应本来就要等回合结束才回来），任何 RPC 不再可能永久挂起；③ <code>ensureLoaded</code> 失败自动重试 3 次（每次有界），断连窗口/响应丢失都会自动恢复。另外：同文档 hash 导航（地址栏敲 <code>#settings/…</code>）现在也会打开设置页。</li>
+</ul>
 <h2 id="0.4.8">[0.4.8] - 2026-12-20</h2>
 <h3>新增</h3>
 <ul>
