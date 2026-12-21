@@ -114,7 +114,16 @@ jobs:
   release:
     name: release
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: macos-latest
+    # ubuntu, not macos: macos arm64 hosted runners queue for many minutes
+    # under capacity pressure and the job then gets cancelled ("The job was
+    # not acquired by Runner of type hosted even after multiple attempts" —
+    # v0.5.0 run 87 died exactly here after a 15-minute wait). The release
+    # tree is cross-compiled by tools/release.sh anyway, so no mac runner is
+    # needed; the native macos-x64 binary the mac runner used to produce is
+    # rebuilt by the build matrix (x86_64-macos). timeout-guarded so a
+    # stuck curl (upload connection reset) can never burn the queue slot.
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     # The default workflow token is read-only; creating the release +
     # uploading assets needs contents write (v0.4.2's first run 403'd
     # right here).
@@ -127,7 +136,7 @@ jobs:
       - name: Install Zig
         run: |
           mkdir -p "$HOME/zig"
-          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-aarch64-macos-${ZIG_VERSION}.tar.xz" \
+          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
             | tar -xJ --strip-components=1 -C "$HOME/zig"
           echo "$HOME/zig" >> "$GITHUB_PATH"
       - name: Build all platforms
