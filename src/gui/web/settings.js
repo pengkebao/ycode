@@ -416,11 +416,34 @@ function renderGeneral(d, el, api2) {
     const ok = await api2.saveSetting('showImages', v, 'global');
     if (ok) data.settings.showImages = v;
   });
-  // Web search.
+  // Web search: enable + engine + API key (masked in get_settings; a
+  // placeholder value keeps the existing key, empty string clears it).
   toggle(el, 'Web 搜索工具', s.webSearchEnabled !== false, async (v) => {
     const ok = await api2.saveSetting('webSearch', { enabled: v, provider: s.webSearchProvider || 'auto' }, 'global');
     if (ok) data.settings.webSearchEnabled = v;
   });
+  const wsProviders = [
+    ['auto', 'auto（tavily → brave → bocha 依次尝试）'],
+    ['tavily', 'tavily'],
+    ['brave', 'brave'],
+    ['bocha', 'bocha'],
+  ];
+  const wsSel = document.createElement('select');
+  wsSel.className = 'select sfield';
+  wsSel.innerHTML = wsProviders.map(([v, l]) => `<option value="${v}"${(s.webSearchProvider || 'auto') === v ? ' selected' : ''}>${l}</option>`).join('');
+  wsSel.addEventListener('change', () => api2.saveSetting('webSearch', { provider: wsSel.value }, 'global'));
+  row(el, '搜索引擎', wsSel, 'auto = 按顺序尝试已配置密钥的引擎');
+  const wsKey = document.createElement('input');
+  wsKey.className = 'select sfield';
+  wsKey.type = 'text';
+  wsKey.placeholder = '••••（留空保留原密钥，填 __CLEAR__ 清除）';
+  wsKey.value = s.webSearchApiKey || '';
+  wsKey.addEventListener('change', () => {
+    const v = wsKey.value.trim();
+    if (!v || v === s.webSearchApiKey) return; // placeholder/unchanged: keep
+    api2.saveSetting('webSearch', { apiKey: v === '__CLEAR__' ? '' : v }, 'global');
+  });
+  row(el, '搜索 API Key', wsKey, '与所选引擎对应；留空 = 保留已存密钥');
   // Steering / follow-up mode.
   const sm = document.createElement('select');
   sm.className = 'select sfield';

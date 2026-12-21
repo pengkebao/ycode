@@ -2126,6 +2126,22 @@ pub const Rpc = struct {
             c.web_search_provider.name(),
             if (c.skill_commands) "true" else "false",
         });
+        // webSearchApiKey masked ("••••" + last 4), same convention as
+        // provider apiKeys: the full key never crosses the wire.
+        try o.appendSlice(",\"webSearchApiKey\":");
+        if (c.web_search_api_key) |k| {
+            if (k.len <= 4) {
+                try o.appendSlice("\"\u{2022}\u{2022}\u{2022}\u{2022}\"");
+            } else {
+                // escape() adds its own quotes — append the raw tail and
+                // close the string manually.
+                try o.appendSlice("\"\u{2022}\u{2022}\u{2022}\u{2022}");
+                try o.appendSlice(k[k.len - 4 ..]);
+                try o.append('"');
+            }
+        } else {
+            try o.appendSlice("\"\"");
+        }
         try o.print(",\"steeringModeAll\":{s},\"followUpModeAll\":{s}", .{
             if (c.steering_mode_all) "true" else "false",
             if (c.follow_up_mode_all) "true" else "false",
@@ -2685,10 +2701,40 @@ fn jsonSkill(o: *std.array_list.Managed(u8), sk: skills.Skill) !void {
             return;
         };
         // Put into the root object (arena-owned map).
-        root.object.put(arena, key, reparsed.value) catch {
-            self.fail(job.id, "set_setting", "failed to write settings") catch {};
-            return;
-        };
+        // webSearch: the page saves PARTIAL objects (just `provider`, just
+        // `apiKey`, ...) — shallow-merge over the existing object so the
+        // other sub-fields (enabled/apiKey) survive. A full object from the
+        // TUI still replaces field-by-field the same way.
+        if (std.mem.eql(u8, key, "webSearch") and reparsed.value == .object) {
+            var merged = std.json.ObjectMap.empty;
+            if (root.object.get("webSearch")) |w| {
+                if (w == .object) {
+                    var wit = w.object.iterator();
+                    while (wit.next()) |we| {
+                        merged.put(arena, we.key_ptr.*, we.value_ptr.*) catch {
+                            self.fail(job.id, "set_setting", "failed to write settings") catch {};
+                            return;
+                        };
+                    }
+                }
+            }
+            var iit = reparsed.value.object.iterator();
+            while (iit.next()) |ie| {
+                merged.put(arena, ie.key_ptr.*, ie.value_ptr.*) catch {
+                    self.fail(job.id, "set_setting", "failed to write settings") catch {};
+                    return;
+                };
+            }
+            root.object.put(arena, key, .{ .object = merged }) catch {
+                self.fail(job.id, "set_setting", "failed to write settings") catch {};
+                return;
+            };
+        } else {
+            root.object.put(arena, key, reparsed.value) catch {
+                self.fail(job.id, "set_setting", "failed to write settings") catch {};
+                return;
+            };
+        }
         // Stringify + write back (persistProjectSettings style: the .ycode
         // dir is created when missing).
         const out = std.json.Stringify.valueAlloc(arena, root, .{ .whitespace = .indent_2 }) catch {
@@ -2722,8 +2768,9 @@ fn jsonSkill(o: *std.array_list.Managed(u8), sk: skills.Skill) !void {
         // "permissionMode" would mask the global value on every reload (the
         // page reads the merged live cfg, so the save looked like it was
         // ignored). Strip the project entry so the global value wins.
-        if (!project and std.mem.eql(u8, key, "permissionMode")) {
-            self.stripProjectPermissionMode();
+        if (!project and (std.mem.eql(u8, key, "permissionMode") or
+            std.mem.eql(u8, key, "memory") or std.mem.eql(u8, key, "webSearch"))) {
+            self.stripProjectKey(key);
         }
         // defaultTools: re-resolve against the built-in set and flip the
         // live registry's active flags (same semantics as main.zig's
@@ -2757,10 +2804,12 @@ fn jsonSkill(o: *std.array_list.Managed(u8), sk: skills.Skill) !void {
         return std.json.Stringify.valueAlloc(self.alloc, pv, .{ .whitespace = .minified }) catch null;
     }
 
-    /// Remove "permissionMode" from <project>/.ycode/settings.json (it was
-    /// masking a freshly-saved global value). No-op when the file or key
-    /// is absent.
-    fn stripProjectPermissionMode(self: *Rpc) void {
+    /// Remove `key` from <project>/.ycode/settings.json (it was masking a
+    /// freshly-saved global value: reloadSettings reads global THEN project,
+    /// so a project entry shadows the global one and the settings page —
+    /// which reads the merged live cfg — shows the save reverting). No-op
+    /// when the file or key is absent.
+    fn stripProjectKey(self: *Rpc, key: []const u8) void {
         const dir = std.Io.Dir.cwd();
         const ppath = std.fmt.allocPrint(self.alloc, "{s}/.ycode/settings.json", .{self.cwd_abs}) catch return;
         defer self.alloc.free(ppath);
@@ -2771,14 +2820,14 @@ fn jsonSkill(o: *std.array_list.Managed(u8), sk: skills.Skill) !void {
         const arena = arena_state.allocator();
         var p = std.json.parseFromSlice(std.json.Value, arena, buf, .{}) catch return;
         const rm = struct {
-            fn run(v: *std.json.Value) void {
+            fn run(k: []const u8, v: *std.json.Value) void {
                 if (v.* != .object) return;
                 const root = &v.object;
-                if (root.get("permissionMode") == null) return;
-                _ = root.swapRemove("permissionMode");
+                if (root.get(k) == null) return;
+                _ = root.swapRemove(k);
             }
         };
-        rm.run(&p.value);
+        rm.run(key, &p.value);
         const out = std.json.Stringify.valueAlloc(arena, p.value, .{ .whitespace = .indent_2 }) catch return;
         dir.writeFile(self.io, .{ .sub_path = ppath, .data = out }) catch {};
     }
