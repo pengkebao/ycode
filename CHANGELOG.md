@@ -14,6 +14,7 @@
 
 - **Web「模型设置」section 细化**：供应商列表带模型数角标；API 协议下拉按 wire protocol 过滤；「拉取模型」按钮（OpenAI 兼容端点 `GET {baseUrl}/models`，已有模型保留用户编辑的 ctx/max/reasoning 不覆盖，新模型追加，双重去重）；API Key 留空保留原值（浅合并）。
 - **Web「MCP 服务器」section 细化**：全局（~/.ycode/mcp.json）/项目（.ycode/mcp.json）两段独立列表（`loadSplit` 拆分，不再合并），项目同名条目带「覆盖全局」徽标；每条支持启用/禁用切换、齿轮图标行内编辑（stdio: command/args/env；http: url/headers）、删除；添加表单支持类型（stdio/http）+ 作用域（全局/项目）+ 环境变量；表单两列 grid 对齐。
+- **循环守卫（loop guard）**：模型有时会用完全相同的参数反复调用同一个工具（pi issue #9637 实测 220+ 次 `bash echo noop`），每次重读全量缓存上下文、毫无进展。pi 核心至今没有防护（loop-guard 扩展 #9539 未合入），ycode 原生实现：FNV 指纹 + 连续计数，第 3 次相同调用警告，第 6 次起直接 block（返回模型可见的 error 提示换参数/换工具/文字作答），任何不同的调用重置计数，每个 prompt 重置。
 - **Web 常规页「Web 搜索」细化**：开关之外新增「搜索引擎」下拉（auto/tavily/brave/bocha，auto = 依次尝试已配置密钥的引擎）+「搜索 API Key」输入（get_settings 返回掩码 ••••+后 4 位，留空保留原密钥，填 `__CLEAR__` 清除）。`set_setting` 对 webSearch 浅合并，页面只发 `{provider}` 或 `{apiKey}` 不会丢 `enabled`。
 - **Web 设置页输入框/下拉框统一美化**：MCP 添加/编辑表单的控件用 `sfield text` 类但 CSS 只定义了 `.select.sfield`，这些控件完全没样式、回退到浏览器原生外观。改为统一 `.sfield` 基础规则：圆角 8px、subtle 底色、hover 边框提亮、focus 紫色光晕、placeholder 淡化；select 去掉原生箭头改自绘 SVG 箭头；textarea 可纵向拉伸。
 - **Web 设置页开关行对齐**：toggle() 之前把名称+开关整体塞右列，各行开关位置随名称长度浮动。改为名称+提示放左列、开关本体右对齐——与下拉/输入行同一布局，常规/项目设置/工具三页统一。
