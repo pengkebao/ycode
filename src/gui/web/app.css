@@ -999,9 +999,13 @@ textarea.sfield { resize: vertical; min-height: 44px; line-height: 1.5; }
 .models-panes { display:grid; grid-template-columns: 220px 1fr; gap:14px; align-items:start; }
 @media (max-width: 720px) { .models-panes { grid-template-columns: 1fr; } }
 .models-list { display:flex; flex-direction:column; gap:4px; }
-.models-row { display:flex; align-items:center; justify-content:space-between; gap:8px;
+.models-row { display:flex; align-items:center; gap:8px;
   text-align:left; padding:8px 10px; border:1px solid var(--border); border-radius:8px;
   background:var(--bg-2); color:var(--fg); cursor:pointer; font-size:13px; }
+/* Provider row layout: name (flex) / count badge (fixed column, right-aligned
+   so the digits line up across rows regardless of name length) / status dot. */
+.models-row .prov-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.models-row .prov-count { flex:none; width:34px; text-align:right; font-family:var(--mono); font-size:12px; color:var(--fg-dim); }
 .models-row:hover { border-color: var(--accent); }
 .models-row.active { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--bg-2)); }
 .models-detail { min-width:0; }
