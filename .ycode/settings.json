@@ -1,1 +1,6 @@
-{}
+{
+  "memory": {
+    "useGlobal": false,
+    "useProject": true
+  }
+}

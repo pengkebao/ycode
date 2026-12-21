@@ -330,15 +330,33 @@ function toggle(parent, label, checked, onChange, hint) {
   i.addEventListener('change', () => onChange(i.checked));
   const track = document.createElement('span');
   track.className = 'switch-track';
+  // Only the switch itself lives in .srow-control (right-aligned); the
+  // label and hint go into .srow-label so every row reads name-first,
+  // control-last, like the select rows.
   const wrap = document.createElement('label');
   wrap.className = 'switch';
   wrap.appendChild(i);
   wrap.appendChild(track);
+  const d = document.createElement('div');
+  d.className = 'srow';
+  const l = document.createElement('span');
+  l.className = 'srow-label';
   const t = document.createElement('span');
   t.className = 'switch-label';
   t.textContent = label;
-  wrap.appendChild(t);
-  row(parent, '', wrap, hint);
+  l.appendChild(t);
+  if (hint) {
+    const h = document.createElement('span');
+    h.className = 'srow-hint';
+    h.textContent = hint;
+    l.appendChild(h);
+  }
+  d.appendChild(l);
+  const c = document.createElement('span');
+  c.className = 'srow-control';
+  c.appendChild(wrap);
+  d.appendChild(c);
+  parent.appendChild(d);
   return i;
 }
 
@@ -1007,16 +1025,9 @@ function renderTools(d, el, api2) {
     // registry: tool_search flips `active` at runtime, and saving an
     // untouched switch must not write a modifier for it.
     const cb = toggle(el, t.name, def, () => saveToolSwitches(), '');
-    // Tool list layout: NAME on the left, switch in a right-aligned column.
-    // (The shared toggle() puts the label after the track; moving the name
-    // into the srow label column lines every switch up regardless of name
-    // length.)
-    const r = cb.closest('.srow');
-    const lab = r.querySelector('.switch-label');
-    const sl = r.querySelector('.srow-label');
-    sl.textContent = t.name;
-    sl.style.fontFamily = 'var(--mono)';
-    lab.remove();
+    // toggle() now renders name-first / switch-last natively; just make the
+    // tool name monospace like the other list rows.
+    cb.closest('.srow').querySelector('.switch-label').style.fontFamily = 'var(--mono)';
     cb.title = '默认集：' + (def ? '是' : '否') + (t.active !== def ? '（运行中已变更）' : '');
     switches.set(t.name, cb);
   }
