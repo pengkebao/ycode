@@ -14,11 +14,13 @@
 
 - **Web「模型设置」section 细化**：供应商列表带模型数角标；API 协议下拉按 wire protocol 过滤；「拉取模型」按钮（OpenAI 兼容端点 `GET {baseUrl}/models`，已有模型保留用户编辑的 ctx/max/reasoning 不覆盖，新模型追加，双重去重）；API Key 留空保留原值（浅合并）。
 - **Web「MCP 服务器」section 细化**：全局（~/.ycode/mcp.json）/项目（.ycode/mcp.json）两段独立列表（`loadSplit` 拆分，不再合并），项目同名条目带「覆盖全局」徽标；每条支持启用/禁用切换、齿轮图标行内编辑（stdio: command/args/env；http: url/headers）、删除；添加表单支持类型（stdio/http）+ 作用域（全局/项目）+ 环境变量；表单两列 grid 对齐。
+- **Web 常规页「Web 搜索」细化**：开关之外新增「搜索引擎」下拉（auto/tavily/brave/bocha，auto = 依次尝试已配置密钥的引擎）+「搜索 API Key」输入（get_settings 返回掩码 ••••+后 4 位，留空保留原密钥，填 `__CLEAR__` 清除）。`set_setting` 对 webSearch 浅合并，页面只发 `{provider}` 或 `{apiKey}` 不会丢 `enabled`。
 - **Web 工具开关拨动即保存**：内置工具开关之前只改本地状态、要点「应用工具开关」按钮才落盘——拨了不点按钮，重进页面还是原状态，容易被误认为开关不生效。现在与其余 section 一致：拨动即持久化 + 热生效，按钮移除。
 
 ### 修复
 
 - **工具开关「只能开一个」**：+/- 修饰符的 diff 基准之前是解析后的当前集（已吸收早期自定义），保存 B 时 A 的修饰符丢失——开 find 就把 grep 关掉。基准改为内置默认集（`get_settings` 新增 `builtinDefaultTools`）。
+- **记忆工具/项目记忆开不了（项目 overlay 遮蔽）**：与权限模式同根因——项目 `.ycode/settings.json` 的 `memory` 条目在 reload（全局→项目）时遮蔽全局值，设置页读合并结果，保存后立即被弹回。全局保存 `memory`/`webSearch` 时自动 strip 项目 overlay 的同名键（`stripProjectKey` 泛化自 permissionMode 版）。
 - **权限模式保存无效（项目 overlay 遮蔽）**：项目 `.ycode/settings.json` 里的 `permissionMode` 在 reload 时总是覆盖全局值，UI 弹回原值。全局作用域保存 `permissionMode` 时自动 strip 项目 overlay 的同名键。
 - **旧 Service Worker 回退无 ⚙ 按钮的旧页面**：sw.js 导航请求是 network-first + 缓存回退，服务器不可达时端出 v0.4.7 时代的缓存 index.html（无 ⚙ 按钮、无 stale-worker guard），旧页面又永远检测不到自己过期。导航改 network-only：服务器死了就诚实失败，不再回退旧壳。
 - **设置页保存后切 section 往返显示旧值**：`data` 是打开设置页时缓存的 `get_settings` 快照，保存成功后不刷新——拨工具开关 toast 显示已保存（settings.json 确实改了），切到别的 section 再切回却显示保存前的值，看起来像保存没生效。`saveSetting` 成功后现在失效快照并重新拉取渲染，所有 section 的即时保存都受益。
