@@ -1012,11 +1012,16 @@ textarea.sfield { resize: vertical; min-height: 44px; line-height: 1.5; }
 .key-wrap .sfield { flex:1; }
 .key-eye { min-width:34px; }
 .models-edit { display:flex; flex-direction:column; gap:6px; }
-.model-row { display:grid; grid-template-columns: 1.2fr 1fr 70px 70px 28px 28px; gap:6px; align-items:center; }
-.model-head { font-size:11px; color:var(--fg-dim); padding:0 0 2px; }
+/* Model editor grid. The header and the rows must share ONE template or the
+   columns drift apart (70px ctx/max columns are too narrow for 7-digit token
+   counts — the inputs overflowed into each other). Columns:
+   id / name / ctx / max / reasoning checkbox / delete button. */
+.model-row { display:grid; grid-template-columns: minmax(150px, 1.2fr) minmax(140px, 1fr) minmax(96px, 0.8fr) minmax(96px, 0.8fr) 36px 32px; gap:8px; align-items:center; }
+.model-head { font-size:11px; color:var(--fg-dim); padding:0 0 4px; }
 .model-head span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.model-head .h-reason { text-align:center; }
-.model-row .sfield { width:100%; }
+.model-head .h-ctx, .model-head .h-max { text-align:center; }
+.model-head .h-reason, .model-head .h-rmv { text-align:center; }
+.model-row .sfield { width:100%; min-width:0; padding:7px 9px; font-size:12.5px; }
 .m-reason { justify-self:center; }
 /* models: built-in catalog section (系统预设) */
 .models-cat-head { padding:8px 10px 2px; font-size:11px; letter-spacing:.06em;
