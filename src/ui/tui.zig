@@ -1092,6 +1092,22 @@ pub const TUI = struct {
     cpr_mismatch_streak: u32 = 0,
     cpr_expect: std.atomic.Value(u32) = std.atomic.Value(u32).init(0), // (row<<16)|col, 1-based
     cpr_age: u32 = 0, // frames since the query (render_mutex held)
+    /// Ambiguous-width probe (POSIX): one DSR-measured glyph per class.
+    /// The layout must count every cell the terminal REALLY draws: a row the
+    /// model sizes at exactly `width` columns but the terminal draws one or
+    /// two cells wider autowraps, every later row of the frame lands one
+    /// screen row lower, and the diff model never learns (the double
+    /// "Working" border / transcript text inside the editor). conhost is
+    /// calibrated by a Win32 probe (terminal.zig); Ghostty, iTerm2, kitty
+    /// and friends follow UAX#11 (arrows, ·, ×, ≤ ≥ … = 2 cells; box drawing
+    /// = 1) and nothing told the model. Each probe writes one glyph at the
+    /// top-left, asks the cursor position back, and clears the row again;
+    /// `probe_idx` walks the list, `probe_done` freezes the result.
+    width_probe_idx: u8 = 0,
+    width_probe_done: bool = false,
+    /// Monotonic ms when the current probe glyph went out (tick-side abort).
+    width_probe_sent_ms: i64 = 0,
+    width_probe_buf: [6]u32 = .{ 1, 1, 1, 1, 1, 1 }, // arrows, misc, bullet, box, block, shape
     /// This terminal actually answered a DSR at least once. Gates the
     /// teardown wait: a CPR-less terminal must exit without any pause.
     /// Plain atomic is fine — a torn first reply only risks one extra
@@ -6904,6 +6920,90 @@ pub const TUI = struct {
     }
 
     /// Enter raw mode + alt-screen, hide the cursor.
+    /// One representative glyph per ambiguous class, in width.zig's
+    /// setAmbigWidths order (arrows, misc, bullet, box, block, shape).
+    const PROBE_GLYPHS = [6][]const u8{
+        "\xE2\x86\x91", // ↑ U+2191
+        "\xC2\xB7", // · U+00B7
+        "\xE2\x80\xA2", // • U+2022
+        "\xE2\x94\x80", // ─ U+2500
+        "\xE2\x96\x88", // █ U+2588
+        "\xE2\x96\xA0", // ■ U+25A0
+    };
+
+    /// Start the ambiguous-width probe (POSIX, fullscreen + regular alike):
+    /// the first glyph goes out right after the first frame painted. The
+    /// reply is consumed by the main loop (`widthProbeOnReply`), which then
+    /// sends the next glyph; the last reply applies the measured table.
+    fn widthProbeStart(self: *TUI) void {
+        if (builtin.os.tag == .windows) return; // Win32 probe already ran
+        if (self.width_probe_done or self.width_probe_idx != 0) return;
+        self.widthProbeSend();
+    }
+
+    /// Write glyph `idx` at the top-left and ask for the cursor position.
+    /// The row is cleared by the reply handler. Not under render_mutex: the
+    /// caller is the main loop between frames; the spinner thread may paint
+    /// concurrently, but it repaints the whole row 1 anyway (a probe glyph
+    /// left on it for one frame is erased by the next paint).
+    fn widthProbeSend(self: *TUI) void {
+        if (self.width_probe_idx >= PROBE_GLYPHS.len) return;
+        var buf: [64]u8 = undefined;
+        // CUP(1,1) + glyph + DSR. Written raw (not as a frame): no sync
+        // wrapper, no park — this is a measurement, not a paint.
+        const n = std.fmt.bufPrint(&buf, "\x1b[1;1H\x1b[K{s}\x1b[6n", .{PROBE_GLYPHS[self.width_probe_idx]}) catch return;
+        self.writeRaw(n);
+        // The reply handler must not mistake this for a park check.
+        self.cpr_in_flight.store(true, .release);
+        self.cpr_age = 0;
+        self.width_probe_sent_ms = ss.nowMs(self.io);
+    }
+
+    /// A CPR arrived while the probe is running: the cursor column after the
+    /// glyph is 1 + its cell width. Record, clear the probe row, advance.
+    fn widthProbeOnReply(self: *TUI, cpr: keys.Cpr) void {
+        const idx = self.width_probe_idx;
+        if (idx >= PROBE_GLYPHS.len) return;
+        const w: u32 = if (cpr.col >= 2) @min(cpr.col - 1, 2) else 1;
+        self.width_probe_buf[idx] = w;
+        self.width_probe_idx += 1;
+        if (self.width_probe_idx < PROBE_GLYPHS.len) {
+            self.widthProbeSend();
+            return;
+        }
+        // Done: apply. A width that differs from the 1-cell default means
+        // every cached block was wrapped at the wrong width — re-wrap all
+        // under the render lock (the spinner thread reads the scrollback).
+        self.width_probe_done = true;
+        const b = self.width_probe_buf;
+        const changed = b[0] != wmod.ambig_arrows or b[1] != wmod.ambig_misc or b[2] != wmod.ambig_bullet or
+            b[3] != wmod.ambig_box or b[4] != wmod.ambig_block or b[5] != wmod.ambig_shape;
+        wmod.setAmbigWidths(b[0], b[1], b[2], b[3], b[4], b[5]);
+        self.writeRaw("\x1b[1;1H\x1b[K");
+        if (self.envGet("YCODE_DEBUG") != null) {
+            var dbg: [160]u8 = undefined;
+            const msg = std.fmt.bufPrint(&dbg, "ycode: ambiguous widths measured: arrows={d} misc={d} bullet={d} box={d} block={d} shape={d} (changed={})\r\n", .{ b[0], b[1], b[2], b[3], b[4], b[5], changed }) catch "";
+            self.writeRaw(msg);
+        }
+        if (changed) {
+            self.render_mutex.lock(self.io) catch return;
+            self.force_full_repaint = true;
+            self.rerenderAtWidth();
+            self.render_mutex.unlock(self.io);
+        }
+    }
+
+    /// Give up on the probe: a terminal that never answers DSR must not
+    /// suspend the park check forever. The 1-cell defaults stay.
+    fn widthProbeAbort(self: *TUI) void {
+        if (self.width_probe_done) return;
+        if (self.width_probe_idx != 0 or self.width_probe_sent_ms != 0) {
+            self.width_probe_done = true;
+            self.cpr_in_flight.store(false, .release);
+            self.writeRaw("\x1b[1;1H\x1b[K");
+        }
+    }
+
     fn setupTerminal(self: *TUI) void {
         terminal.enableVirtualTerminal();
         terminal.enterRawMode();
@@ -10006,7 +10106,7 @@ pub const TUI = struct {
         // ^[[37;1R surfaced at the shell prompt after exit (verified: the
         // leak is already on screen BEFORE the alt screen opens, and the
         // post-exit stdin capture is empty — nothing arrives after exit).
-        if (!cursor_hidden and !self.cpr_in_flight.load(.acquire) and !self.cmd_exit_requested and self.cpr_mismatch_streak < 2 and !self.term_restored) {
+        if (!cursor_hidden and !self.cpr_in_flight.load(.acquire) and !self.cmd_exit_requested and self.cpr_mismatch_streak < 2 and !self.term_restored and self.width_probe_done) {
             frame_out.appendSlice(self.alloc, "\x1b[6n") catch return;
             self.cpr_in_flight.store(true, .release);
             self.cpr_age = 0;
@@ -10080,6 +10180,8 @@ pub const TUI = struct {
             if (self.cpr_age > 8) {
                 self.cpr_in_flight.store(false, .release);
                 self.cpr_age = 0;
+                // A probe that got no answer after 8 frames: DSR unsupported.
+                if (!self.width_probe_done) self.widthProbeAbort();
             }
         }
         if (self.last_frame_bytes.len > 0) self.alloc.free(self.last_frame_bytes);
@@ -14028,6 +14130,7 @@ pub const TUI = struct {
         // documentContainer); the model is shown in the footer like pi.
 
         self.redraw();
+        self.widthProbeStart();
 
         // main calls beginTrustPrompt() BEFORE run() (trust gate runs ahead
         // of the session picker), so its frame went to the PRE-alt-screen
@@ -14087,6 +14190,12 @@ pub const TUI = struct {
                 self.compact_done = false;
                 self.finishCompaction();
             }
+            // Width probe stall guard (the tick branch runs every ~33 ms).
+            if (!self.width_probe_done and self.width_probe_sent_ms != 0 and
+                ss.nowMs(self.io) - self.width_probe_sent_ms > 1500)
+            {
+                self.widthProbeAbort();
+            }
             // /llama op finished on its worker thread: render the result
             // (note + fresh catalog) and return to the list view.
             if (self.llama_done) {
@@ -14113,6 +14222,14 @@ pub const TUI = struct {
                 self.cpr_in_flight.store(false, .release);
                 self.cpr_age = 0;
                 self.cpr_ever.store(true, .release);
+                // Ambiguous-width probe in flight: a reply on ROW 1 is the
+                // measurement (the glyph is written there). Any other row is
+                // the first frame's park report arriving late — drop it; the
+                // park check is suspended until the probe finishes.
+                if (!self.width_probe_done) {
+                    if (cpr.row == 1) self.widthProbeOnReply(cpr);
+                    continue;
+                }
                 const expect = self.cpr_expect.load(.acquire);
                 const exp_row: u16 = @intCast(expect >> 16);
                 const exp_col: u16 = @intCast(expect & 0xFFFF);
