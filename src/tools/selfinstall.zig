@@ -383,22 +383,53 @@ fn installBinary(
     }
     defer if (dest_dir) |*d| d.close(io);
 
+    // Windows self-replacement: a running exe is locked by the OS — rename
+    // OVER it fails with a sharing violation (FileBusy). When the running
+    // binary IS the destination (`ycode --update` from inside an installed
+    // ycode, the common case), rename the OLD file aside first: Windows
+    // allows renaming an open exe (the lock is on the image, not the dir
+    // entry); the old image keeps running from the .old inode until exit.
+    var old_moved: ?[]const u8 = null;
+    if (platform.is_windows and isSelfUpdate(alloc, dest_path)) {
+        if (std.fmt.allocPrint(alloc, "{s}.old", .{sibling})) |oname| {
+            dest_dir.?.deleteFile(io, oname) catch {}; // stale .old from a past run
+            if (dest_dir.?.rename(sibling, dest_dir.?, oname, io)) {
+                old_moved = oname;
+            } else |e| {
+                alloc.free(oname);
+                // Not locked after all? Fall through — normal rename-over.
+                if (e != error.FileNotFound) return error.DestBusy;
+            }
+        } else |_| {}
+    }
+    defer if (old_moved) |om| alloc.free(om);
+
     // Write the sibling inside the destination dir, then flip it into place.
     dest_dir.?.writeFile(io, .{
         .sub_path = tmp_name,
         .data = binary,
         .flags = .{ .permissions = if (platform.is_windows) .default_file else .fromMode(0o755) },
-    }) catch |e| return switch (e) {
-        error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => error.DestPermission,
-        else => error.InstallFailed,
+    }) catch |e| {
+        if (old_moved) |om| dest_dir.?.rename(om, dest_dir.?, sibling, io) catch {}; // restore
+        return switch (e) {
+            error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => error.DestPermission,
+            else => error.InstallFailed,
+        };
     };
     dest_dir.?.rename(tmp_name, dest_dir.?, sibling, io) catch |e| {
         dest_dir.?.deleteFile(io, tmp_name) catch {};
+        if (old_moved) |om| dest_dir.?.rename(om, dest_dir.?, sibling, io) catch {}; // restore
         return switch (e) {
             error.AccessDenied, error.FileBusy => error.DestBusy,
             else => error.InstallFailed,
         };
     };
+
+    // The old image is dead weight once the new exe is in place. Best-effort
+    // delete: on Windows the running process still holds the .old file open,
+    // so this usually fails and leaves ycode.exe.old behind — harmless, and
+    // the next self-update deletes it before renaming (see above).
+    if (old_moved) |om| dest_dir.?.deleteFile(io, om) catch {};
 
     // macOS finishing: drop quarantine (Gatekeeper) and ad-hoc re-sign —
     // arm64 Macs refuse unsigned executables outright. install.sh does the
@@ -415,6 +446,17 @@ fn installBinary(
             alloc.free(res.stderr);
         } else |_| {}
     }
+}
+
+/// Does the RUNNING executable live at `dest_path`? Compare by full path
+/// (case-insensitive on Windows, matching the filesystem). True for the
+/// common `ycode --update` from inside an installed ycode, false for e.g.
+/// `ycode.exe` copied to a temp dir and run from there.
+fn isSelfUpdate(alloc: std.mem.Allocator, dest_path: []const u8) bool {
+    const self_path = std.process.executablePathAlloc(std.Io.Threaded.global_single_threaded.io(), alloc) catch return false;
+    defer alloc.free(self_path);
+    if (platform.is_windows) return std.ascii.eqlIgnoreCase(self_path, dest_path);
+    return std.mem.eql(u8, self_path, dest_path);
 }
 
 /// "latest" → GET <primary>latest/version.txt ("0.2.0 1430818 …") and take
