@@ -194,18 +194,26 @@ pub const PermissionMode = enum {
 };
 
 /// settings.json "webSearch".provider: a fixed provider ("auto" = try
-/// tavily → brave → bocha in order, current behaviour) or one pinned.
+/// tavily → brave → bocha (key'd, in order) then the key-free engines
+/// bing → 360) or one pinned.
 pub const WebSearchProvider = enum {
     auto,
     tavily,
     brave,
     bocha,
+    /// Key-free: cn.bing.com HTML scraping (Bing China; no key, no account).
+    bing,
+    /// Key-free: www.so.com (360 Search) HTML scraping. SO_USE_MOBILE=1
+    /// switches to m.so.com (same result shape, different markup).
+    so,
 
     pub fn fromStr(s: []const u8) ?WebSearchProvider {
         if (std.ascii.eqlIgnoreCase(s, "auto")) return .auto;
         if (std.ascii.eqlIgnoreCase(s, "tavily")) return .tavily;
         if (std.ascii.eqlIgnoreCase(s, "brave")) return .brave;
         if (std.ascii.eqlIgnoreCase(s, "bocha")) return .bocha;
+        if (std.ascii.eqlIgnoreCase(s, "bing")) return .bing;
+        if (std.ascii.eqlIgnoreCase(s, "so")) return .so;
         return null;
     }
 
@@ -215,6 +223,8 @@ pub const WebSearchProvider = enum {
             .tavily => "tavily",
             .brave => "brave",
             .bocha => "bocha",
+            .bing => "bing",
+            .so => "so",
         };
     }
 };

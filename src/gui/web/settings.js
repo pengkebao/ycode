@@ -441,10 +441,12 @@ function renderGeneral(d, el, api2) {
     if (ok) data.settings.webSearchEnabled = v;
   });
   const wsProviders = [
-    ['auto', 'auto（tavily → brave → bocha 依次尝试）'],
+    ['auto', 'auto（tavily → brave → bocha → bing → 360 依次尝试）'],
     ['tavily', 'tavily'],
     ['brave', 'brave'],
     ['bocha', 'bocha'],
+    ['bing', 'bing（免费，cn.bing.com）'],
+    ['so', '360 搜索（免费，so.com）'],
   ];
   const wsSel = document.createElement('select');
   wsSel.className = 'select sfield';

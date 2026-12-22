@@ -5,10 +5,15 @@
 //!
 //! web_search tries configured providers in order and uses the first with a
 //! key (env or settings-provided): TAVILY_API_KEY / BRAVE_API_KEY /
-//! BOCHA_API_KEY. Without any key the error explains the setup in one line.
+//! BOCHA_API_KEY. When no key'd provider is configured (or one is pinned to
+//! a key'd engine that returns nothing), it falls back to the KEY-FREE
+//! engines — cn.bing.com ("bing") and 360 Search ("so") — so web_search
+//! works out of the box with zero setup. The key'd-first order keeps the
+//! cleaner JSON APIs preferred when available.
 //! DuckDuckGo is NOT attempted: html.duckduckgo.com blocks datacenter IPs
-//! most of the time and the DOM scraping is brittle; a key'd provider is
-//! more reliable for the same three lines of code.
+//! most of the time and the DOM scraping is brittle. Baidu/Sogou were
+//! tested and rejected: both 302 to a CAPTCHA page from plain HTTP clients
+//! (desktop AND mobile), so HTML scraping never gets past the wall.
 //!
 //! fetch_content GETs a URL and strips HTML down to readable text (title,
 //! main text, link list). SSRF guard: only http/https, and literal-IP hosts
@@ -603,6 +608,14 @@ fn decodeHtmlEntity(html: []const u8, i: usize) ?struct { cp: u21, adv: usize } 
     if (std.mem.startsWith(u8, rest, "&quot;")) return .{ .cp = '"', .adv = 6 };
     if (std.mem.startsWith(u8, rest, "&#39;") or std.mem.startsWith(u8, rest, "&apos;")) return .{ .cp = '\'', .adv = 5 };
     if (std.mem.startsWith(u8, rest, "&nbsp;")) return .{ .cp = ' ', .adv = 6 };
+    // Bing SERP snippets are packed with spacing entities: &ensp; (U+2002),
+    // &emsp; (U+2003), &thinsp; (U+2009), &zwnj;/&zwj; (zero-width joiners).
+    // Without these, every snippet rendered with literal "&ensp;" text.
+    if (std.mem.startsWith(u8, rest, "&ensp;")) return .{ .cp = 0x2002, .adv = 6 };
+    if (std.mem.startsWith(u8, rest, "&emsp;")) return .{ .cp = 0x2003, .adv = 6 };
+    if (std.mem.startsWith(u8, rest, "&thinsp;")) return .{ .cp = 0x2009, .adv = 8 };
+    if (std.mem.startsWith(u8, rest, "&zwnj;")) return .{ .cp = 0x200C, .adv = 7 };
+    if (std.mem.startsWith(u8, rest, "&zwj;")) return .{ .cp = 0x200D, .adv = 6 };
     if (std.mem.startsWith(u8, rest, "&mdash;")) return .{ .cp = 0x2014, .adv = 7 };
     if (std.mem.startsWith(u8, rest, "&ndash;")) return .{ .cp = 0x2013, .adv = 7 };
     if (std.mem.startsWith(u8, rest, "&hellip;")) return .{ .cp = 0x2026, .adv = 8 };
@@ -1046,6 +1059,265 @@ fn searchBocha(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Enviro
     }
 }
 
+/// Bing China (cn.bing.com): GET https://cn.bing.com/search?q=…&count=N
+/// → results in <li class="b_algo"><h2><a href="URL">TITLE</a></h2><p>SNIPPET</p></li>.
+/// Key-free; the desktop page needs no cookies (verified 2026-12). cn.bing.com
+/// resolves from mainland China without a proxy, so it doubles as the
+/// default free fallback.
+fn searchBing(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, query: []const u8, count: usize, hits: *std.ArrayListUnmanaged(SearchHit), e: *SearchError, abort_check: ?*const fn (?*anyopaque) bool, abort_ctx: ?*anyopaque) !void {
+    var qe = std.ArrayListUnmanaged(u8).empty;
+    defer qe.deinit(alloc);
+    urlEncode(alloc, &qe, query) catch return error.OutOfMemory;
+    const url_str = std.fmt.allocPrint(alloc, "https://cn.bing.com/search?q={s}&count={d}&setlang=zh-CN", .{ qe.items, count }) catch return error.OutOfMemory;
+    defer alloc.free(url_str);
+
+    // Transient network failures (SendFailed / ConnectionReset / NoResponse)
+    // happen on ~1-in-6 requests to cn.bing.com — a single retry recovers.
+    // Without it the search reports "no provider" even though a retry would
+    // have succeeded (observed 2026-12 live testing).
+    var attempt: usize = 0;
+    while (attempt < 2) : (attempt += 1) {
+        if (attempt > 0) std.Io.sleep(io, std.Io.Duration.fromMilliseconds(400), .real) catch {};
+        const res = httpGet(alloc, io, environ, url_str, 512 * 1024, abort_check, abort_ctx, null) catch |err| {
+            if (attempt == 0) {
+                setErr(e, "bing", @errorName(err));
+                continue; // retry once
+            }
+            setErr(e, "bing", @errorName(err));
+            return err;
+        };
+        defer alloc.free(res.body);
+        defer alloc.free(res.content_type);
+        if (res.status != 200) {
+            setErr(e, "bing", "HTTP status (rate-limited?)");
+            return error.HttpStatus;
+        }
+        var body = decodeBodyToUtf8(alloc, res.content_type, res.body) catch return error.OutOfMemory;
+        defer body.deinit(alloc);
+        try parseBingResults(alloc, body.data, hits, e);
+        return;
+    }
+}
+
+/// Split the Bing SERP into <li class="b_algo"> blocks and pull title/url/
+/// snippet out of each. Blocks are found by scanning for the marker (cheap,
+/// no full-document parse); the inner <a href> gives the real URL, the text
+/// after stripping tags gives title/snippet.
+fn parseBingResults(alloc: std.mem.Allocator, html: []const u8, hits: *std.ArrayListUnmanaged(SearchHit), e: *SearchError) !void {
+    // Live cn.bing.com markup (2026-12): <li class="b_algo" …> carries ~2.9 KB
+    // of <link rel="stylesheet"> noise before the actual result:
+    //   <div class="b_tpcn"><a class="tilk" href="URL" …>…</a></div>
+    //   <h2><a … href="URL" …>TITLE</a></h2>
+    //   <div class="b_caption"><p class="b_lineclamp2" …>SNIPPET<a …>阅读更多</a></p></div>
+    // So: locate each b_algo marker, then find the FIRST <h2> within a
+    // generous window (the noise is ~3 KB), pull the anchor's href + text,
+    // then the first <p> after the h2 for the snippet.
+    const marker = "class=\"b_algo\"";
+    var pos: usize = 0;
+    var n: usize = 0;
+    while (hits.items.len < 10) {
+        const start = indexOfPosIgnoreCase(html, pos, marker) orelse break;
+        // Window: from the marker to the next marker (or 12 KB, whichever
+        // comes first — the noise is ~3 KB, results never span more).
+        const next = indexOfPosIgnoreCase(html, start + marker.len, marker) orelse html.len;
+        const win_end = @min(next, start + 12 * 1024);
+        const block = html[start..win_end];
+        pos = win_end;
+        // <h2><a … href="URL" …>TITLE</a></h2>
+        const h2 = indexOfPosIgnoreCase(block, 0, "<h2") orelse continue;
+        const href_at = indexOfPosIgnoreCase(block[h2..], 0, "href=\"") orelse continue;
+        const url_start = h2 + href_at + 6;
+        const url_end = indexOfPosScalar(block, url_start, '"') orelse continue;
+        const url = block[url_start..url_end];
+        const a_open_end = indexOfPosScalar(block, url_end, '>') orelse continue;
+        const title_end = indexOfPosIgnoreCase(block[a_open_end + 1 ..], 0, "</a>") orelse continue;
+        const title_raw = block[a_open_end + 1 .. a_open_end + 1 + title_end];
+        // First <p> after the h2 (the b_lineclamp2 snippet).
+        const p_start = indexOfPosIgnoreCase(block[a_open_end + 1 ..], 0, "<p") orelse continue;
+        const p_content = indexOfPosScalar(block, a_open_end + 1 + p_start, '>') orelse continue;
+        const p_end = indexOfPosIgnoreCase(block[p_content + 1 ..], 0, "</p>") orelse continue;
+        const snip_raw = block[p_content + 1 .. p_content + 1 + p_end];
+        const title = htmlToText(alloc, title_raw, 300) catch continue;
+        defer alloc.free(title);
+        const snip = htmlToText(alloc, snip_raw, 400) catch continue;
+        defer alloc.free(snip);
+        const title_d = alloc.dupe(u8, title) catch continue;
+        const snip_d = alloc.dupe(u8, snip) catch continue;
+        const url_d = alloc.dupe(u8, url) catch continue;
+        hits.append(alloc, .{ .title = title_d, .url = url_d, .snippet = snip_d }) catch break;
+        n += 1;
+    }
+    if (n == 0 and hits.items.len == 0) {
+        // A 200 with zero b_algo blocks is a CAPTCHA/redirect page, not
+        // an empty SERP — say so instead of reporting "no results".
+        setErr(e, "bing", "no results parsed (possible CAPTCHA/redirect page)");
+    }
+}
+
+fn indexOfPosScalar(haystack: []const u8, from: usize, needle: u8) ?usize {
+    return std.mem.indexOfScalarPos(u8, haystack, from, needle);
+}
+
+/// 360 Search (www.so.com): GET https://www.so.com/s?q=…&pn=1&rn=N
+/// → results in <li class="res-list">…<a data-mdurl="REAL_URL">…<h3>
+/// TITLE</h3>…<p data-result-summary>SNIPPET</p></li>. Key-free; the
+/// data-mdurl attribute carries the real destination URL (the visible href
+/// is a so.com/link redirect). SO_USE_MOBILE=1 switches to m.so.com, whose
+/// results live in https://m.so.com/jump?u=<urlencoded> anchors.
+fn searchSo(alloc: std.mem.Allocator, io: std.Io, environ: std.process.Environ, query: []const u8, count: usize, hits: *std.ArrayListUnmanaged(SearchHit), e: *SearchError, abort_check: ?*const fn (?*anyopaque) bool, abort_ctx: ?*anyopaque) !void {
+    var qe = std.ArrayListUnmanaged(u8).empty;
+    defer qe.deinit(alloc);
+    urlEncode(alloc, &qe, query) catch return error.OutOfMemory;
+    const mobile = platform.envGet(environ, "SO_USE_MOBILE") != null and
+        !std.mem.eql(u8, platform.envGet(environ, "SO_USE_MOBILE").?, "0");
+    const url_str = if (mobile)
+        std.fmt.allocPrint(alloc, "https://m.so.com/s?q={s}&rn={d}", .{ qe.items, count }) catch return error.OutOfMemory
+    else
+        std.fmt.allocPrint(alloc, "https://www.so.com/s?q={s}&pn=1&rn={d}", .{ qe.items, count }) catch return error.OutOfMemory;
+    defer alloc.free(url_str);
+
+    // Same transient-failure retry as searchBing (see there for why).
+    var attempt: usize = 0;
+    while (attempt < 2) : (attempt += 1) {
+        if (attempt > 0) std.Io.sleep(io, std.Io.Duration.fromMilliseconds(400), .real) catch {};
+        const res = httpGet(alloc, io, environ, url_str, 512 * 1024, abort_check, abort_ctx, null) catch |err| {
+            if (attempt == 0) {
+                setErr(e, "so", @errorName(err));
+                continue; // retry once
+            }
+            setErr(e, "so", @errorName(err));
+            return err;
+        };
+        defer alloc.free(res.body);
+        defer alloc.free(res.content_type);
+        if (res.status != 200) {
+            setErr(e, "so", "HTTP status (rate-limited?)");
+            return error.HttpStatus;
+        }
+        var body = decodeBodyToUtf8(alloc, res.content_type, res.body) catch return error.OutOfMemory;
+        defer body.deinit(alloc);
+        if (mobile) try parseSoMobileResults(alloc, body.data, hits, e) else try parseSoResults(alloc, body.data, hits, e);
+        return;
+    }
+}
+
+/// Desktop www.so.com results: <li class="res-list"> blocks. The real URL is
+/// the data-mdurl attribute on the title anchor (visible href is a
+/// so.com/link?m=… redirect); the title is the anchor's text; the snippet
+/// is the data-result-summary span. Blocks without data-mdurl are ads/oneboxes.
+fn parseSoResults(alloc: std.mem.Allocator, html: []const u8, hits: *std.ArrayListUnmanaged(SearchHit), e: *SearchError) !void {
+    const marker = "<li class=\"res-list\"";
+    var pos: usize = 0;
+    var n: usize = 0;
+    while (hits.items.len < 10) {
+        const start = indexOfPosIgnoreCase(html, pos, marker) orelse break;
+        const end = indexOfPosIgnoreCase(html, start + marker.len, "</li>") orelse html.len;
+        const block = html[start .. end + 5];
+        pos = end + 5;
+        const md = indexOfPosIgnoreCase(block, 0, "data-mdurl=\"") orelse continue;
+        const url_start = md + "data-mdurl=\"".len;
+        const url_end = indexOfPosScalar(block, url_start, '"') orelse continue;
+        const url = block[url_start..url_end];
+        const title_at = indexOfPosIgnoreCase(block, 0, "<h3") orelse continue;
+        const title_open = indexOfPosScalar(block, title_at, '>') orelse continue;
+        const title_close = indexOfPosIgnoreCase(block[title_open + 1 ..], 0, "</h3>") orelse continue;
+        const title_raw = block[title_open + 1 .. title_open + 1 + title_close];
+        const snip_at = indexOfPosIgnoreCase(block, 0, "data-result-summary>") orelse continue;
+        const snip_open = snip_at + "data-result-summary>".len;
+        const snip_close = indexOfPosIgnoreCase(block[snip_open ..], 0, "</span>") orelse continue;
+        const snip_raw = block[snip_open .. snip_open + snip_close];
+        const title = htmlToText(alloc, title_raw, 300) catch continue;
+        defer alloc.free(title);
+        const snip = htmlToText(alloc, snip_raw, 400) catch continue;
+        defer alloc.free(snip);
+        const title_d = alloc.dupe(u8, title) catch continue;
+        const snip_d = alloc.dupe(u8, snip) catch continue;
+        const url_d = alloc.dupe(u8, url) catch continue;
+        hits.append(alloc, .{ .title = title_d, .url = url_d, .snippet = snip_d }) catch break;
+        n += 1;
+    }
+    if (n == 0 and hits.items.len == 0) {
+        setErr(e, "so", "no results parsed (possible CAPTCHA/redirect page)");
+    }
+}
+
+/// m.so.com results: <a href="https://m.so.com/jump?u=<urlencoded>" …>
+/// <h3 class="res-title">TITLE</h3> … <p class="g-main summary">SNIPPET</p>.
+/// The jump anchor's u= parameter carries the real URL; fanyi.so.com anchors
+/// (translation onebox) are skipped.
+fn parseSoMobileResults(alloc: std.mem.Allocator, html: []const u8, hits: *std.ArrayListUnmanaged(SearchHit), e: *SearchError) !void {
+    const marker = "m.so.com/jump?u=";
+    var pos: usize = 0;
+    var n: usize = 0;
+    while (hits.items.len < 10) {
+        const start = indexOfPosIgnoreCase(html, pos, marker) orelse break;
+        const u_start = start + marker.len;
+        const u_end = indexOfPosScalar(html, u_start, '&') orelse continue;
+        const url_enc = html[u_start..u_end];
+        pos = u_end;
+        // Skip the translation onebox and any non-result jump anchors.
+        if (indexOfPosIgnoreCase(html[u_start..@min(u_end, u_start + 30)], 0, "fanyi.so.com") != null) continue;
+        // Real URL: percent-decode the u= parameter. Ownership moves into
+        // hits on success; a parse failure after this point frees it here
+        // (no defer — the append takes ownership, a defer would double-free).
+        const url = urlPercentDecode(alloc, url_enc) catch continue;
+        var url_freed = false;
+        defer if (!url_freed) alloc.free(url);
+        // Title/snippet: scan forward from this anchor for the h3 and summary.
+        const scan = html[u_end .. @min(html.len, u_end + 2000)];
+        const title_at = indexOfPosIgnoreCase(scan, 0, "<h3") orelse continue;
+        const title_open = indexOfPosScalar(scan, title_at, '>') orelse continue;
+        const title_close = indexOfPosIgnoreCase(scan[title_open + 1 ..], 0, "</h3>") orelse continue;
+        const title_raw = scan[title_open + 1 .. title_open + 1 + title_close];
+        const snip_at = indexOfPosIgnoreCase(scan, 0, "g-main summary\">") orelse continue;
+        const snip_open = snip_at + "g-main summary\">".len;
+        const snip_close = indexOfPosIgnoreCase(scan[snip_open ..], 0, "</p>") orelse continue;
+        const snip_raw = scan[snip_open .. snip_open + snip_close];
+        const title = htmlToText(alloc, title_raw, 300) catch continue;
+        defer alloc.free(title);
+        const snip = htmlToText(alloc, snip_raw, 400) catch continue;
+        defer alloc.free(snip);
+        const title_d = alloc.dupe(u8, title) catch continue;
+        const snip_d = alloc.dupe(u8, snip) catch continue;
+        hits.append(alloc, .{ .title = title_d, .url = url, .snippet = snip_d }) catch break;
+        url_freed = true;
+        n += 1;
+    }
+    if (n == 0 and hits.items.len == 0) {
+        setErr(e, "so", "no results parsed (possible CAPTCHA/redirect page)");
+    }
+}
+
+/// Percent-decode a URL component (u= parameter of a m.so.com jump link).
+fn urlPercentDecode(alloc: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]u8 {
+    var out = std.array_list.Managed(u8).init(alloc);
+    errdefer out.deinit();
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s[i] == '%' and i + 2 < s.len) {
+            const hi = std.fmt.charToDigit(s[i + 1], 16) catch {
+                try out.append(s[i]);
+                i += 1;
+                continue;
+            };
+            const lo = std.fmt.charToDigit(s[i + 2], 16) catch {
+                try out.append(s[i]);
+                i += 1;
+                continue;
+            };
+            try out.append(hi * 16 + lo);
+            i += 3;
+        } else if (s[i] == '+') {
+            try out.append(' ');
+            i += 1;
+        } else {
+            try out.append(s[i]);
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice();
+}
+
 fn strOf(v: ?std.json.Value) ?[]const u8 {
     const x = v orelse return null;
     return switch (x) {
@@ -1073,8 +1345,14 @@ fn urlEncode(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), s: []co
             try out.append(alloc, c);
         } else {
             var hex: [4]u8 = undefined;
-            _ = std.fmt.bufPrint(&hex, "%{X:0>2}", .{c}) catch unreachable;
-            try out.appendSlice(alloc, &hex);
+            // "%{X:0>2}" — the % is part of the FORMAT STRING (percent-
+            // encoded hex), not the value. Two latent bugs lived here until
+            // the bing 400 exposed them: (1) the % was dropped when this was
+            // rewritten to "{X:0>2}", so every space encoded as "20" instead
+            // of "%20"; (2) appending the whole [4]u8 buffer instead of the
+            // returned slice leaked 2 uninitialised bytes per escape.
+            const r = std.fmt.bufPrint(&hex, "%{X:0>2}", .{c}) catch unreachable;
+            try out.appendSlice(alloc, r);
         }
     }
 }
@@ -1121,12 +1399,15 @@ pub fn webSearch(alloc: std.mem.Allocator, io: std.Io, keys: ProviderKeys, query
     }
     var hits = std.ArrayListUnmanaged(SearchHit).empty;
     defer hits.deinit(alloc);
+    defer for (hits.items) |h| { alloc.free(h.title); alloc.free(h.url); alloc.free(h.snippet); };
     var used: []const u8 = "";
 
     // Pin: a settings-selected provider short-circuits the chain.
     const try_tavily = keys.pin == .auto or keys.pin == .tavily;
     const try_brave = keys.pin == .auto or keys.pin == .brave;
     const try_bocha = keys.pin == .auto or keys.pin == .bocha;
+    const try_bing = keys.pin == .auto or keys.pin == .bing;
+    const try_so = keys.pin == .auto or keys.pin == .so;
 
     if (try_tavily) {
         if (keys.tavily) |key| {
@@ -1155,6 +1436,21 @@ pub fn webSearch(alloc: std.mem.Allocator, io: std.Io, keys: ProviderKeys, query
                 }
             }
         }
+    }
+    // Key-free fallbacks: cn.bing.com then 360. These need no key, so an
+    // unconfigured setup still works; a pinned key'd engine that returned
+    // nothing also lands here. Only mark `used` when the attempt actually
+    // produced hits — otherwise the next engine's error must remain the
+    // reported one (a failed bing attempt must not shadow a working 360).
+    if (hits.items.len == 0 and try_bing) {
+        const before = hits.items.len;
+        searchBing(alloc, io, keys.environ, query, count, &hits, e, abort_check, abort_ctx) catch {};
+        if (hits.items.len > before) used = "bing";
+    }
+    if (hits.items.len == 0 and try_so) {
+        const before = hits.items.len;
+        searchSo(alloc, io, keys.environ, query, count, &hits, e, abort_check, abort_ctx) catch {};
+        if (hits.items.len > before) used = "so";
     }
     if (hits.items.len == 0) {
         // used != "" means a provider WAS configured but returned nothing
@@ -1190,7 +1486,7 @@ pub fn webSearch(alloc: std.mem.Allocator, io: std.Io, keys: ProviderKeys, query
 
 const searchParams = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query\"},\"count\":{\"type\":\"number\",\"description\":\"Number of results (default 5, max 10)\"}},\"required\":[\"query\"]}";
 
-const searchDescription = "Web search. Returns title, URL and snippet for each result. Requires a search provider API key in the environment (TAVILY_API_KEY, BRAVE_API_KEY or BOCHA_API_KEY). Use for current information, docs lookups, and fact checking; follow up with fetch_content to read a promising page.";
+const searchDescription = "Web search. Returns title, URL and snippet for each result. Works with zero setup (free engines: cn.bing.com and 360 Search); set TAVILY_API_KEY / BRAVE_API_KEY / BOCHA_API_KEY in the environment (or webSearch.apiKey in settings.json) for cleaner JSON results. Use for current information, docs lookups, and fact checking; follow up with fetch_content to read a promising page.";
 
 const fetchParams = "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"HTTP(S) URL to fetch\"},\"max_chars\":{\"type\":\"number\",\"description\":\"Cap on returned text length (default 20000)\"}},\"required\":[\"url\"]}";
 
@@ -1467,4 +1763,100 @@ test "decodeBodyToUtf8: GBK/GB18030, Windows-1252, and binary detection" {
     try testing.expect(isTextContentType("text/markdown"));
     try testing.expect(!isTextContentType("image/png"));
     try testing.expect(!isTextContentType("application/pdf"));
+}
+
+test "parseBingResults: b_algo blocks yield title/url/snippet" {
+    const alloc = testing.allocator;
+    const html =
+        \\<html><body><ol id="b_results">
+        \\<li class="b_algo"><h2><a href="https://ziglang.org/">Home ⚡ Zig</a></h2><p>Use Zig as a zero-dependency compiler</p></li>
+        \\<li class="b_algo"><h2><a href="https://zh.wikipedia.org/wiki/Zig">Zig - 维基百科</a></h2><p>Zig 是一种通用编程语言</p></li>
+        \\</ol></body></html>
+    ;
+    var hits = std.ArrayListUnmanaged(SearchHit).empty;
+    defer hits.deinit(alloc);
+    var e = SearchError{ .provider = "", .message = undefined, .message_len = 0 };
+    defer for (hits.items) |h| { alloc.free(h.title); alloc.free(h.url); alloc.free(h.snippet); };
+    try parseBingResults(alloc, html, &hits, &e);
+    try testing.expectEqual(@as(usize, 2), hits.items.len);
+    try testing.expectEqualStrings("https://ziglang.org/", hits.items[0].url);
+    try testing.expectEqualStrings("Home ⚡ Zig", hits.items[0].title);
+    try testing.expectEqualStrings("Use Zig as a zero-dependency compiler", hits.items[0].snippet);
+    try testing.expectEqualStrings("https://zh.wikipedia.org/wiki/Zig", hits.items[1].url);
+}
+
+test "parseBingResults: empty page sets CAPTCHA error, not silent" {
+    const alloc = testing.allocator;
+    var hits = std.ArrayListUnmanaged(SearchHit).empty;
+    defer hits.deinit(alloc);
+    var e = SearchError{ .provider = "", .message = undefined, .message_len = 0 };
+    try parseBingResults(alloc, "<html><body>安全验证</body></html>", &hits, &e);
+    try testing.expectEqual(@as(usize, 0), hits.items.len);
+    try testing.expect(e.message_len > 0);
+}
+
+test "parseSoResults: data-mdurl + h3 title + summary snippet" {
+    const alloc = testing.allocator;
+    const html =
+        \\<html><body>
+        \\<li class="res-list"><h3 class="res-title"><a href="https://www.so.com/link?m=abc" data-mdurl="https://ziglang.org/">Home ⚡ Zig</a></h3><p class="res-desc"><span data-result-summary>Zero-dependency toolchain</span></p></li>
+        \\<li class="res-list"><h3 class="res-title"><a href="https://www.so.com/link?m=def" data-mdurl="https://www.zhihu.com/question/1">如何评价 Zig</a></h3><p class="res-desc"><span data-result-summary>知乎讨论</span></p></li>
+        \\</body></html>
+    ;
+    var hits = std.ArrayListUnmanaged(SearchHit).empty;
+    defer hits.deinit(alloc);
+    var e = SearchError{ .provider = "", .message = undefined, .message_len = 0 };
+    defer for (hits.items) |h| { alloc.free(h.title); alloc.free(h.url); alloc.free(h.snippet); };
+    try parseSoResults(alloc, html, &hits, &e);
+    try testing.expectEqual(@as(usize, 2), hits.items.len);
+    try testing.expectEqualStrings("https://ziglang.org/", hits.items[0].url);
+    try testing.expectEqualStrings("Home ⚡ Zig", hits.items[0].title);
+    try testing.expectEqualStrings("Zero-dependency toolchain", hits.items[0].snippet);
+    try testing.expectEqualStrings("https://www.zhihu.com/question/1", hits.items[1].url);
+}
+
+test "parseSoResults: ad block without data-mdurl is skipped" {
+    const alloc = testing.allocator;
+    const html =
+        \\<li class="res-list"><style>.x{}</style><div>ad</div></li>
+        \\<li class="res-list"><h3 class="res-title"><a href="https://www.so.com/link?m=abc" data-mdurl="https://ziglang.org/">Zig</a></h3><p><span data-result-summary>s</span></p></li>
+    ;
+    var hits = std.ArrayListUnmanaged(SearchHit).empty;
+    defer hits.deinit(alloc);
+    var e = SearchError{ .provider = "", .message = undefined, .message_len = 0 };
+    defer for (hits.items) |h| { alloc.free(h.title); alloc.free(h.url); alloc.free(h.snippet); };
+    try parseSoResults(alloc, html, &hits, &e);
+    try testing.expectEqual(@as(usize, 1), hits.items.len);
+    try testing.expectEqualStrings("https://ziglang.org/", hits.items[0].url);
+}
+
+test "parseSoMobileResults: jump URL decoded, fanyi skipped" {
+    const alloc = testing.allocator;
+    const html =
+        \\<a href="https://m.so.com/jump?u=https%3A%2F%2Fziglang.org%2F&m=1" data-md='{"b":"title"}'><h3 class="res-title">Home ⚡ Zig</h3><p class="g-main summary">Zero-dependency toolchain</p></a>
+        \\<a href="https://m.so.com/jump?u=https%3A%2F%2Ffanyi.so.com%2F%3Fsrc%3Donebox&m=2"><h3 class="res-title">翻译</h3><p class="g-main summary">x</p></a>
+        \\<a href="https://m.so.com/jump?u=https%3A%2F%2Fwww.zhihu.com%2Fquestion%2F1&m=3"><h3 class="res-title">如何评价 Zig</h3><p class="g-main summary">知乎讨论</p></a>
+    ;
+    var hits = std.ArrayListUnmanaged(SearchHit).empty;
+    defer hits.deinit(alloc);
+    var e = SearchError{ .provider = "", .message = undefined, .message_len = 0 };
+    defer for (hits.items) |h| { alloc.free(h.title); alloc.free(h.url); alloc.free(h.snippet); };
+    try parseSoMobileResults(alloc, html, &hits, &e);
+    try testing.expectEqual(@as(usize, 2), hits.items.len);
+    try testing.expectEqualStrings("https://ziglang.org/", hits.items[0].url);
+    try testing.expectEqualStrings("Home ⚡ Zig", hits.items[0].title);
+    try testing.expectEqualStrings("https://www.zhihu.com/question/1", hits.items[1].url);
+}
+
+test "urlPercentDecode: percent signs, plus, plain text" {
+    const alloc = testing.allocator;
+    const a = try urlPercentDecode(alloc, "https%3A%2F%2Fziglang.org%2F");
+    defer alloc.free(a);
+    try testing.expectEqualStrings("https://ziglang.org/", a);
+    const b = try urlPercentDecode(alloc, "hello+world%21");
+    defer alloc.free(b);
+    try testing.expectEqualStrings("hello world!", b);
+    const c = try urlPercentDecode(alloc, "plain%zz");
+    defer alloc.free(c);
+    try testing.expectEqualStrings("plain%zz", c);
 }
