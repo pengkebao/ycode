@@ -292,6 +292,15 @@ fn emojiWide(r: u21) bool {
     if (r >= 0x23E9 and r <= 0x23EC) return true;
     if (r == 0x23F0 or r == 0x23F3) return true;
     if (r >= 0x25FD and r <= 0x25FE) return true;
+    // Trigrams ☰..☷ and digram/tetagram .. — EAW=Wide but missing from the
+    // usual emoji lists (they are not RGI emoji), so every table copied from
+    // "emoji width" skips them. ycode sized a ☰ at 1 cell while Ghostty
+    // (grapheme-width-method=unicode, the default) draws 2: a transcript row
+    // containing one autowrapped and the frame desynced (same failure as the
+    // ambiguous-width bug, but no probe can catch it — the class is not
+    // ambiguous, the table was simply incomplete).
+    if (r >= 0x2630 and r <= 0x2637) return true;
+    if (r >= 0x268A and r <= 0x268F) return true;
     if (r >= 0x2614 and r <= 0x2615) return true;
     if (r >= 0x2648 and r <= 0x2653) return true;
     if (r == 0x267F or r == 0x2693 or r == 0x26A1) return true;
@@ -349,6 +358,24 @@ fn emojiWide(r: u21) bool {
     if (r >= 0x1FACE and r <= 0x1FADB) return true;
     if (r >= 0x1FAE0 and r <= 0x1FAE8) return true;
     if (r >= 0x1FAF0 and r <= 0x1FAF8) return true;
+    // Unicode 15/16 additions the big ranges above predate (🀄 🕺 🛘 🛜 🟰
+    // 🪉 🪊 🪏 🪾 🫆 🫈 🫍 🫜 …): EAW=Wide, 2 cells.
+    // Verified complete against EastAsianWidth by the SMP test below.
+    if (r == 0x1F004) return true;
+    if (r == 0x1F57A) return true;
+    if (r == 0x1F6D8) return true;
+    if (r == 0x1F6DC) return true;
+    if (r == 0x1F7F0) return true;
+    if (r >= 0x1FA89 and r <= 0x1FA8A) return true;
+    if (r >= 0x1FA8E and r <= 0x1FA8F) return true;
+    if (r == 0x1FABE) return true;
+    if (r == 0x1FAC6) return true;
+    if (r == 0x1FAC8) return true;
+    if (r == 0x1FACD) return true;
+    if (r == 0x1FADC) return true;
+    if (r == 0x1FADF) return true;
+    if (r >= 0x1FAE9 and r <= 0x1FAEA) return true;
+    if (r == 0x1FAEF) return true;
     return false;
 }
 
@@ -494,4 +521,33 @@ test "ambigWidth covers Windows CROSS × and Latin-1 ambiguous symbols" {
     try std.testing.expectEqual(@as(u32, 2), visualWidth("\u{00B7}")); // ·
     ambig_misc = 1;
     try std.testing.expectEqual(@as(u32, 1), visualWidth("\u{00D7}"));
+}
+
+test "every EAW=Wide codepoint in U+2000..U+33FF is 2 cells (table completeness)" {
+    // Generated from Unicode EastAsianWidth.txt (Unicode 16 via Python's
+    // unicodedata). A gap here is a glyph ycode sizes at 1 cell while the
+    // terminal draws 2 — the row autowraps and the frame desyncs. ☰ (U+2630)
+    // was such a gap.
+    const wide = [_][2]u21{ .{ 0x231A, 0x231B }, .{ 0x2329, 0x232A }, .{ 0x23E9, 0x23EC }, .{ 0x23F0, 0x23F0 }, .{ 0x23F3, 0x23F3 }, .{ 0x25FD, 0x25FE }, .{ 0x2614, 0x2615 }, .{ 0x2630, 0x2637 }, .{ 0x2648, 0x2653 }, .{ 0x267F, 0x267F }, .{ 0x268A, 0x268F }, .{ 0x2693, 0x2693 }, .{ 0x26A1, 0x26A1 }, .{ 0x26AA, 0x26AB }, .{ 0x26BD, 0x26BE }, .{ 0x26C4, 0x26C5 }, .{ 0x26CE, 0x26CE }, .{ 0x26D4, 0x26D4 }, .{ 0x26EA, 0x26EA }, .{ 0x26F2, 0x26F3 }, .{ 0x26F5, 0x26F5 }, .{ 0x26FA, 0x26FA }, .{ 0x26FD, 0x26FD }, .{ 0x2705, 0x2705 }, .{ 0x270A, 0x270B }, .{ 0x2728, 0x2728 }, .{ 0x274C, 0x274C }, .{ 0x274E, 0x274E }, .{ 0x2753, 0x2755 }, .{ 0x2757, 0x2757 }, .{ 0x2795, 0x2797 }, .{ 0x27B0, 0x27B0 }, .{ 0x27BF, 0x27BF }, .{ 0x2B1B, 0x2B1C }, .{ 0x2B50, 0x2B50 }, .{ 0x2B55, 0x2B55 }, .{ 0x2E80, 0x2E99 }, .{ 0x2E9B, 0x2EF3 }, .{ 0x2F00, 0x2FD5 }, .{ 0x2FF0, 0x2FFF }, .{ 0x3001, 0x303E }, .{ 0x3041, 0x3096 }, .{ 0x3099, 0x30FF }, .{ 0x3105, 0x312F }, .{ 0x3131, 0x318E }, .{ 0x3190, 0x31E5 }, .{ 0x31EF, 0x321E }, .{ 0x3220, 0x3247 }, .{ 0x3250, 0x33FF } };
+    for (wide) |rg| {
+        var r = rg[0];
+        while (r <= rg[1]) : (r += 1) {
+            if (runeWidth(r) != 2) std.debug.print("EAW=W but {d} cell: U+{X:0>4}\n", .{ runeWidth(r), r });
+            try std.testing.expectEqual(@as(u32, 2), runeWidth(r));
+        }
+    }
+    // And a few Narrow/Neutral neighbours must stay 1 (no over-widening).
+    try std.testing.expectEqual(@as(u32, 1), runeWidth(0x25B8)); // ▸
+    try std.testing.expectEqual(@as(u32, 1), runeWidth(0x2715)); // ✕
+    try std.testing.expectEqual(@as(u32, 1), runeWidth(0x21B3)); // ↳ (ambiguous, 1 by default)
+}
+
+test "every EAW=Wide codepoint in the SMP emoji plane (U+1F000..U+1FAFF) is 2 cells" {
+    // Unicode 15/16 additions; the big emoji ranges above were written
+    // against an older table. Regenerate with unicodedata when bumping Unicode.
+    const wide = [_][2]u21{ .{ 0x1F004, 0x1F004 }, .{ 0x1F57A, 0x1F57A }, .{ 0x1F6D8, 0x1F6D8 }, .{ 0x1F6DC, 0x1F6DC }, .{ 0x1F7F0, 0x1F7F0 }, .{ 0x1FA89, 0x1FA8A }, .{ 0x1FA8E, 0x1FA8F }, .{ 0x1FABE, 0x1FABE }, .{ 0x1FAC6, 0x1FAC6 }, .{ 0x1FAC8, 0x1FAC8 }, .{ 0x1FACD, 0x1FACD }, .{ 0x1FADC, 0x1FADC }, .{ 0x1FADF, 0x1FADF }, .{ 0x1FAE9, 0x1FAEA }, .{ 0x1FAEF, 0x1FAEF } };
+    for (wide) |rg| {
+        var r = rg[0];
+        while (r <= rg[1]) : (r += 1) try std.testing.expectEqual(@as(u32, 2), runeWidth(r));
+    }
 }
