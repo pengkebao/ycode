@@ -40,7 +40,26 @@
 <p class="lede">每个版本的变更摘要。完整提交历史见 <a href="https://github.com/pengkebao/ycode/commits/main">GitHub</a>；本页由仓库根的 CHANGELOG.md 自动生成。</p>
 <p>所有显著变更都会记录在本文件。格式基于 <a href="https://keepachangelog.com/zh-CN/1.1.0/">Keep a Changelog</a>，</p>
 <p>版本号遵循 <a href="https://semver.org/lang/zh-CN/">语义化版本</a>。</p>
+<h2 id="0.5.2">[0.5.2] - 2026-12-22</h2>
+<p>本版是一批修复：三个会导致进程崩溃或界面错位的问题、Web 设置页在手机上的可用性，以及工具开关「关了还能被调用」的安全漏洞。</p>
+<h3>修复</h3>
+<ul>
+<li><strong><code>web_search</code> 调用时进程崩溃、终端满屏乱码</strong>：tavily / brave / bocha 的解析把指向 JSON 临时内存的字符串切片直接存进结果列表，解析函数一返回那块内存就被释放，清理时对已释放的内存再 free 一次 → 系统直接 abort。进程崩溃时终端还留在 raw + 备用屏幕，shell 的输出失去换行处理，表现为「程序退出 + 狂打乱码」。现在每条结果的三个字段都复制一份自己持有（<code>appendHit</code>），四处解析器统一走它；bing / 360 解析里分配失败时的泄漏一并修掉。这是老 bug，0.5.1 免费引擎上线后 <code>web_search</code> 被频繁调用才暴露。</li>
+<li><strong><code>web_search</code> 在网络不好时挂住十几分钟</strong>：自动链最多 5 个引擎，每个都能各等 5 分钟空闲超时。现在整个链路共享 25 秒总预算（<code>YCODE_WEB_SEARCH_BUDGET_MS</code> 可调），到点即停。</li>
+<li><strong>TUI 滚动时出现两个 <code>Working</code> 边框、对话文字画进输入框</strong>：ycode 在 macOS / Linux 上把「东亚歧义宽度」字符（<code>↑ ↓ ← → · × ≤ ≥</code>）一律按 1 格算，而 Ghostty / iTerm2 / kitty 默认画 2 格（<code>─</code> 边框除外，仍 1 格）。一行被截到正好终端宽度却含这类字符时实际多出 1–2 列，终端自动换行，之后每一行都落低一行，渲染模型与屏幕错位。现在启动后用光标位置探针让<strong>终端自己报告</strong>每个字符画几格（Windows 早已如此，POSIX 此前漏了），写完即清、肉眼不见；终端不回应则 1.5 秒后放弃。</li>
+<li><strong>含 <code>☰</code> 的内容滚动错位</strong>：<code>☰..☷</code>（八卦）及 Unicode 15/16 新增的 18 个 emoji 是固定 2 格宽，但宽度表漏了它们，按 1 格算——与上一条同样的错位，探针抓不到（不是歧义类，是表不全）。已补全，并加两个完整性测试枚举全部标准宽字符区间，防止再漏。</li>
+<li><strong>视图未滚动时一行内容原位变化被判成滚动</strong>（<code>detectShift</code>）：待执行工具的 <code>Elapsed</code> 计时行每秒刷新时可能被当成一次向上滚动，终端真的滚了而模型不知情。现在只要本帧报告了滚动位置且增量为零，就不再走底部增长的回退判定。</li>
+<li><strong>工具开关关了还能被调用</strong>（Web 设置页 → 工具）：关闭的工具只是不再声明给模型，执行入口却不看开关状态，模型幻觉出一个被关闭的工具名照样执行——例如关掉 <code>bash</code> 后命令仍可能跑。现在执行时拒绝（返回 <code>switched off in settings</code>）。同页另外两个问题一并修复：把所有开关拨回「默认」时发 <code>null</code>，后端解析只认数组，旧值一直留着，关掉的工具再也打不开；拨动任一内置开关会把 commandTools 全部静默关掉。</li>
+</ul>
+<h3>新增</h3>
+<ul>
+<li><strong>Web 设置页适配手机</strong>：此前只有工作页有窄屏布局，设置页在手机上左侧菜单占掉三分之一屏、表单字段溢出。现在 ≤900px 时菜单变为抽屉（内容区左上角 ☰ 按钮打开，点遮罩或选一项自动关闭），表单纵向堆叠、字段全宽，模型编辑器由 6 列表格改为每个模型一张两列卡片。桌面端布局不变。</li>
+</ul>
 <h2 id="0.5.1">[0.5.1] - 2026-12-22</h2>
+<h3>修复</h3>
+<ul>
+<li><strong>Windows <code>--update</code> 自我替换被 OS 锁死</strong>：运行中的 exe 被内核锁住，<code>installBinary</code> 的「写 sibling → rename 覆盖」在目标就是运行中的自己时返回 sharing violation，报 <code>cannot replace …\ycode.exe — close running ycode sessions and retry</code>（在 ycode 里跑 <code>ycode --update</code> 自己锁自己）。现在检测自我替换时先把旧文件 rename 到 <code>ycode.exe.old</code>（Windows 允许 rename 已打开的 exe），新 exe 就位后尽力清理；失败时回滚不留半成品。POSIX 不受影响。</li>
+</ul>
 <h3>新增</h3>
 <ul>
 <li><strong>Web 设置页「子代理」section</strong>：subagent 定义（<code>~/.ycode/agents/*.md</code> 全局 + <code>&lt;项目&gt;/.ycode/agents/*.md</code> 项目）之前只能手改文件，现在有完整管理界面——全局/项目两段列表（<code>discoverSplit</code> 拆分，项目同名条目带「覆盖全局」徽标）、卡片展示名称/描述/工具/模型/思考等级、齿轮行内编辑（frontmatter 全字段 + 系统提示词 textarea）、删除、添加表单（作用域全局/项目）。新增 <code>set_agent</code> RPC（add/update/remove，序列化 frontmatter + 正文写盘，写后重新 discover + <code>subagent_tool.install</code> 热生效——模型的工具描述里 agent 名单即时更新）。<code>get_settings</code> 返回 <code>agentUser</code>/<code>agentProject</code>。</li>
