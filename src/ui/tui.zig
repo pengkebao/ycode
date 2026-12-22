@@ -9452,9 +9452,9 @@ pub const TUI = struct {
     /// fallback. Overlays that differ individually are recorded in
     /// `outliers` (they get painted on top of the native scroll). Returns
     /// the shift, or null when nothing fits.
-    const Shift = struct { up: bool, k: usize, outliers: usize };
+    pub const Shift = struct { up: bool, k: usize, outliers: usize };
 
-    fn detectShift(
+    pub fn detectShift(
         old: []const []const u8,
         new: []const []const u8,
         rows: usize,
@@ -9475,7 +9475,19 @@ pub const TUI = struct {
             }
         }
         // Streaming growth while following: the changed band runs from
-        // first_changed to the bottom, k = its height.
+        // first_changed to the bottom, k = its height. Only when the frame
+        // did not report a scroll position at all (first frame after a hard
+        // clear). A REPORTED zero delta means the view is pinned — nothing
+        // scrolled, so no row moved: an in-place edit (the pending-tool
+        // `Elapsed` timer re-rendering a row, a retry label, ...) must paint
+        // as a plain diff. The arithmetic below (k = rows - first_changed)
+        // happily calls such an edit a shift when the unchanged tail is
+        // longer than the outlier budget — the terminal really scrolls,
+        // prev_lines adopts the un-scrolled frame, and from then on the
+        // model disagrees with the screen: a stale "Working" border row
+        // that the diff now considers painted (double Working), and the
+        // transcript tail landing on the border row (text inside the editor).
+        if (scroll_delta != null) return null;
         const k_up = rows - first_changed;
         if (k_up >= 1 and k_up < rows) {
             if (verifyShift(old, new, rows, k_up, true, outliers)) |count|

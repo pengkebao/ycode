@@ -2359,3 +2359,29 @@ test "width: grapheme iteration and prev-cluster start agree" {
     const family_start = bounds[3];
     try t.expectEqual(family_start, width.prevGraphemeStart(s, family_start + 3));
 }
+
+test "detectShift: zero scroll delta with an in-place content change must not be a shift" {
+    const alloc = std.heap.page_allocator;
+    // 8-row transcript. The view is PINNED (not following): scroll_delta == 0.
+    const old = try alloc.dupe([]const u8, &.{ "a", "b", "c", "Elapsed 1.0s", "e", "f", "g", "h" });
+    defer alloc.free(old);
+    // The pending-tool timer re-rendered one row in place; everything else
+    // is byte-identical and in the SAME screen row.
+    const new = try alloc.dupe([]const u8, &.{ "a", "b", "c", "Elapsed 2.0s", "e", "f", "g", "h" });
+    defer alloc.free(new);
+    var outliers: [@as(usize, 8)]usize = undefined;
+    const s = tui.TUI.detectShift(old, new, 8, 3, 0, &outliers);
+    if (s) |sh| std.debug.print("MISDETECT: up={} k={d} outliers={d}\n", .{ sh.up, sh.k, sh.outliers });
+    try std.testing.expect(s == null);
+    // Regression guard for the guard: a real scroll still shifts, and the
+    // null-delta path (first frame after a hard clear) keeps the fallback.
+    const scrolled = try alloc.dupe([]const u8, &.{ "b", "c", "Elapsed 2.0s", "e", "f", "g", "h", "NEW" });
+    defer alloc.free(scrolled);
+    const s2 = tui.TUI.detectShift(old, scrolled, 8, 7, 1, &outliers).?;
+    try std.testing.expect(s2.up);
+    try std.testing.expectEqual(@as(usize, 1), s2.k);
+    try std.testing.expectEqual(@as(usize, 1), s2.outliers);
+    const s3 = tui.TUI.detectShift(old, scrolled, 8, 7, null, &outliers).?;
+    try std.testing.expect(s3.up);
+    try std.testing.expectEqual(@as(usize, 1), s3.k);
+}
