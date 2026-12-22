@@ -3666,6 +3666,15 @@ pub const Session = struct {
         if (!self.toolAllowedByOverride(name)) {
             return .{ .content = std.fmt.allocPrint(self.alloc, "tool \"{s}\" is not active (setActiveTools override)", .{name}) catch "tool not active", .is_error = true };
         }
+        // Same contract for the settings on/off switch (defaultTools →
+        // registry.activateOnly): an inactive tool is not declared to the
+        // model, so a call can only come from a hallucination or a stale
+        // tool list — and must NOT run. Until now this gate only consulted
+        // the setActiveTools override; with it null (the normal case) a
+        // switched-off tool executed anyway if the model named it.
+        if (!tool.active) {
+            return .{ .content = std.fmt.allocPrint(self.alloc, "tool \"{s}\" is switched off in settings (Tools)", .{name}) catch "tool switched off", .is_error = true };
+        }
         // Native permission engine (settings.permission): allow runs, deny
         // is rejected with an error the model sees, ask goes through the
         // events bus (GUI approval Gate parks the worker there). Bash is
@@ -3959,3 +3968,55 @@ pub const Session = struct {
         }
     }
 };
+
+// ---- tool on/off switch (settings → defaultTools → registry.activateOnly) ----
+
+fn switchTestSession(alloc: std.mem.Allocator, io: std.Io, model: *config.Config.Model, registry: *tools.Registry) !Session {
+    const provider = try @import("../ai/provider.zig").buildFromModel(alloc, io, model);
+    return Session.init(alloc, io, model, registry, provider, "test system prompt");
+}
+
+fn switchTestModel(alloc: std.mem.Allocator) !config.Config.Model {
+    return .{
+        .provider = try alloc.dupe(u8, "test"),
+        .id = try alloc.dupe(u8, "test-id"),
+        .name = try alloc.dupe(u8, "test-model"),
+        .base_url = try alloc.dupe(u8, "http://localhost:9/v1"),
+        .api_key = try alloc.dupe(u8, ""),
+        .api = try alloc.dupe(u8, "openai-completions"),
+    };
+}
+
+test "a tool switched OFF in settings is rejected at execute time" {
+    const alloc = std.heap.page_allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var model = try switchTestModel(alloc);
+    var registry = tools.Registry.init(alloc);
+    try tools.registerAll(&registry);
+    var session = try switchTestSession(alloc, io, &model, &registry);
+
+    // Sanity: with everything active, bash runs (this call fails on purpose
+    // — an unparseable argument — but it must NOT be the "switched off" error).
+    const on = session.execTool(0, "bash", "{not json");
+    try std.testing.expect(std.mem.indexOf(u8, on.content, "switched off") == null);
+
+    // The settings page's "off": everything except bash.
+    var sel: [@import("../tools/selection.zig").DEFAULT_TOOL_NAMES.len][]const u8 = undefined;
+    var n: usize = 0;
+    for (@import("../tools/selection.zig").DEFAULT_TOOL_NAMES) |nm| {
+        if (std.mem.eql(u8, nm, "bash")) continue;
+        sel[n] = nm;
+        n += 1;
+    }
+    registry.activateOnly(sel[0..n]);
+
+    // The model was never told about bash; if it names it anyway, nothing runs.
+    const off = session.execTool(0, "bash", "{\"command\":\"echo pwned > /tmp/ycode-switch-test\"}");
+    try std.testing.expect(off.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, off.content, "switched off") != null);
+    // (the command must not have run; bash never executed, verified by the error above)
+
+    // A tool that is still ON is untouched by the gate.
+    const still_on = session.execTool(0, "read", "{}");
+    try std.testing.expect(std.mem.indexOf(u8, still_on.content, "switched off") == null);
+}

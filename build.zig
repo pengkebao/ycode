@@ -269,6 +269,15 @@ pub fn build(b: *std.Build) void {
     const test_prompt_step = b.step("test:prompt", "Run the system prompt tests");
     test_prompt_step.dependOn(&b.addRunArtifact(prompt_tests).step);
 
+    // tool on/off switch: a switched-off tool is gone from the API tools
+    // array (the model is never told about it).
+    const tool_switch_tests = b.addTest(.{
+        .name = "tool-switch",
+        .root_module = b.createModule(.{ .root_source_file = b.path("test_tool_switch.zig"), .target = target }),
+    });
+    const test_tool_switch_step = b.step("test:tool-switch", "Run the tool on/off switch tests");
+    test_tool_switch_step.dependOn(&b.addRunArtifact(tool_switch_tests).step);
+
     // memory: MEMORY.md/scratchpad/daily + context block.
     const memory_tests = b.addTest(.{
         .name = "memory",

@@ -49,6 +49,7 @@ const trust = @import("trust.zig");
 const gui_server = @import("../gui/server.zig");
 const command_tools = @import("../tools/command_tools.zig");
 const selection = @import("../tools/selection.zig");
+const tool_registry = @import("../tools/registry.zig");
 const subagents = @import("subagents.zig");
 const subagent_tool = @import("../tools/subagent.zig");
 
@@ -2781,6 +2782,13 @@ fn jsonSkill(o: *std.array_list.Managed(u8), sk: skills.Skill) !void {
                 self.fail(job.id, "set_setting", "failed to write settings") catch {};
                 return;
             };
+        } else if (reparsed.value == .null) {
+            // null = "back to the default": REMOVE the key. Writing a JSON
+            // null would be parsed by config.load as "absent" for most fields
+            // (fine) but defaultTools only handles .array and so kept its
+            // previous value — the settings page's "all switches back to
+            // default" (defaultTools: null) then changed nothing live.
+            _ = root.object.orderedRemove(key);
         } else {
             root.object.put(arena, key, reparsed.value) catch {
                 self.fail(job.id, "set_setting", "failed to write settings") catch {};
@@ -2888,21 +2896,33 @@ fn jsonSkill(o: *std.array_list.Managed(u8), sk: skills.Skill) !void {
     /// flip the live registry's active flags (main.zig's startup selection
     /// semantics), then re-render the <tools> system section.
     fn applyDefaultTools(self: *Rpc) void {
-        if (self.cfg.default_tools) |entries| {
-            const resolved = selection.resolveDefaultTools(self.alloc, entries) catch return;
-            defer self.alloc.free(resolved);
-            self.session.registry.activateOnly(resolved);
+        applyDefaultToolsTo(self.session.registry, self.cfg.default_tools, self.alloc);
+        self.patchModelSection();
+    }
+
+    /// Flip the registry's active flags to the resolved `default_tools`
+    /// (null = built-in default set), then re-activate the tools the
+    /// defaultTools switches do NOT govern. Free function so the contract is
+    /// testable without a Rpc.
+    fn applyDefaultToolsTo(registry: *tool_registry.Registry, default_tools: ?[]const []const u8, alloc: std.mem.Allocator) void {
+        if (default_tools) |entries| {
+            const resolved = selection.resolveDefaultTools(alloc, entries) catch return;
+            defer alloc.free(resolved);
+            registry.activateOnly(resolved);
         } else {
             // null = back to the built-in default set.
-            self.session.registry.activateOnly(&selection.DEFAULT_TOOL_NAMES);
+            registry.activateOnly(&selection.DEFAULT_TOOL_NAMES);
         }
         // activateOnly deactivates EVERYTHING not in the list — that would
-        // include MCP tools, which main.zig registers AFTER the startup
-        // selection and leaves active. Restore them.
-        for (self.session.registry.tools.items) |*t| {
+        // include MCP tools and commandTools, which main.zig registers AFTER
+        // the startup selection and leaves active. Neither is governed by the
+        // defaultTools switches (their rows are managed on the same page but
+        // saved separately), so flipping one built-in switch must not
+        // silently kill them: restore both.
+        for (registry.tools.items) |*t| {
             if (mcp.isMcpToolName(t.name)) t.active = true;
+            if (t.execute == command_tools.execute) t.active = true;
         }
-        self.patchModelSection();
     }
 
     fn reRegisterCommandTools(self: *Rpc) void {
@@ -4868,3 +4888,34 @@ fn readAgentFile(alloc: std.mem.Allocator, io: std.Io, base_dir: []const u8, nam
         self.okData(job.id, "get_commands", o.items) catch {};
     }
 };
+
+test "applyDefaultToolsTo: flipping a built-in switch leaves MCP and command tools active" {
+    const alloc = std.testing.allocator;
+    var registry = tool_registry.Registry.init(alloc);
+    defer registry.deinit();
+    try tool_registry.registerAll(&registry);
+    // A command tool and an MCP tool, as main.zig / reRegisterCommandTools
+    // register them (active by default, outside the defaultTools switches).
+    try registry.register(.{ .name = "deploy", .description = "d", .parameters_json = "{}", .execute = command_tools.execute, .exposure = "direct", .active = true });
+    try registry.register(.{ .name = "mcp__srv__tool", .description = "d", .parameters_json = "{}", .execute = command_tools.execute, .exposure = "direct", .active = true });
+
+    // "bash off" — the default set minus bash.
+    var sel: [selection.DEFAULT_TOOL_NAMES.len][]const u8 = undefined;
+    var n: usize = 0;
+    for (selection.DEFAULT_TOOL_NAMES) |nm| {
+        if (std.mem.eql(u8, nm, "bash")) continue;
+        sel[n] = nm;
+        n += 1;
+    }
+    Rpc.applyDefaultToolsTo(&registry, sel[0..n], alloc);
+    try std.testing.expect(registry.find("bash").?.active == false);
+    try std.testing.expect(registry.find("read").?.active);
+    // Before the fix these two were silently switched off by the same flip.
+    try std.testing.expect(registry.find("deploy").?.active);
+    try std.testing.expect(registry.find("mcp__srv__tool").?.active);
+
+    // null = back to the built-in default set: bash is on again.
+    Rpc.applyDefaultToolsTo(&registry, null, alloc);
+    try std.testing.expect(registry.find("bash").?.active);
+    try std.testing.expect(registry.find("deploy").?.active);
+}

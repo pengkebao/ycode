@@ -904,7 +904,14 @@ pub const Config = struct {
         if (root.get("defaultTools")) |tv| {
             const arr = switch (tv) {
                 .array => |a| a,
-                else => return,
+                // Explicit null (or a non-array) means "unset": a reload must
+                // not keep a previously configured list when the file no
+                // longer has one.
+                else => {
+                    if (self.default_tools) |old| freeDefaultTools(alloc, old);
+                    self.default_tools = null;
+                    return;
+                },
             };
             if (self.default_tools) |old| freeDefaultTools(alloc, old);
             const names = alloc.alloc([]const u8, arr.items.len) catch return;
@@ -1248,6 +1255,12 @@ pub const Config = struct {
     ) !void {
         var buf: [1 << 20]u8 = undefined;
 
+        // Reset the stores that a MISSING key must also clear. A reload
+        // re-reads the file and applies what is there; a key that was
+        // removed (the settings page writes null = "back to default") would
+        // otherwise never be visited and the old value would survive.
+        if (self.default_tools) |old_dt| freeDefaultTools(alloc, old_dt);
+        self.default_tools = null;
         // Reset the three append-merged stores.
         self.permission.deinit(alloc);
         self.permission = permissions.Config.init(alloc);
