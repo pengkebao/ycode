@@ -141,6 +141,38 @@ pub fn discover(
     return defs.toOwnedSlice() catch &.{};
 }
 
+/// Split discovery for the web settings page: user-level and project-level
+/// lists stay SEPARATE (no shadow-merge), so the page can render 全局/项目
+/// sections and badge project entries that shadow a same-name global one —
+/// the same pattern as mcp.loadSplit. `discover` (merged) stays the runtime
+/// path; this is read-only for the editor.
+pub const SplitDefs = struct {
+    user: []AgentDef = &.{},
+    project: []AgentDef = &.{},
+};
+
+pub fn discoverSplit(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    agent_dir: []const u8,
+    cwd: []const u8,
+) SplitDefs {
+    var ul = std.array_list.Managed(AgentDef).init(alloc);
+    defer ul.deinit();
+    var pl = std.array_list.Managed(AgentDef).init(alloc);
+    defer pl.deinit();
+    addDir(alloc, io, &ul, agent_dir, "agents");
+    if (cwd.len > 0) addDir(alloc, io, &pl, cwd, ".ycode/agents");
+    // Owned slices (freeDefs frees them); zero-length keeps a freeable ptr.
+    // toOwnedSlice returns []const T (the list is const), so cast away the
+    // const here — the slice is owned by the caller either way.
+    const user = ul.toOwnedSlice() catch &.{};
+    const project = pl.toOwnedSlice() catch &.{};
+    const user_slice: []AgentDef = @constCast(if (user.len > 0) user else alloc.alloc(AgentDef, 0) catch &.{});
+    const project_slice: []AgentDef = @constCast(if (project.len > 0) project else alloc.alloc(AgentDef, 0) catch &.{});
+    return .{ .user = user_slice, .project = project_slice };
+}
+
 fn addDir(alloc: std.mem.Allocator, io: std.Io, defs: *std.array_list.Managed(AgentDef), base: []const u8, sub: []const u8) void {
     const dir_path = std.fmt.allocPrint(alloc, "{s}/{s}", .{ base, sub }) catch return;
     defer alloc.free(dir_path);

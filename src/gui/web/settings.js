@@ -17,6 +17,7 @@ const SECTIONS = [
   { group: 'Agent 能力', id: 'tools', title: '工具', kw: 'tools 工具 defaulttools 权限 permission 命令', render: renderTools },
   { group: 'Agent 能力', id: 'mcp', title: 'MCP 服务器', kw: 'mcp server 服务器 工具', render: renderMcp },
   { group: 'Agent 能力', id: 'skills', title: '技能', kw: 'skills 技能 插件', render: renderSkills },
+  { group: 'Agent 能力', id: 'subagents', title: '子代理', kw: 'subagent 子代理 代理 agent 委派 审查', render: renderSubagents },
   { group: '项目', id: 'project', title: '项目设置', kw: 'project 项目 当前 覆盖', render: renderProject },
   { group: '其他', id: 'about', title: '关于', kw: 'about 版本 version 信息', render: renderAbout },
 ];
@@ -1494,6 +1495,201 @@ function paintMcpForm(box, s, scope, api2, onDone) {
     const ex = expInp.value.trim();
     if (ex) server.exposure = ex;
     const r = await api2.rpc('set_mcp', { action: 'add', name: s.name, scope, server, cwd: targetProjectCwd() });
+    if (!r.success) { api2.toast(r.error || '保存失败', true); return; }
+    api2.toast('已保存', false);
+    onDone();
+    await refreshSettings(api2);
+  });
+}
+
+function renderSubagents(d, el, api2) {
+  const users = d.agentUser || [];
+  const projs = d.agentProject || [];
+  const userNames = new Set(users.map((s) => s.name));
+
+  const section = (title, list, scope) => {
+    if (!list.length) return;
+    const h = document.createElement('h3');
+    h.className = 'sub-h';
+    h.textContent = title + '（' + list.length + '）';
+    el.appendChild(h);
+    for (const s of list) {
+      const card = document.createElement('div');
+      card.className = 'prov-card mcp-card';
+      const head = document.createElement('div');
+      head.className = 'prov-head';
+      const nm = document.createElement('span');
+      nm.className = 'prov-name';
+      nm.textContent = s.name;
+      head.appendChild(nm);
+      if (scope === 'project' && userNames.has(s.name)) {
+        const ov = document.createElement('span');
+        ov.className = 'prov-ovr';
+        ov.textContent = '覆盖全局';
+        ov.title = '存在同名全局代理，运行时以本条（项目）为准';
+        head.appendChild(ov);
+      }
+      const srcTag = document.createElement('span');
+      srcTag.className = 'prov-src';
+      srcTag.textContent = scope === 'project' ? '项目' : '全局';
+      const del = document.createElement('button');
+      del.className = 'btn ghost icon mcp-del';
+      del.textContent = '✕';
+      del.title = '删除';
+      del.addEventListener('click', async () => {
+        if (!confirm('删除子代理 ' + s.name + '（' + (scope === 'project' ? '项目' : '全局') + '）？')) return;
+        const r = await api2.rpc('set_agent', { action: 'remove', name: s.name, scope, cwd: targetProjectCwd() });
+        if (!r.success) { api2.toast(r.error || '删除失败', true); return; }
+        api2.toast('已删除', false);
+        await refreshSettings(api2);
+      });
+      head.append(srcTag, del);
+      card.appendChild(head);
+      if (s.description) {
+        const ds = document.createElement('div');
+        ds.className = 'prov-meta';
+        ds.textContent = s.description;
+        card.appendChild(ds);
+      }
+      // tool / model / thinking meta line
+      const metaBits = [];
+      if (s.tools && s.tools.length) metaBits.push('工具: ' + s.tools.join(', '));
+      if (s.model) metaBits.push('模型: ' + s.model);
+      if (s.thinking) metaBits.push('思考: ' + s.thinking);
+      if (metaBits.length) {
+        const mt = document.createElement('div');
+        mt.className = 'prov-meta';
+        mt.textContent = metaBits.join(' · ');
+        card.appendChild(mt);
+      }
+      // Click the card → inline edit form (add with the same name IS an
+      // update: the file is replaced in place).
+      const edit = document.createElement('button');
+      edit.className = 'btn ghost icon mcp-edit';
+      edit.title = '编辑';
+      edit.innerHTML = '<svg class="mcp-gear" viewBox="0 0 24 24" fill="currentColor"><path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.49.49 0 0 0-.48-.41h-3.84a.49.49 0 0 0-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 9.37c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z"/></svg>';
+      edit.addEventListener('click', () => {
+        const box = document.createElement('div');
+        box.className = 'mcp-edit-box';
+        card.appendChild(box);
+        paintAgentForm(box, s, scope, api2, () => { edit.style.display = 'none'; box.remove(); });
+      });
+      card.appendChild(edit);
+      el.appendChild(card);
+    }
+  };
+  section('全局代理（~/.ycode/agents/）', users, 'global');
+  section('项目代理（.ycode/agents/）', projs, 'project');
+  if (!users.length && !projs.length) {
+    el.appendChild(elMsg('还没有子代理定义。把带 frontmatter 的 .md 放进 ~/.ycode/agents/ 或 <项目>/.ycode/agents/，或在下方添加。'));
+  }
+
+  // ---- add form ------------------------------------------------------
+  const h = document.createElement('h3');
+  h.className = 'sub-h';
+  h.textContent = '添加子代理';
+  el.appendChild(h);
+  const form = document.createElement('div');
+  form.className = 'mcp-add';
+  const f = (label, ph) => {
+    const inp = document.createElement('input');
+    inp.className = 'sfield text';
+    inp.placeholder = ph || '';
+    const r = row(form, label, null);
+    r.querySelector('.srow-control').appendChild(inp);
+    return inp;
+  };
+  // scope: global / project
+  const scopeRow = row(form, '作用域', null);
+  const scopeSel = document.createElement('select');
+  scopeSel.className = 'sfield text';
+  for (const [v, t] of [['global', '全局（~/.ycode/agents/）'], ['project', '项目（.ycode/agents/）']]) {
+    const op = document.createElement('option');
+    op.value = v; op.textContent = t;
+    scopeSel.appendChild(op);
+  }
+  scopeRow.querySelector('.srow-control').appendChild(scopeSel);
+  const nInp = f('名称', 'agent name（如 reviewer）');
+  const dInp = f('描述', '一句话描述（模型据此选择代理）');
+  const tInp = f('工具', '逗号分隔，留空=默认工具集，如 read, grep, find, ls');
+  const mInp = f('模型', '模型 id（可选，覆盖会话模型）');
+  const thInp = f('思考', 'off / low / medium / high / max（可选）');
+  // system prompt: textarea
+  const pRow = row(form, '系统提示词', null);
+  const pTa = document.createElement('textarea');
+  pTa.className = 'sfield text';
+  pTa.rows = 5;
+  pTa.placeholder = '子代理的系统提示词（正文）…';
+  pRow.querySelector('.srow-control').appendChild(pTa);
+  const addBtn = document.createElement('button');
+  addBtn.className = 'btn primary';
+  addBtn.textContent = '添加';
+  addBtn.addEventListener('click', async () => {
+    const name = nInp.value.trim();
+    if (!name) { api2.toast('名称必填', true); return; }
+    const payload = agentPayload(name, scopeSel.value, dInp.value, tInp.value, mInp.value, thInp.value, pTa.value);
+    const r = await api2.rpc('set_agent', { action: 'add', ...payload, cwd: targetProjectCwd() });
+    if (!r.success) { api2.toast(r.error || '添加失败', true); return; }
+    api2.toast('已添加（' + (scopeSel.value === 'project' ? '项目' : '全局') + '）', false);
+    await refreshSettings(api2);
+  });
+  form.appendChild(addBtn);
+  el.appendChild(form);
+}
+
+// Build the set_agent payload from form fields (shared by add + edit).
+function agentPayload(name, scope, description, tools, model, thinking, prompt) {
+  const out = { name, scope };
+  if (description && description.trim()) out.description = description.trim();
+  if (tools && tools.trim()) {
+    out.tools = tools.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean);
+  }
+  if (model && model.trim()) out.model = model.trim();
+  if (thinking && thinking.trim()) out.thinking = thinking.trim();
+  if (prompt && prompt.trim()) out.prompt = prompt;
+  return out;
+}
+
+// Inline edit form inside a subagent card. Saves via set_agent add
+// (same name = replace-in-place).
+function paintAgentForm(box, s, scope, api2, onDone) {
+  const f = (label, ph, val) => {
+    const r = row(box, label, null);
+    const inp = document.createElement('input');
+    inp.className = 'sfield text';
+    inp.placeholder = ph || '';
+    inp.value = val || '';
+    r.querySelector('.srow-control').appendChild(inp);
+    return inp;
+  };
+  const nameEl = document.createElement('div');
+  nameEl.className = 'prov-meta';
+  nameEl.textContent = s.name;
+  box.appendChild(nameEl);
+  const dInp = f('描述', '一句话描述', s.description || '');
+  const tInp = f('工具', '逗号分隔', (s.tools || []).join(', '));
+  const mInp = f('模型', '模型 id（可选）', s.model || '');
+  const thInp = f('思考', 'off / low / medium / high / max（可选）', s.thinking || '');
+  const pRow = row(box, '系统提示词', null);
+  const pTa = document.createElement('textarea');
+  pTa.className = 'sfield text';
+  pTa.rows = 6;
+  pTa.value = s.prompt || '';
+  pRow.querySelector('.srow-control').appendChild(pTa);
+  const btns = document.createElement('div');
+  btns.className = 'prov-actions';
+  const save = document.createElement('button');
+  save.className = 'btn primary';
+  save.textContent = '保存';
+  const cancel = document.createElement('button');
+  cancel.className = 'btn ghost';
+  cancel.textContent = '取消';
+  btns.append(save, cancel);
+  box.appendChild(btns);
+  cancel.addEventListener('click', onDone);
+  save.addEventListener('click', async () => {
+    const payload = agentPayload(s.name, scope, dInp.value, tInp.value, mInp.value, thInp.value, pTa.value);
+    const r = await api2.rpc('set_agent', { action: 'add', ...payload, cwd: targetProjectCwd() });
     if (!r.success) { api2.toast(r.error || '保存失败', true); return; }
     api2.toast('已保存', false);
     onDone();

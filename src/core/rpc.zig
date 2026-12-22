@@ -49,6 +49,8 @@ const trust = @import("trust.zig");
 const gui_server = @import("../gui/server.zig");
 const command_tools = @import("../tools/command_tools.zig");
 const selection = @import("../tools/selection.zig");
+const subagents = @import("subagents.zig");
+const subagent_tool = @import("../tools/subagent.zig");
 
 /// Commands that only READ session/context state. They bypass the job
 /// queue so they answer immediately while a prompt is mid-turn (a page
@@ -1146,7 +1148,7 @@ pub const Rpc = struct {
             const ser = std.json.Stringify.valueAlloc(self.alloc, v.value, .{ .whitespace = .minified }) catch null;
             if (ser) |st| job.json_value = st;
         }
-        if (std.mem.eql(u8, type_raw, "set_provider") or std.mem.eql(u8, type_raw, "set_mcp") or std.mem.eql(u8, type_raw, "set_memory")) {
+        if (std.mem.eql(u8, type_raw, "set_provider") or std.mem.eql(u8, type_raw, "set_mcp") or std.mem.eql(u8, type_raw, "set_memory") or std.mem.eql(u8, type_raw, "set_agent")) {
             const ser = std.json.Stringify.valueAlloc(self.alloc, v.value, .{ .whitespace = .minified }) catch null;
             if (ser) |st| job.json_value = st;
         }
@@ -1266,7 +1268,7 @@ pub const Rpc = struct {
         list_sessions, list_projects,
         get_commands, takeover_session, delete_session, get_changes, revert_file, search_files,
         peek_messages, list_themes, set_theme, get_settings, set_setting,
-        set_provider, set_mcp, set_memory, fetch_models, catalog_json, unknown,
+        set_provider, set_mcp, set_memory, set_agent, fetch_models, catalog_json, unknown,
     } {
         return if (std.mem.eql(u8, t, "prompt")) .prompt
         else if (std.mem.eql(u8, t, "steer")) .steer
@@ -1313,6 +1315,7 @@ pub const Rpc = struct {
         else if (std.mem.eql(u8, t, "set_provider")) .set_provider
         else if (std.mem.eql(u8, t, "set_mcp")) .set_mcp
         else if (std.mem.eql(u8, t, "set_memory")) .set_memory
+        else if (std.mem.eql(u8, t, "set_agent")) .set_agent
         else if (std.mem.eql(u8, t, "fetch_models")) .fetch_models
         else if (std.mem.eql(u8, t, "catalog_json")) .catalog_json
         else .unknown;
@@ -1582,6 +1585,11 @@ pub const Rpc = struct {
             .set_mcp => {
 
                 self.cmdSetMcp(job) catch |err| self.fail(job.id, "set_mcp", @errorName(err)) catch {};
+
+            },
+            .set_agent => {
+
+                self.cmdSetAgent(job) catch |err| self.fail(job.id, "set_agent", @errorName(err)) catch {};
 
             },
             .set_memory => {
@@ -2541,6 +2549,26 @@ pub const Rpc = struct {
         }
         try o.append(']');
 
+        // ---- subagent definitions (split: user / project, no shadow-merge;
+        // the page badges project entries that shadow a same-name global one,
+        // same pattern as mcpUser/mcpProject) -------------------------------
+        const agent_split = subagents.discoverSplit(self.alloc, self.io, self.cfg.base_dir, target_cwd);
+        defer {
+            subagents.freeDefs(self.alloc, agent_split.user);
+            subagents.freeDefs(self.alloc, agent_split.project);
+        }
+        try o.appendSlice(",\"agentUser\":[");
+        for (agent_split.user, 0..) |a, i| {
+            if (i > 0) try o.append(',');
+            jsonAgent(&o, a, "user") catch {};
+        }
+        try o.appendSlice("],\"agentProject\":[");
+        for (agent_split.project, 0..) |a, i| {
+            if (i > 0) try o.append(',');
+            jsonAgent(&o, a, "project") catch {};
+        }
+        try o.append(']');
+
         try o.append('}');
         self.okData(job.id, "get_settings", o.items) catch {};
         // Restore the boot project's overlay (see the swap above).
@@ -2646,6 +2674,30 @@ fn jsonSkill(o: *std.array_list.Managed(u8), sk: skills.Skill) !void {
         try escape(o, sk.description);
         try o.appendSlice(",\"path\":");
         try escape(o, sk.file_path);
+        try o.append('}');
+    }
+
+    /// One subagent definition as JSON: name/description/tools/model/
+    /// thinking/prompt + the source scope ("user" | "project"). The page
+    /// edits it back via set_agent (name identifies the file).
+    fn jsonAgent(o: *std.array_list.Managed(u8), d: subagents.AgentDef, scope: []const u8) !void {
+        try o.append('{');
+        try o.appendSlice("\"name\":");
+        try escape(o, d.name);
+        try o.appendSlice(",\"description\":");
+        try escape(o, d.description);
+        try o.appendSlice(",\"tools\":[");
+        for (d.tools, 0..) |t, i| {
+            if (i > 0) try o.append(',');
+            try escape(o, t);
+        }
+        try o.appendSlice("],\"model\":");
+        if (d.model) |m| try escape(o, m) else try o.appendSlice("null");
+        try o.appendSlice(",\"thinking\":");
+        if (d.thinking) |t| try escape(o, @tagName(t)) else try o.appendSlice("null");
+        try o.appendSlice(",\"prompt\":");
+        try escape(o, d.prompt);
+        try o.print(",\"scope\":\"{s}\"", .{scope});
         try o.append('}');
     }
 
@@ -3334,6 +3386,121 @@ fn jsonSkill(o: *std.array_list.Managed(u8), sk: skills.Skill) !void {
             }
         }
         self.ok(job.id, "set_mcp") catch {};
+    }
+
+    /// Web subagent editor: add / remove / update agent definitions — the
+    /// SAME <agents>/<name>.md files subagents.discover reads, so a web edit
+    /// is immediately visible to the TUI and vice versa. Payload
+    /// (job.json_value): {"action":"add|remove","name":…,
+    /// "scope":"global|project","description":…,"tools":[…],
+    /// "model":…|null,"thinking":…|null,"prompt":…}. add/update serializes
+    /// frontmatter + body; remove deletes the file. After a write, re-discover
+    /// and re-install so the live subagent tool sees the new list (the model's
+    /// tool description lists the available agents).
+    fn cmdSetAgent(self: *Rpc, job: *const Job) !void {
+        const payload = job.json_value orelse return self.fail(job.id, "set_agent", "missing payload");
+        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const parsed = std.json.parseFromSlice(std.json.Value, arena, payload, .{}) catch return self.fail(job.id, "set_agent", "payload is not valid JSON");
+        const root = switch (parsed.value) {
+            .object => |o| o,
+            else => return self.fail(job.id, "set_agent", "payload must be an object"),
+        };
+        const action_s = switch (root.get("action") orelse return self.fail(job.id, "set_agent", "missing action")) {
+            .string => |s| s,
+            else => return self.fail(job.id, "set_agent", "action must be a string"),
+        };
+        const name_s = switch (root.get("name") orelse return self.fail(job.id, "set_agent", "missing name")) {
+            .string => |s| s,
+            else => return self.fail(job.id, "set_agent", "name must be a string"),
+        };
+        // Scope: "project" writes <cwd>/.ycode/agents/<name>.md; anything
+        // else (default "global") writes <base_dir>/agents/<name>.md.
+        const project = blk: {
+            if (root.get("scope")) |s| {
+                if (s == .string and std.mem.eql(u8, s.string, "project")) break :blk true;
+            }
+            break :blk false;
+        };
+        const target_cwd = job.cwd orelse self.cwd_abs;
+        const dir = if (project)
+            std.fmt.allocPrint(self.alloc, "{s}/.ycode/agents", .{target_cwd}) catch return
+        else
+            std.fmt.allocPrint(self.alloc, "{s}/agents", .{self.cfg.base_dir}) catch return;
+        defer self.alloc.free(dir);
+        const path = std.fmt.allocPrint(self.alloc, "{s}/{s}.md", .{ dir, name_s }) catch return;
+        defer self.alloc.free(path);
+
+        if (std.mem.eql(u8, action_s, "remove")) {
+            std.Io.Dir.cwd().deleteFile(self.io, path) catch |err| switch (err) {
+                error.FileNotFound => {}, // idempotent
+                else => return self.fail(job.id, "set_agent", @errorName(err)),
+            };
+        } else if (std.mem.eql(u8, action_s, "add") or std.mem.eql(u8, action_s, "update")) {
+            // Build the frontmatter: only non-default / non-empty fields.
+            var fm = std.array_list.Managed(u8).init(arena);
+            try fm.appendSlice("---\n");
+            try fm.appendSlice("name: ");
+            try fm.appendSlice(name_s);
+            try fm.append('\n');
+            if (root.get("description")) |v| {
+                if (v == .string and v.string.len > 0) {
+                    try fm.appendSlice("description: ");
+                    try fm.appendSlice(v.string);
+                    try fm.append('\n');
+                }
+            }
+            if (root.get("tools")) |v| {
+                if (v == .array and v.array.items.len > 0) {
+                    try fm.appendSlice("tools: ");
+                    for (v.array.items, 0..) |t, i| {
+                        if (i > 0) try fm.appendSlice(", ");
+                        if (t == .string) try fm.appendSlice(t.string);
+                    }
+                    try fm.append('\n');
+                }
+            }
+            if (root.get("model")) |v| {
+                if (v == .string and v.string.len > 0) {
+                    try fm.appendSlice("model: ");
+                    try fm.appendSlice(v.string);
+                    try fm.append('\n');
+                }
+            }
+            if (root.get("thinking")) |v| {
+                if (v == .string and v.string.len > 0) {
+                    try fm.appendSlice("thinking: ");
+                    try fm.appendSlice(v.string);
+                    try fm.append('\n');
+                }
+            }
+            try fm.appendSlice("---\n\n");
+            const prompt_s: []const u8 = if (root.get("prompt")) |v| (if (v == .string) v.string else "") else "";
+            const body = try std.fmt.allocPrint(arena, "{s}{s}", .{ fm.items, prompt_s });
+            // mkdir -p the agents dir (createDirectory is idempotent-ish;
+            // FileAlreadyExists is fine).
+            std.Io.Dir.cwd().createDirPath(self.io, dir) catch |err| switch (err) {
+                error.PathAlreadyExists => {},
+                else => return self.fail(job.id, "set_agent", @errorName(err)),
+            };
+            std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = path, .data = body }) catch |err| {
+                // writeFile wants a path relative to the cwd OR an absolute
+                // one — fall back to createFile for absolute paths.
+                var f = std.Io.Dir.cwd().createFile(self.io, path, .{}) catch return self.fail(job.id, "set_agent", @errorName(err));
+                defer f.close(self.io);
+                f.writeStreamingAll(self.io, body) catch return self.fail(job.id, "set_agent", "write failed");
+            };
+        } else {
+            return self.fail(job.id, "set_agent", "action must be add|remove");
+        }
+
+        // Re-discover + re-install so the live subagent tool's agent list
+        // (and its schema description) reflects the new definition set.
+        const defs = subagents.discover(self.alloc, self.io, self.cfg.base_dir, target_cwd);
+        subagent_tool.install(self.session, defs, self.cfg);
+
+        self.ok(job.id, "set_agent") catch {};
     }
 
     /// Web memory editor (batch 3): write / forget / done on MEMORY.md,

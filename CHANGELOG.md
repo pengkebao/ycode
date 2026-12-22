@@ -3,6 +3,12 @@
 所有显著变更都会记录在本文件。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 新增
+
+- **Web 设置页「子代理」section**：subagent 定义（`~/.ycode/agents/*.md` 全局 + `<项目>/.ycode/agents/*.md` 项目）之前只能手改文件，现在有完整管理界面——全局/项目两段列表（`discoverSplit` 拆分，项目同名条目带「覆盖全局」徽标）、卡片展示名称/描述/工具/模型/思考等级、齿轮行内编辑（frontmatter 全字段 + 系统提示词 textarea）、删除、添加表单（作用域全局/项目）。新增 `set_agent` RPC（add/update/remove，序列化 frontmatter + 正文写盘，写后重新 discover + `subagent_tool.install` 热生效——模型的工具描述里 agent 名单即时更新）。`get_settings` 返回 `agentUser`/`agentProject`。
+
 ## [0.5.0] - 2026-12-21
 
 ### 新增
