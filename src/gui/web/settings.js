@@ -440,19 +440,19 @@ function renderGeneral(d, el, api2) {
     const ok = await api2.saveSetting('webSearch', { enabled: v, provider: s.webSearchProvider || 'auto' }, 'global');
     if (ok) data.settings.webSearchEnabled = v;
   });
+  // Key'd engines only: auto + free engines (bing/360) hide the key row —
+  // auto falls back to the free engines anyway, and bing/so need no key.
   const wsProviders = [
-    ['auto', 'auto（tavily → brave → bocha → bing → 360 依次尝试）'],
-    ['tavily', 'tavily'],
-    ['brave', 'brave'],
-    ['bocha', 'bocha'],
-    ['bing', 'bing（免费，cn.bing.com）'],
-    ['so', '360 搜索（免费，so.com）'],
+    ['auto', 'auto（tavily → brave → bocha → bing → 360 依次尝试）', false],
+    ['tavily', 'tavily', true],
+    ['brave', 'brave', true],
+    ['bocha', 'bocha', true],
+    ['bing', 'bing（免费，cn.bing.com）', false],
+    ['so', '360 搜索（免费，so.com）', false],
   ];
   const wsSel = document.createElement('select');
   wsSel.className = 'select sfield';
   wsSel.innerHTML = wsProviders.map(([v, l]) => `<option value="${v}"${(s.webSearchProvider || 'auto') === v ? ' selected' : ''}>${l}</option>`).join('');
-  wsSel.addEventListener('change', () => api2.saveSetting('webSearch', { provider: wsSel.value }, 'global'));
-  row(el, '搜索引擎', wsSel, 'auto = 按顺序尝试已配置密钥的引擎');
   const wsKey = document.createElement('input');
   wsKey.className = 'select sfield';
   wsKey.type = 'text';
@@ -463,7 +463,17 @@ function renderGeneral(d, el, api2) {
     if (!v || v === s.webSearchApiKey) return; // placeholder/unchanged: keep
     api2.saveSetting('webSearch', { apiKey: v === '__CLEAR__' ? '' : v }, 'global');
   });
-  row(el, '搜索 API Key', wsKey, '与所选引擎对应；留空 = 保留已存密钥');
+  const wsKeyRow = row(el, '搜索 API Key', wsKey, '与所选引擎对应；留空 = 保留已存密钥');
+  const syncKeyRow = () => {
+    const need = wsProviders.find(([v]) => v === wsSel.value)[2];
+    wsKeyRow.style.display = need ? '' : 'none';
+  };
+  wsSel.addEventListener('change', async () => {
+    await api2.saveSetting('webSearch', { provider: wsSel.value }, 'global');
+    syncKeyRow();
+  });
+  syncKeyRow();
+  row(el, '搜索引擎', wsSel, 'auto = 按顺序尝试已配置密钥的引擎，免费引擎兜底');
   // Steering / follow-up mode.
   const sm = document.createElement('select');
   sm.className = 'select sfield';
