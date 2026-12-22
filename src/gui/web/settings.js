@@ -34,6 +34,9 @@ let themes = null;      // list_themes payload (appearance only)
 // Project switcher: null = follow the active session's project (the default);
 // a fixed cwd = the user pinned another project from the dropdown.
 let targetCwd = null;
+// The mobile ☰ toggle, built once in initSettings and kept detached; render()
+// re-inserts it at the top of the content after each wipe.
+let burgerEl = null;
 
 /// The project the settings page currently targets: the pinned cwd, else the
 /// active session's project, else the boot cwd (the backend default).
@@ -114,14 +117,17 @@ export function initSettings(opts) {
     el: document.getElementById('settings-page'),
   };
   document.getElementById('settings-btn').addEventListener('click', () => openSettings());
-  // Back row doubles as the mobile drawer toggle: the leading ☰ (CSS
-  // ::before) opens the nav; clicking elsewhere on the row still closes.
-  document.getElementById('settings-back').addEventListener('click', (e) => {
-    const r = e.currentTarget.getBoundingClientRect();
-    const onBurger = e.clientX - r.left < 34; // ☰ sits at the row's left edge
-    if (onBurger && window.innerWidth <= 900) { navOpen ? closeNav() : openNav(); return; }
-    closeSettings();
-  });
+  // Mobile drawer toggle: a real ☰ button, inserted at the TOP of the content
+  // (.settings-scroll) by render() — the nav drawer is off-canvas, so the
+  // toggle has to live on the content side to be tappable.
+  burgerEl = document.createElement('button');
+  burgerEl.id = 'settings-burger';
+  burgerEl.className = 'settings-burger';
+  burgerEl.textContent = '☰';
+  burgerEl.title = '设置菜单';
+  burgerEl.setAttribute('aria-label', '设置菜单');
+  burgerEl.addEventListener('click', () => { navOpen ? closeNav() : openNav(); });
+  document.getElementById('settings-back').addEventListener('click', () => closeSettings());
   // Backdrop tap closes the drawer (created lazily with the nav state).
   let bd = document.getElementById('settings-backdrop');
   if (!bd) {
@@ -290,6 +296,9 @@ function render() {
   renderMenu(); // menu is static data — paint it even before data arrives
   const content = document.getElementById('settings-content');
   content.textContent = '';
+  // ☰ toggle first (mobile only; CSS hides it ≥900px — the nav is always
+  // visible on desktop, so the button would be dead weight there).
+  if (burgerEl) content.appendChild(burgerEl);
   renderProjectSwitcher(content);
   if (!data) {
     const p = document.createElement('p');

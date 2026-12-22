@@ -1110,13 +1110,18 @@ textarea.sfield { resize: vertical; min-height: 44px; line-height: 1.5; }
     opacity: 0; pointer-events: none; transition: opacity .2s;
   }
   .settings-backdrop.show { opacity: 1; pointer-events: auto; }
-  /* ☰ affordance: the back button row becomes "[☰] ← 返回工作区". */
-  .settings-back { display: flex; align-items: center; gap: 8px; }
-  .settings-back::before {
-    content: "☰"; font-size: 15px; line-height: 1; color: var(--ink-muted);
-    cursor: pointer; padding: 2px 4px; margin: -2px -4px; border-radius: 6px;
+  /* ☰ affordance: a real <button> at the TOP of the content (JS inserts it
+     into .settings-scroll — the nav drawer is off-canvas, so the toggle has
+     to live on the content side). Bordered 38px square, unmistakable. */
+  .settings-burger {
+    position: sticky; top: 0; z-index: 5;
+    width: 38px; height: 38px; margin: 0 0 10px;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: var(--bg-side); border: 1px solid var(--line); border-radius: 8px;
+    color: var(--ink-muted); font-size: 17px; line-height: 1; cursor: pointer;
   }
-  .settings-back::before:hover { background: var(--bg-hover); }
+  .settings-burger:hover { background: var(--bg-hover); color: var(--ink); }
+  .settings-burger:active { background: var(--accent-dim); }
   /* Content: tighter padding, full-width fields, stacked rows. */
   .settings-scroll { padding: 16px 14px 48px; }
   .settings-head h1 { font-size: 19px; }
@@ -1146,6 +1151,10 @@ textarea.sfield { resize: vertical; min-height: 44px; line-height: 1.5; }
   .ct-card .ct-name, .ct-card .ct-cmd, .ct-card .ct-style, .ct-card .ct-timeout { grid-column: 1; }
   /* Theme grid: two-up minimum so cards stay tappable. */
   .theme-grid { grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); }
+}
+/* …and hidden on desktop, where the nav is always visible. */
+@media (min-width: 901px) {
+  .settings-burger { display: none !important; }
 }
 
 /* ---- settings: memory editor + about (batch 3) ---------------------------- */
