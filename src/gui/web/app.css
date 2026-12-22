@@ -1090,6 +1090,64 @@ textarea.sfield { resize: vertical; min-height: 44px; line-height: 1.5; }
   padding:2px 0; }
 .ct-line.off { color:var(--fg-3); }
 
+/* ---- settings: mobile (≤900px) ---------------------------------------------
+   The settings page is a 260px + 1fr grid — on a phone the nav eats a third
+   of the screen and every form field overflows. Mirror the workspace's
+   narrow-screen pattern: the nav becomes a drawer (☰ in the back row toggles
+   it, backdrop + section pick close it), and the content stacks. */
+@media (max-width: 900px) {
+  .settings { grid-template-columns: 1fr; }
+  .settings-nav {
+    position: fixed; left: 0; top: 0; bottom: 0; width: min(280px, 84vw); z-index: 910;
+    transform: translateX(-100%); transition: transform .2s;
+    box-shadow: var(--shadow-pop);
+  }
+  .settings-nav.open { transform: translateX(0); }
+  /* Backdrop: only meaningful while the drawer is open (the page itself is
+     already a fixed overlay, so this sits above the content, below the nav). */
+  .settings-backdrop {
+    position: fixed; inset: 0; z-index: 905; background: rgba(0, 0, 0, .35);
+    opacity: 0; pointer-events: none; transition: opacity .2s;
+  }
+  .settings-backdrop.show { opacity: 1; pointer-events: auto; }
+  /* ☰ affordance: the back button row becomes "[☰] ← 返回工作区". */
+  .settings-back { display: flex; align-items: center; gap: 8px; }
+  .settings-back::before {
+    content: "☰"; font-size: 15px; line-height: 1; color: var(--ink-muted);
+    cursor: pointer; padding: 2px 4px; margin: -2px -4px; border-radius: 6px;
+  }
+  .settings-back::before:hover { background: var(--bg-hover); }
+  /* Content: tighter padding, full-width fields, stacked rows. */
+  .settings-scroll { padding: 16px 14px 48px; }
+  .settings-head h1 { font-size: 19px; }
+  .settings-section { max-width: none; }
+  .proj-switch { flex-wrap: wrap; }
+  .proj-switch-sel { max-width: 100%; flex: 1; min-width: 0; }
+  /* .srow: label above control — a 360px viewport can't host both sides by
+     row (the control was squeezed to nothing next to long labels). */
+  .srow { flex-direction: column; align-items: stretch; gap: 6px; }
+  .srow-control { flex-wrap: wrap; }
+  .sfield { min-width: 0; max-width: none; width: 100%; flex: 1; }
+  .key-wrap { width: 100%; }
+  /* Model editor: the 6-column grid is unusable at phone width — each model
+     becomes a two-column card; the header row (column names) is dropped. */
+  .model-head { display: none; }
+  .model-row {
+    grid-template-columns: 1fr 1fr;
+    border: 1px solid var(--line); border-radius: 10px;
+    padding: 10px; margin-bottom: 8px; background: var(--bg-subtle);
+  }
+  .model-row .m-id, .model-row .m-name { grid-column: 1 / -1; }
+  .model-row .m-reason { justify-self: start; }
+  .model-row .m-rmv, .model-row button[title="删除模型"] { grid-column: 2; justify-self: end; }
+  /* Permission rules + command tools: same story, narrower columns. */
+  .perm-row { grid-template-columns: 1fr 80px 28px; }
+  .ct-card { grid-template-columns: 1fr; }
+  .ct-card .ct-name, .ct-card .ct-cmd, .ct-card .ct-style, .ct-card .ct-timeout { grid-column: 1; }
+  /* Theme grid: two-up minimum so cards stay tappable. */
+  .theme-grid { grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); }
+}
+
 /* ---- settings: memory editor + about (batch 3) ---------------------------- */
 .mem-list { display:flex; flex-direction:column; gap:6px; margin:6px 0; }
 .mem-item { display:flex; align-items:flex-start; gap:8px; padding:8px 10px;

@@ -51,10 +51,26 @@ export function settingsOnSessionChanged() {
 }
 
 // ---- open / close ------------------------------------------------------------
+// Mobile drawer state (nav). The nav is always in the DOM; on ≤900px it's a
+// fixed off-canvas drawer (CSS), toggled by the ☰ affordance on the back row.
+let navOpen = false;
+function openNav() {
+  navOpen = true;
+  document.querySelector('.settings-nav')?.classList.add('open');
+  document.getElementById('settings-backdrop')?.classList.add('show');
+}
+function closeNav() {
+  if (!navOpen) return;
+  navOpen = false;
+  document.querySelector('.settings-nav')?.classList.remove('open');
+  document.getElementById('settings-backdrop')?.classList.remove('show');
+}
+
 export function openSettings(section) {
   if (api) {
     api.el.hidden = false; // re-show the page (el is the settings container)
     open = true;
+    closeNav(); // a fresh visit always starts with the content, not the drawer
     activeId = section || activeId;
     history.replaceState(null, '', '#settings/' + activeId);
     // Paint immediately (menu + "loading"): the deep-link path can open the
@@ -98,7 +114,23 @@ export function initSettings(opts) {
     el: document.getElementById('settings-page'),
   };
   document.getElementById('settings-btn').addEventListener('click', () => openSettings());
-  document.getElementById('settings-back').addEventListener('click', () => closeSettings());
+  // Back row doubles as the mobile drawer toggle: the leading ☰ (CSS
+  // ::before) opens the nav; clicking elsewhere on the row still closes.
+  document.getElementById('settings-back').addEventListener('click', (e) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    const onBurger = e.clientX - r.left < 34; // ☰ sits at the row's left edge
+    if (onBurger && window.innerWidth <= 900) { navOpen ? closeNav() : openNav(); return; }
+    closeSettings();
+  });
+  // Backdrop tap closes the drawer (created lazily with the nav state).
+  let bd = document.getElementById('settings-backdrop');
+  if (!bd) {
+    bd = document.createElement('div');
+    bd.id = 'settings-backdrop';
+    bd.className = 'settings-backdrop';
+    document.getElementById('settings-page').appendChild(bd);
+    bd.addEventListener('click', closeNav);
+  }
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && open) { e.preventDefault(); closeSettings(); }
   });
@@ -180,7 +212,7 @@ function renderMenu() {
     b.dataset.section = s.id;
     b.dataset.kw = (s.title + ' ' + s.kw + ' ' + s.group).toLowerCase();
     b.textContent = s.title;
-    b.addEventListener('click', () => { activeId = s.id; render(); });
+    b.addEventListener('click', () => { activeId = s.id; render(); closeNav(); });
     menu.appendChild(b);
   }
   const foot = document.getElementById('settings-nav-foot');
