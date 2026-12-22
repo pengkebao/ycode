@@ -5,6 +5,10 @@
 
 ## [0.5.1] - 2026-12-22
 
+### 修复
+
+- **Windows `--update` 自我替换被 OS 锁死**：运行中的 exe 被内核锁住，`installBinary` 的「写 sibling → rename 覆盖」在目标就是运行中的自己时返回 sharing violation，报 `cannot replace …\ycode.exe — close running ycode sessions and retry`（在 ycode 里跑 `ycode --update` 自己锁自己）。现在检测自我替换时先把旧文件 rename 到 `ycode.exe.old`（Windows 允许 rename 已打开的 exe），新 exe 就位后尽力清理；失败时回滚不留半成品。POSIX 不受影响。
+
 ### 新增
 
 - **Web 设置页「子代理」section**：subagent 定义（`~/.ycode/agents/*.md` 全局 + `<项目>/.ycode/agents/*.md` 项目）之前只能手改文件，现在有完整管理界面——全局/项目两段列表（`discoverSplit` 拆分，项目同名条目带「覆盖全局」徽标）、卡片展示名称/描述/工具/模型/思考等级、齿轮行内编辑（frontmatter 全字段 + 系统提示词 textarea）、删除、添加表单（作用域全局/项目）。新增 `set_agent` RPC（add/update/remove，序列化 frontmatter + 正文写盘，写后重新 discover + `subagent_tool.install` 热生效——模型的工具描述里 agent 名单即时更新）。`get_settings` 返回 `agentUser`/`agentProject`。
