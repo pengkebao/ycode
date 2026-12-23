@@ -247,23 +247,41 @@ test "resolveProjectPath: trailing slash collapses" {
     try std.testing.expectEqualStrings("/tmp/y", p.?);
 }
 
-test "resolveProjectPath: ~ expands to HOME" {
+test "resolveProjectPath: ~ expands to HOME"
+{
     const alloc = std.testing.allocator;
-    // Build the sentinel-terminated block the way std does: a Map → block.
-    var map = std.process.Environ.Map.init(alloc);
-    defer map.deinit();
-    try map.put("HOME", "/home/tester");
-    const block = try map.createPosixBlock(alloc, .{ .zig_progress_fd = -1 });
-    defer block.deinit(alloc);
-    const env: std.process.Environ = .{ .block = block };
-    const rpc = try testRpcWithCfg(alloc, env);
-    defer freeTestCfg(alloc, rpc);
-    const p1 = rpc.resolveProjectPath("/base", "~");
-    defer alloc.free(p1.?);
-    try std.testing.expectEqualStrings("/home/tester", p1.?);
-    const p2 = rpc.resolveProjectPath("/base", "~/work/x");
-    defer alloc.free(p2.?);
-    try std.testing.expectEqualStrings("/home/tester/work/x", p2.?);
+    if (@import("builtin").os.tag == .windows) {
+        // Windows Environ.block is a GlobalBlock: .empty reads NOTHING,
+        // .global reads the REAL process environment (USERPROFILE).
+        const env: std.process.Environ = .{ .block = .global };
+        const rpc = try testRpcWithCfg(alloc, env);
+        defer freeTestCfg(alloc, rpc);
+        const prof = @import("src/platform.zig").envGet(env, "USERPROFILE") orelse return error.SkipZigTest;
+        const p1 = rpc.resolveProjectPath("C:\\base", "~");
+        defer alloc.free(p1.?);
+        try std.testing.expectEqualStrings(prof, p1.?);
+        const p2 = rpc.resolveProjectPath("C:\\base", "~" ++ "\\" ++ "work" ++ "\\" ++ "x");
+        defer alloc.free(p2.?);
+        const want2 = try std.fmt.allocPrint(alloc, "{s}\\work\\x", .{prof});
+        defer alloc.free(want2);
+        try std.testing.expectEqualStrings(want2, p2.?);
+    } else {
+        // Build the sentinel-terminated block the way std does: a Map -> block.
+        var map = std.process.Environ.Map.init(alloc);
+        defer map.deinit();
+        try map.put("HOME", "/home/tester");
+        const block = try map.createPosixBlock(alloc, .{ .zig_progress_fd = -1 });
+        defer block.deinit(alloc);
+        const env: std.process.Environ = .{ .block = block };
+        const rpc = try testRpcWithCfg(alloc, env);
+        defer freeTestCfg(alloc, rpc);
+        const p1 = rpc.resolveProjectPath("/base", "~");
+        defer alloc.free(p1.?);
+        try std.testing.expectEqualStrings("/home/tester", p1.?);
+        const p2 = rpc.resolveProjectPath("/base", "~/work/x");
+        defer alloc.free(p2.?);
+        try std.testing.expectEqualStrings("/home/tester/work/x", p2.?);
+    }
 }
 
 test "resolveProjectPath: Windows drive path survives (cross-build check)" {
@@ -283,4 +301,77 @@ test "resolveProjectPath: Windows drive path survives (cross-build check)" {
         // → joined under base.
         try std.testing.expectEqualStrings("/home/u/proj/D:\\ycode", p.?);
     }
+}
+test "resolveProjectPath: Windows drive-absolute NOT double-prefixed"
+{
+    // THE GUI BUG (2026-12-23): the rebuild prepended the root ("C:\")
+    // and then re-appended the tokenized drive component ("C:"),
+    // turning the typed path "C:\\Users\\Administrator\\test" into
+    // "C:\\C:\\Users\\Administrator\\test" - a directory Windows can
+    // never create, so new_project silently failed and the session
+    // header showed the mangled cwd.
+    const alloc = std.testing.allocator;
+    const rpc = try testRpcWithCfg(alloc, std.process.Environ.empty);
+    defer freeTestCfg(alloc, rpc);
+    const cases = [_]struct { in: []const u8, want: []const u8 }{
+        .{ .in = "C:\\Users\\Administrator\\test", .want = "C:\\Users\\Administrator\\test" },
+        .{ .in = "C:/Users/Administrator/test", .want = "C:\\Users\\Administrator\\test" },
+        .{ .in = "D:\\ycode", .want = "D:\\ycode" },
+        .{ .in = "D:/work/proj/", .want = "D:\\work\\proj" },
+        .{ .in = "C:\\a\\..\\b", .want = "C:\\b" },
+    };
+    for (cases) |c| {
+        const p = rpc.resolveProjectPath("C:\\Users\\Administrator", c.in);
+        defer alloc.free(p.?);
+        try std.testing.expectEqualStrings(c.want, p.?);
+    }
+}
+
+test "resolveProjectPath: Windows relative joins base with native separator"
+{
+    const alloc = std.testing.allocator;
+    const rpc = try testRpcWithCfg(alloc, std.process.Environ.empty);
+    defer freeTestCfg(alloc, rpc);
+    const p1 = rpc.resolveProjectPath("C:\\Users\\Administrator", "proj\\sub");
+    defer alloc.free(p1.?);
+    try std.testing.expectEqualStrings("C:\\Users\\Administrator\\proj\\sub", p1.?);
+    const p2 = rpc.resolveProjectPath("C:\\Users\\Administrator", "test");
+    defer alloc.free(p2.?);
+    try std.testing.expectEqualStrings("C:\\Users\\Administrator\\test", p2.?);
+}
+
+test "resolveProjectPath: Windows UNC absolute survives"
+{
+    const alloc = std.testing.allocator;
+    const rpc = try testRpcWithCfg(alloc, std.process.Environ.empty);
+    defer freeTestCfg(alloc, rpc);
+    const p = rpc.resolveProjectPath("C:\\Users\\Administrator", "\\\\srv\\share\\proj");
+    defer alloc.free(p.?);
+    try std.testing.expectEqualStrings("\\\\srv\\share\\proj", p.?);
+}
+
+test "resolveProjectPath: Windows rooted path inherits base drive"
+{
+    // "\tmp\x" is ROOTED (drive-less): the project lands on the base's
+    // drive ("C:"), not on whatever drive the process happens to run on.
+    const alloc = std.testing.allocator;
+    const rpc = try testRpcWithCfg(alloc, std.process.Environ.empty);
+    defer freeTestCfg(alloc, rpc);
+    const p = rpc.resolveProjectPath("C:\\Users\\Administrator", "\\tmp\\x");
+    defer alloc.free(p.?);
+    try std.testing.expectEqualStrings("C:\\tmp\\x", p.?);
+}
+
+test "resolveProjectPath: bare drive root keeps its separator"
+{
+    // "D:\\" must stay "D:\\": stripping the trailing separator would
+    // leave the drive-relative "D:" (isAbsoluteWindows == false),
+    // which a later call would join under the base as junk.
+    const alloc = std.testing.allocator;
+    const rpc = try testRpcWithCfg(alloc, std.process.Environ.empty);
+    defer freeTestCfg(alloc, rpc);
+    const root_only = "D:" ++ "\\";
+    const p = rpc.resolveProjectPath("C:\\Users\\Administrator", root_only);
+    defer alloc.free(p.?);
+    try std.testing.expectEqualStrings("D:\\", p.?);
 }

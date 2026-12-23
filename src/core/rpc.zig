@@ -353,16 +353,47 @@ pub const Rpc = struct {
     ///   • `.`/`..` collapse on the native separator (both forms on Windows,
     ///     where users type either).
     /// Owned result; null on empty input or buffer overflow.
+    ///
+    /// NOTE: the WINDOWS vs POSIX decision is made on the SHAPE OF THE
+    /// INPUT and the BASE, not on the compile target — the GUI binary runs
+    /// on Windows while the unit tests feed POSIX-style paths, and both
+    /// must work. A Windows drive prefix ("C:...") / UNC lead ("\\\\...") in
+    /// either argument switches to Windows rules; otherwise POSIX rules
+    /// apply (POSIX-relative input on a Windows base still joins with a
+    /// Windows separator because the BASE's shape decides the join mode).
     pub fn resolveProjectPath(self: *Rpc, base: []const u8, p: []const u8) ?[]u8 {
         if (p.len == 0) return null;
+        // Windows-rule shape: a drive designator ("X:...") or UNC lead
+        // ("\\\\srv"). Checked for BOTH arguments: a typed "C:\\x" must
+        // parse by Windows rules even under a POSIX test base, and a
+        // relative "proj" under a Windows process cwd ("C:\\Users\\u")
+        // must JOIN by Windows rules too.
+        const winShape = struct {
+            fn check(s: []const u8) bool {
+                if (s.len >= 2 and s[0] == '\\' and s[1] == '\\') return true; // UNC
+                if (s.len >= 2 and s[1] == ':' and
+                    ((s[0] >= 'a' and s[0] <= 'z') or (s[0] >= 'A' and s[0] <= 'Z'))) return true; // drive
+                return false;
+            }
+        };
+        const windows_mode = winShape.check(p) or winShape.check(base);
+        const seps: []const u8 = if (windows_mode) "/\\" else "/";
+        const native_sep: u8 = if (windows_mode) '\\' else '/';
         var s: []const u8 = p;
-        // ~ expansion (home dir), both spellings.
+        var s_owned: ?[]u8 = null; // set by the ~ branches below
+        defer if (s_owned) |x| self.alloc.free(x);
+        // ~ expansion (home dir), both spellings. The expanded path FALLS
+        // THROUGH to the main normalize below (instead of returning the
+        // join() result) so separators get normalized — on Windows a plain
+        // join leaves "~/work/x" as "C:\\Users\\u\\work/x" (mixed), which
+        // encodes a DIFFERENT session bucket than the same project typed
+        // with backslashes.
         if (s.len == 1 and s[0] == '~') {
             const home = platform.envGet(self.cfg.environ, "HOME") orelse
                 platform.envGet(self.cfg.environ, "USERPROFILE") orelse return null;
-            return self.alloc.dupe(u8, std.mem.sliceTo(home, 0)) catch null;
-        }
-        if (s.len > 1 and s[0] == '~' and (s[1] == '/' or s[1] == '\\')) {
+            s_owned = self.alloc.dupe(u8, std.mem.sliceTo(home, 0)) catch null;
+            s = s_owned orelse return null;
+        } else if (s.len > 1 and s[0] == '~' and (s[1] == '/' or s[1] == '\\')) {
             const home = platform.envGet(self.cfg.environ, "HOME") orelse
                 platform.envGet(self.cfg.environ, "USERPROFILE") orelse return null;
             const h = std.mem.sliceTo(home, 0);
@@ -370,36 +401,56 @@ pub const Rpc = struct {
             var h_end = h.len;
             while (h_end > 0 and (h[h_end - 1] == '/' or h[h_end - 1] == '\\')) h_end -= 1;
             const rest = s[2..];
-            return std.fs.path.join(self.alloc, &.{ h[0..h_end], rest }) catch null;
+            s_owned = std.fs.path.join(self.alloc, &.{ h[0..h_end], rest }) catch null;
+            s = s_owned orelse return null;
         }
         // Relative paths join `base` (always absolute — cwd_abs), so after
-        // the join the result is absolute too. Re-derive absoluteness from
-        // the JOINED string: tokenizing it below drops the leading root, and
-        // the rebuild must re-add it.
+        // the join the result is absolute too. The join itself is done by
+        // hand (std.fs.path.join is compile-target aware: on a Windows build
+        // it would normalize by WINDOWS rules and break POSIX test paths):
+        // base + native_sep + input, with a separator of either kind at the
+        // seam collapsed to one.
         var joined: []const u8 = s;
         var joined_owned = false;
-        const is_abs_raw = if (platform.is_windows)
+        const is_abs_raw = if (windows_mode)
             std.fs.path.isAbsoluteWindows(s)
         else
             std.fs.path.isAbsolutePosix(s);
         if (!is_abs_raw) {
-            joined = std.fs.path.join(self.alloc, &.{ base, s }) catch return null;
+            var jb = std.array_list.Managed(u8).init(self.alloc);
+            jb.appendSlice(base) catch return null;
+            if (jb.items.len > 0 and
+                (jb.items[jb.items.len - 1] == '/' or jb.items[jb.items.len - 1] == '\\'))
+            {
+                // base already ends with a separator: drop the input's
+                // leading one too (avoid a "//" seam).
+                if (s.len > 0 and (s[0] == '/' or s[0] == '\\')) s = s[1..];
+            } else {
+                jb.append(native_sep) catch return null;
+            }
+            jb.appendSlice(s) catch return null;
+            joined = jb.toOwnedSlice() catch return null;
             joined_owned = true;
         }
         defer if (joined_owned) self.alloc.free(@constCast(joined));
-        const is_abs = if (platform.is_windows)
+        // Absoluteness of the JOINED string under the SAME mode: for
+        // windows_mode the native Windows rule (drive/UNC/rooted); for
+        // POSIX mode a leading '/'.
+        const is_abs = if (windows_mode)
             std.fs.path.isAbsoluteWindows(joined)
         else
-            std.fs.path.isAbsolutePosix(joined);
-        // Lexical cleanup of '.'/'..' on the native separator (Windows also
-        // accepts '/'). Max depth 128 components — a typed path is never
-        // deeper; overflow returns null rather than truncating.
+            joined.len > 0 and joined[0] == '/';
+        // Lexical cleanup of '.'/'..' on the accepted separators. Max depth
+        // 128 components — a typed path is never deeper; overflow returns
+        // null rather than truncating.
         var parts: [128][]const u8 = undefined;
+        var part_end: [128]usize = undefined; // end offset of each part in `joined`
         var n: usize = 0;
         // On Windows both separators are path separators; on POSIX a
         // backslash is an ordinary filename character (a user typing
         // "D:\ycode" on Linux means a file literally named that).
-        var it = std.mem.tokenizeAny(u8, joined, if (platform.is_windows) "/\\" else "/");
+        const joined_ptr = @intFromPtr(joined.ptr);
+        var it = std.mem.tokenizeAny(u8, joined, seps);
         while (it.next()) |comp| {
             if (std.mem.eql(u8, comp, ".")) continue;
             if (std.mem.eql(u8, comp, "..")) {
@@ -408,36 +459,65 @@ pub const Rpc = struct {
             }
             if (n >= parts.len) return null;
             parts[n] = comp;
+            part_end[n] = @intFromPtr(comp.ptr) + comp.len - joined_ptr;
             n += 1;
         }
         // Rebuild. Preserve the root when the input had one (POSIX "/", or a
-        // Windows drive/UNC root) — tokenizeAny drops it, so re-derive it
-        // from the original absolute form.
+        // Windows drive/UNC root) — tokenizeAny drops the separators but
+        // KEEPS the root's interior text as components ("C:\\x" tokenizes to
+        // ["C:", "x"], "\\\\s\\sh\\x" to ["s", "sh", "x"]), so the leading
+        // components already covered by the root must NOT be appended again
+        // (appending them produced C:\C:\Users\... / D:\D:\ycode mangles).
         var out = std.array_list.Managed(u8).init(self.alloc);
         errdefer out.deinit();
+        var root_len: usize = 0;
         if (is_abs) {
-            if (platform.is_windows) {
-                const root = std.fs.path.parsePathWindows(u8, joined).root;
-                out.appendSlice(root) catch return null;
+            if (windows_mode) {
+                // A ROOTED path ("\tmp\x", no drive) would land on whatever
+                // drive the process happens to run on. Inherit the BASE's
+                // drive instead: the typed "\tmp\x" under base "C:\Users\u"
+                // means "C:\tmp\x" (parsePathWindows root is just "\" in
+                // that case; the base drive is spliced in front).
+                var j = joined;
+                var j_owned = false;
+                const kind = std.fs.path.getWin32PathType(u8, j);
+                if (kind == .rooted and base.len >= 2 and base[1] == ':') {
+                    const drive = base[0..2];
+                    j = std.fmt.allocPrint(self.alloc, "{s}{s}", .{ drive, j }) catch return null;
+                    j_owned = true;
+                }
+                defer if (j_owned) self.alloc.free(@constCast(j));
+                const root = std.fs.path.parsePathWindows(u8, j).root;
+                root_len = root.len;
+                // Copy the root, normalizing '/' separators to native '\'
+                // so "C:/Users/x" and "C:\\Users\\x" land in ONE bucket.
+                for (root) |ch| out.append(if (ch == '/') '\\' else ch) catch return null;
             } else {
+                // POSIX mode: the root is the single leading '/' the joined
+                // string starts with.
+                root_len = 1;
                 out.append('/') catch return null;
             }
         }
-        for (parts[0..n], 0..) |comp, i| {
+        // Skip the leading components that lie entirely inside the root
+        // (the drive designator "C:", or a UNC "\\\\server\\share"'s
+        // server + share parts).
+        var skip: usize = 0;
+        while (skip < n and part_end[skip] <= root_len) skip += 1;
+        for (parts[skip..n], 0..) |comp, i| {
             out.appendSlice(comp) catch return null;
-            if (i + 1 < n) out.append(if (platform.is_windows) '\\' else '/') catch return null;
+            if (i + 1 < n - skip) out.append(native_sep) catch return null;
         }
-        // A bare root with no components ("/" or "D:\") — keep as-is.
-        if (n == 0 and is_abs and out.items.len == 0) {
-            if (platform.is_windows) {
-                out.appendSlice(std.fs.path.parsePathWindows(u8, joined).root) catch return null;
-            } else {
-                out.append('/') catch return null;
-            }
-        }
+        // A bare root with no components ("/", "D:\", "\\\\s\\sh") — the
+        // root append above already produced it; nothing more to do.
         // Trailing separator on a non-root path: harmless, but normalize it
-        // away so "proj/" and "proj" land in ONE project bucket.
-        if (out.items.len > 1 and (out.items[out.items.len - 1] == '/' or out.items[out.items.len - 1] == '\\')) {
+        // away so "proj/" and "proj" land in ONE project bucket. A bare
+        // root ("C:\\", "\\\\s\\sh", "/") keeps its separator: no component
+        // was appended past it, and stripping it would turn "C:\\" into
+        // the drive-relative "C:".
+        if (n > skip and out.items.len > 1 and
+            (out.items[out.items.len - 1] == '/' or out.items[out.items.len - 1] == '\\'))
+        {
             _ = out.pop();
         }
         return out.toOwnedSlice() catch null;

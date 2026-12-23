@@ -420,12 +420,19 @@ const Windows = struct {
     }
 
     pub fn setCwd(path: []const u8) void {
-        // Best-effort: resolve relative paths against the current directory.
-        const cwd = @This().getCwdAlloc(std.heap.page_allocator) catch return;
-        defer std.heap.page_allocator.free(cwd);
-        const joined = std.fs.path.join(std.heap.page_allocator, &.{ cwd, path }) catch return;
-        defer std.heap.page_allocator.free(joined);
-        const wide = utf16FromUtf8(std.heap.page_allocator, joined) catch return;
+        // Best-effort: resolve RELATIVE paths against the current directory.
+        // An absolute path (drive/UNC/rooted) is used as-is — the old
+        // unconditional join produced C:\old\C:\new nonsense that
+        // SetCurrentDirectoryW silently rejected, leaving the process cwd
+        // unchanged after `ycode --cwd C:\somewhere`.
+        const joined = if (std.fs.path.isAbsoluteWindows(path)) null else blk: {
+            const cwd = @This().getCwdAlloc(std.heap.page_allocator) catch return;
+            defer std.heap.page_allocator.free(cwd);
+            break :blk std.fs.path.join(std.heap.page_allocator, &.{ cwd, path }) catch return;
+        };
+        defer if (joined) |j| std.heap.page_allocator.free(j);
+        const target: []const u8 = joined orelse path;
+        const wide = utf16FromUtf8(std.heap.page_allocator, target) catch return;
         defer std.heap.page_allocator.free(wide);
         _ = SetCurrentDirectoryW(wide.ptr);
     }
