@@ -40,6 +40,22 @@
 <p class="lede">每个版本的变更摘要。完整提交历史见 <a href="https://github.com/pengkebao/ycode/commits/main">GitHub</a>；本页由仓库根的 CHANGELOG.md 自动生成。</p>
 <p>所有显著变更都会记录在本文件。格式基于 <a href="https://keepachangelog.com/zh-CN/1.1.0/">Keep a Changelog</a>，</p>
 <p>版本号遵循 <a href="https://semver.org/lang/zh-CN/">语义化版本</a>。</p>
+<h2 id="0.5.3">[0.5.3] - 2026-12-23</h2>
+<p>本版两件事：权限系统从「有壳没核」到真实生效并新增 TUI 审批弹窗；记忆注入不再漏密、不再吃满上下文。</p>
+<h3>修复</h3>
+<ul>
+<li><strong>新开的 tab 权限完全不存在</strong>：<code>main.zig</code> 只给 boot session 绑了 <code>session.permission</code>，GUI/server 创建 tab session 时从未绑定 → <code>execTool</code> 里整块权限判定被跳过，任何规则（包括 deny）都不生效。现在 tab 创建时同样绑定，且绑定的是 <code>*const PermissionMode</code> 指针而非值拷贝。</li>
+<li><strong>设置页切权限模式要重启才生效</strong>：模式只在启动时读一次，运行中的 session 仍是旧值。现在每次工具调用实时读指针，所有 tab 自动同步。</li>
+<li><strong>「关闭（off）— 不做权限检查」是假的</strong>：切到 off 后规则对象里的规则照样执行。现在 off 真正跳过整个权限引擎。</li>
+<li><strong>并发审批错位</strong>：<code>execTool</code> 发审批事件时 <code>call_id</code> 写死空串，两个并发工具调用时 <code>decide("")</code> 永远命中第一个——对第二个点的拒绝会作用到第一个上。现在透传真实 tool-call id。</li>
+<li><strong>规则 ask 与「审批」开关耦合</strong>：开关关 → 规则的 ask 静默放行（规则形同虚设）；开关开 → 无规则也对所有写操作弹窗。现在 pre_tool_call 带来源标志（<code>from_rule</code> 规则 ask 总是弹、<code>blanket</code> 开关弹），规则 deny 直接拒绝不弹窗、规则 ask 弹一次、规则 allow/无规则才轮到开关。</li>
+</ul>
+<h3>新增</h3>
+<ul>
+<li><strong>TUI 审批弹窗</strong>：ask 规则在 TUI 下此前从不询问（custom 直接放行、strict 直接拒绝）。现在工具触发 ask 时终端弹出模态对话框（「Waiting for your approval」+ 参数摘要），<code>y</code> 允许，<code>n</code> / <code>Esc</code> / <code>Ctrl+C</code> 拒绝（Ctrl+C 只取消这次调用，不退出），菜单被顶掉时决定后恢复。对话框由渲染线程打开、读键线程回答，与 GUI 浏览器弹窗、headless 降级三端语义统一。</li>
+<li><strong>记忆注入按条目截断</strong>：此前头尾字节硬切，多字节中文被切成半截产生非法 UTF-8；现在按条目解析（整条进出），超限丢最旧并明示「N older entries not loaded — 可用 memory 工具读全文」，同文条目去重只留最新。</li>
+<li><strong>记忆写入拒绝明文凭据</strong>：GitHub PAT / <code>ghp_</code> / <code>sk-</code> / <code>AKIA</code> / 20+ 位 hex 串 / <code>token=</code>+长值等模式在写入时被拒（scratchpad 豁免），错误消息引导模型存「凭据的角色」而非值。</li>
+</ul>
 <h2 id="0.5.2">[0.5.2] - 2026-12-22</h2>
 <p>本版是一批修复：三个会导致进程崩溃或界面错位的问题、Web 设置页在手机上的可用性，以及工具开关「关了还能被调用」的安全漏洞。</p>
 <h3>修复</h3>
