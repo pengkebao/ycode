@@ -216,15 +216,23 @@ fn startBackground(host: *agent.Session, def: *const subagents.AgentDef, task: [
     return id;
 }
 
+/// Wait cap for bg_wait: a job that never completes (or a typo'd id that
+/// matched nothing) must not park the session's job thread forever — the
+/// whole session queue sits behind it. 10 minutes is far beyond any real
+/// child turn but still finite.
+const BG_WAIT_TIMEOUT_MS: i64 = 10 * 60 * 1000;
+
 fn bgStatus(host: *agent.Session, job_id: []const u8, wait: bool) ?*BgJob {
     g_jobs_mutex.lock(host.io) catch return null;
     defer g_jobs_mutex.unlock(host.io);
     for (g_jobs.items) |j| {
         if (std.mem.eql(u8, j.id, job_id)) {
             if (wait) {
-                while (!j.done.load(.acquire)) {
+                var waited_ms: i64 = 0;
+                while (!j.done.load(.acquire) and waited_ms < BG_WAIT_TIMEOUT_MS) {
                     g_jobs_mutex.unlock(host.io);
-                    std.Thread.yield() catch {};
+                    std.Io.sleep(host.io, std.Io.Duration.fromMilliseconds(10), .real) catch {};
+                    waited_ms += 10;
                     g_jobs_mutex.lock(host.io) catch return null;
                 }
             }
@@ -285,7 +293,8 @@ fn execute(t: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionCon
         const job = bgStatus(host, job_id, true) orelse
             return errResult(ctx.alloc, "error: unknown job (already collected or never started)");
         const header = std.fmt.allocPrint(ctx.alloc, "[{s} {s}]\n", .{ job.label, job.id }) catch "";
-        const body = std.fmt.allocPrint(ctx.alloc, "{s}{s}", .{ header, job.text orelse "(no report)" }) catch (job.text orelse "(no report)");
+        const body_text = job.text orelse (if (job.done.load(.acquire)) "(no report)" else "(timed out waiting; the job is still running — bg_wait again later)");
+        const body = std.fmt.allocPrint(ctx.alloc, "{s}{s}", .{ header, body_text }) catch body_text;
         // 16KB tail cap on the parent's context (same as foreground).
         if (body.len > 16 * 1024) {
             const tail = body[body.len - 16 * 1024 ..];

@@ -957,16 +957,31 @@ fn parseChunk(self: *OpenAiProvider, data: []const u8, session: anytype) !void {
                                                 if (delta.get("tool_calls")) |tcs_val| {
                                                     switch (tcs_val) {
                                                         .array => |tcs_arr| {
+                                                            var array_pos: usize = 0;
                                                             for (tcs_arr.items) |tc_val| {
+                                                                defer array_pos += 1;
                                                                 switch (tc_val) {
                                                                     .object => |tc_obj| {
                                                                         var d = ToolCallDelta{ .index = 0, .id = null, .name = null, .arguments_delta = null };
+                                                                        var has_index = false;
                                                                         if (tc_obj.get("index")) |idx| {
                                                                             switch (idx) {
-                                                                                .integer => |n| d.index = @intCast(n),
+                                                                                .integer => |n| {
+                                                                                    d.index = @intCast(n);
+                                                                                    has_index = true;
+                                                                                },
                                                                                 else => {},
                                                                             }
                                                                         }
+                                                                        // Providers that omit "index" (some
+                                                                        // OpenAI-compatible gateways) send the WHOLE
+                                                                        // call in one element — each array item is a
+                                                                        // separate call, not a fragment of slot 0.
+                                                                        // Defaulting them all to index 0 concatenated
+                                                                        // their arguments into one invalid JSON blob
+                                                                        // ("truncated or invalid JSON"). Give each
+                                                                        // index-less element its own slot instead.
+                                                                        if (!has_index) d.index = @intCast(array_pos);
                                                                         if (tc_obj.get("id")) |id_v| {
                                                                             switch (id_v) {
                                                                                 .string => |s| d.id = s,
