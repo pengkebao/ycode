@@ -3589,7 +3589,13 @@ fn jsonSkill(o: *std.array_list.Managed(u8), sk: skills.Skill) !void {
             const d = es.getDaySeconds();
             const stamp = try std.fmt.allocPrint(self.alloc, "{s} {d:0>2}:{d:0>2}:{d:0>2}", .{ day, d.getHoursIntoDay(), d.getMinutesIntoHour(), d.getSecondsIntoMinute() });
             defer self.alloc.free(stamp);
-            try memory.writeEntry(self.io, &paths, target, text, stamp);
+            memory.writeEntry(self.io, &paths, target, text, stamp) catch |e| {
+                if (e == error.LooksLikeSecret) {
+                    self.fail(job.id, "set_memory", "write refused: the text looks like a live credential (token/key/password pattern). NEVER store secret values in memory — memory is injected into every future prompt. Store the credential's ROLE instead (e.g. \"the deploy token lives in the macOS keychain\"), then retry.") catch {};
+                    return;
+                }
+                return self.fail(job.id, "set_memory", @errorName(e)) catch {};
+            };
             self.ok(job.id, "set_memory") catch {};
             return;
         }

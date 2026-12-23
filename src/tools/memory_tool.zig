@@ -194,6 +194,9 @@ fn execute(t: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionCon
         const target = memory.parseTarget(target_s) orelse
             return errMsg(ctx.alloc, "error: target must be long_term|daily|scratchpad");
         memory.writeEntry(io, scope_paths, target, text, stamp(io, ctx.alloc)) catch |e| {
+            if (e == error.LooksLikeSecret) {
+                return errMsg(ctx.alloc, "write refused: the text looks like a live credential (token/key/password pattern). NEVER store secret values in memory — memory is injected into every future prompt. Store the credential's ROLE instead (e.g. \"the deploy token lives in the macOS keychain, added Dec 16\"), then retry.");
+            }
             return fmtErr(ctx.alloc, "write failed", e);
         };
         // Long-term write → refresh the system prompt's <memory> block now

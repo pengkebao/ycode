@@ -156,9 +156,71 @@ pub fn parseTarget(s: []const u8) ?WriteTarget {
 }
 
 /// Append an entry. Timestamp comment header (pi-memory format, greppable).
+pub const WriteError = error{ Empty, LooksLikeSecret, OutOfMemory };
+
+/// True when `s` carries what looks like a live credential. Memory entries
+/// go into EVERY future prompt (this is the point of the feature), so a
+/// token stored here is a token mailed to the model vendor on every turn —
+/// and one user request ("show me my memory file") away from the terminal.
+/// The writer refuses; the model is told to describe the credential's ROLE
+/// ("the deploy token lives in the keychain") instead of its value.
+pub fn looksLikeSecret(s: []const u8) bool {
+    const patterns = [_][]const u8{
+        "github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+        "sk-ant-", "sk-proj-", "xoxb-", "xoxp-", "AKIA",
+    };
+    for (patterns) |pat| {
+        if (std.mem.indexOf(u8, s, pat) != null) return true;
+    }
+    // A long hex run (20+) — API tokens, Gitee tokens (32 hex), etc.
+    var run: usize = 0;
+    for (s) |c| {
+        const hexish = (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F');
+        run = if (hexish) run + 1 else 0;
+        if (run >= 20) return true;
+    }
+    // Bearer-ish assignments: `token = "..."` / `api_key: ...value...` with a
+    // long value.
+    const kw = [_][]const u8{ "token", "api_key", "apikey", "password", "private key" };
+    var has_kw = false;
+    for (kw) |word| {
+        // case-insensitive contains (std.mem.indexOfIgnoreCase is absent)
+        if (s.len < word.len) continue;
+        var i: usize = 0;
+        while (i + word.len <= s.len) : (i += 1) {
+            var m = true;
+            for (word, 0..) |wc, wi| {
+                const sc = s[i + wi];
+                if (!(sc == wc or (sc >= 'A' and sc <= 'Z' and sc + 32 == wc) or (sc >= 'a' and sc <= 'z' and sc - 32 == wc))) {
+                    m = false;
+                    break;
+                }
+            }
+            if (m) {
+                has_kw = true;
+                break;
+            }
+        }
+        if (has_kw) break;
+    }
+    if (has_kw) {
+        // Only when a long value follows on the same logical stretch.
+        var vrun: usize = 0;
+        for (s) |c| {
+            if (c == ' ' or c == '\t' or c == '\n') {
+                if (vrun >= 16) return true;
+                vrun = 0;
+            } else vrun += 1;
+        }
+        if (vrun >= 16) return true;
+    }
+    return false;
+}
+
 pub fn writeEntry(io: std.Io, paths: *const Paths, target: WriteTarget, text: []const u8, now_stamp: []const u8) !void {
     const clean = std.mem.trim(u8, text, " \t\r\n");
     if (clean.len == 0) return error.Empty;
+    if (target != .scratchpad and looksLikeSecret(clean)) return error.LooksLikeSecret;
     switch (target) {
         .long_term => {
             var line = std.array_list.Managed(u8).init(paths.alloc);
@@ -403,6 +465,121 @@ pub fn contextBlockDual(alloc: std.mem.Allocator, io: std.Io, dual: *const DualP
     return out.toOwnedSlice() catch null;
 }
 
+/// A parsed MEMORY.md entry: the body WITHOUT the `<!-- stamp -->` line
+/// (multi-line entries keep their inner lines), plus bookkeeping.
+const Entry = struct {
+    text: []const u8, // slice into the file buffer
+    /// Normalized key for dedup: lowercased, whitespace-collapsed, stamps
+    /// stripped, first N bytes. Two entries with the same key are the same
+    /// fact written twice; only the newest is kept.
+    key: []const u8,
+    order: usize, // position in the file (older = smaller)
+};
+
+/// Lowercase ASCII + collapse whitespace, into `buf`. Returns the used slice.
+fn normInto(buf: []u8, s: []const u8) []const u8 {
+    var n: usize = 0;
+    var prev_space = true;
+    for (s) |c| {
+        if (n >= buf.len) break;
+        const lc = if (c >= 'A' and c <= 'Z') c + 32 else c;
+        const is_space = c == ' ' or c == '\t' or c == '\r' or c == '\n';
+        if (is_space) {
+            if (prev_space) continue;
+            buf[n] = ' ';
+            n += 1;
+            prev_space = true;
+        } else {
+            buf[n] = lc;
+            n += 1;
+            prev_space = false;
+        }
+    }
+    return buf[0..n];
+}
+
+/// Parse a MEMORY.md file into entries. Format written by writeEntry:
+/// `<!-- stamp -->\n<body>\n` repeated; entries may also be glued on one
+/// line (an old bug appended the next stamp without a newline first) — the
+/// parser splits on the stamp marker wherever it appears.
+fn parseEntries(alloc: std.mem.Allocator, data: []const u8) std.ArrayListUnmanaged(Entry) {
+    var out = std.ArrayListUnmanaged(Entry).empty;
+    // Collect stamp positions. A stamp is `<!-- ... -->` on its own line OR
+    // glued mid-line; everything from one stamp to the next is one entry.
+    var starts = std.ArrayListUnmanaged(usize).empty;
+    defer starts.deinit(alloc);
+    var i: usize = 0;
+    while (std.mem.indexOfPos(u8, data, i, "<!--")) |m| {
+        const end = std.mem.indexOfPos(u8, data, m, "-->") orelse break;
+        starts.append(alloc, m) catch break;
+        i = end + 3;
+    }
+    // No stamps at all: the whole file is one entry (hand-edited file).
+    if (starts.items.len == 0) {
+        const t = std.mem.trim(u8, data, " \n\r\t");
+        if (t.len > 0) {
+            const key_buf = alloc.alloc(u8, @min(t.len, 512)) catch return out;
+            const key = normInto(key_buf, t);
+            out.append(alloc, .{ .text = t, .key = key, .order = 0 }) catch {};
+        }
+        return out;
+    }
+    for (starts.items, 0..) |st, idx| {
+        const end = if (idx + 1 < starts.items.len) starts.items[idx + 1] else data.len;
+        // body = after the stamp's closing "-->" up to the next stamp
+        const close = (std.mem.indexOfPos(u8, data, st, "-->") orelse end - 2) + 3;
+        const body_all = if (close <= end) data[close..end] else data[close..];
+        const body = std.mem.trim(u8, body_all, " \n\r\t");
+        if (body.len == 0) continue;
+        const key_buf = alloc.alloc(u8, @min(body.len, 512)) catch continue;
+        const key = normInto(key_buf, body);
+        out.append(alloc, .{ .text = body, .key = key, .order = idx }) catch break;
+    }
+    return out;
+}
+
+/// Pick entries for injection within `cap` bytes, WHOLE entries only (a
+/// partial entry would cut a multi-byte character and feed the model mojibake).
+///
+/// Selection: newest-first dedup (same fact written twice keeps one), then
+/// newest entries first until the budget is full. Newest-first (not
+/// first-fit in file order) matters: the budget exists to bound cost, and
+/// when the file outgrows it the oldest entries are exactly the ones the
+/// user has since superseded.
+///
+/// `picked` receives the chosen entries in FILE ORDER (stable output).
+fn pickEntries(alloc: std.mem.Allocator, entries: []const Entry, cap: usize, picked: *std.ArrayListUnmanaged(Entry)) void {
+    // dedup: last occurrence wins. O(n²) over entries — memory files are
+    // tens of entries, this is nothing.
+    var keep = std.ArrayListUnmanaged(bool).empty;
+    defer keep.deinit(alloc);
+    keep.appendNTimes(alloc, true, entries.len) catch return;
+    for (0..entries.len) |a| {
+        if (!keep.items[a]) continue;
+        for (entries[a + 1 ..], a + 1..) |b, bi| {
+            if (!keep.items[bi]) continue;
+            if (std.mem.eql(u8, entries[a].key, b.key)) keep.items[a] = false; // older dupe drops
+        }
+    }
+    // newest-first fill
+    var chosen = std.ArrayListUnmanaged(usize).empty;
+    defer chosen.deinit(alloc);
+    var used: usize = 2; // "\n" separators budget
+    var idx: usize = entries.len;
+    while (idx > 0) {
+        idx -= 1;
+        if (!keep.items[idx]) continue;
+        const e = entries[idx];
+        const cost = e.text.len + 1; // + newline
+        if (used + cost > cap) continue; // whole-entry only: skip, never split
+        chosen.append(alloc, idx) catch break;
+        used += cost;
+    }
+    // emit in file order
+    std.mem.sort(usize, chosen.items, {}, std.sort.asc(usize));
+    for (chosen.items) |ci| picked.append(alloc, entries[ci]) catch break;
+}
+
 /// One scope's sections into `out` (scratchpad open items, today's log,
 /// MEMORY.md). `header` prefixes the MEMORY.md section when non-null
 /// (the project scope). Shared by contextBlock / contextBlockDual.
@@ -454,7 +631,10 @@ fn appendScopeSections(
         }
     }
 
-    // MEMORY.md (middle-truncated).
+    // MEMORY.md: whole entries within the budget (dedup + newest-first).
+    // The old renderer middle-truncated at a BYTE offset — it cut multi-byte
+    // characters in half (mojibake in the prompt) and dropped whichever
+    // entries happened to sit in the middle.
     if (readSmallFile(io, paths.memory_file, buf)) |data| {
         if (data.len > 0) {
             if (header) |h| {
@@ -463,7 +643,27 @@ fn appendScopeSections(
             } else {
                 out.appendSlice("## Long-term memory\n") catch {};
             }
-            appendMiddle(out, data, INJECT_MEMORY_MAX);
+            var entries = parseEntries(alloc, data);
+            defer {
+                for (entries.items) |e| alloc.free(e.key);
+                entries.deinit(alloc);
+            }
+            var picked = std.ArrayListUnmanaged(Entry).empty;
+            defer picked.deinit(alloc);
+            pickEntries(alloc, entries.items, INJECT_MEMORY_MAX, &picked);
+            for (picked.items) |e| {
+                out.appendSlice(e.text) catch {};
+                out.append('\n') catch {};
+            }
+            if (picked.items.len < entries.items.len) {
+                const dropped = entries.items.len - picked.items.len;
+                const note = std.fmt.allocPrint(alloc, "…[{d} older entries not loaded — ask the memory tool to read the full MEMORY.md]", .{dropped}) catch null;
+                if (note) |nt| {
+                    defer alloc.free(nt);
+                    out.appendSlice(nt) catch {};
+                    out.append('\n') catch {};
+                }
+            }
             any.* = true;
         }
     }
@@ -654,4 +854,85 @@ test "project scope: empty project yields global-only block without header" {
     defer alloc.free(block);
     try std.testing.expect(std.mem.indexOf(u8, block, "only global") != null);
     try std.testing.expect(std.mem.indexOf(u8, block, "## Project memory") == null);
+}
+
+test "pickEntries: whole entries only, dedup keeps newest, budget respected" {
+    const alloc = std.testing.allocator;
+    const data =
+        "<!-- 1 -->\nAlpha rule.\n" ++
+        "<!-- 2 -->\nBeta likes tea.\n" ++
+        "<!-- 3 -->\nAlpha rule.\n" ++ // duplicate of 1 — keeps 3, drops 1
+        "<!-- 4 -->\n这一条是中文的长条目，用来验证多字节字符不会被从中间切断，整条要么进要么不进。\n" ++
+        "<!-- 5 -->\nGamma newest.\n";
+    var entries = parseEntries(alloc, data);
+    defer {
+        for (entries.items) |e| alloc.free(e.key);
+        entries.deinit(alloc);
+    }
+    try std.testing.expectEqual(@as(usize, 5), entries.items.len);
+    // dedup before selection: alpha appears twice, only the newer survives
+    var picked = std.ArrayListUnmanaged(Entry).empty;
+    defer picked.deinit(alloc);
+    pickEntries(alloc, entries.items, 4096, &picked);
+    try std.testing.expectEqual(@as(usize, 4), picked.items.len); // 2,3,4,5 (1 dup-dropped)
+    var saw_old_alpha = false;
+    var saw_cjk = false;
+    for (picked.items) |e| {
+        if (std.mem.indexOf(u8, e.text, "Alpha rule.") != null and e.order == 0) saw_old_alpha = true;
+        if (std.mem.indexOf(u8, e.text, "中文的长条目") != null) saw_cjk = true;
+    }
+    try std.testing.expect(!saw_old_alpha);
+    try std.testing.expect(saw_cjk);
+    // tiny budget: whole entries only — every picked entry is complete
+    var few = std.ArrayListUnmanaged(Entry).empty;
+    defer few.deinit(alloc);
+    pickEntries(alloc, entries.items, 60, &few);
+    for (few.items) |e| {
+        try std.testing.expect(e.text.len <= 60);
+        // never a cut multi-byte char: the text must be valid UTF-8
+        try std.testing.expect(std.unicode.utf8ValidateSlice(e.text));
+    }
+    try std.testing.expect(few.items.len >= 1);
+    try std.testing.expect(few.items.len < 4); // budget actually bound it
+}
+
+test "parseEntries: glued stamps (old bug) split into entries" {
+    const alloc = std.testing.allocator;
+    const data = "<!-- 1 -->\nfirst\nsecond entry<!-- 2 -->\nsecond body\n";
+    var entries = parseEntries(alloc, data);
+    defer {
+        for (entries.items) |e| alloc.free(e.key);
+        entries.deinit(alloc);
+    }
+    try std.testing.expectEqual(@as(usize, 2), entries.items.len);
+    try std.testing.expectEqualStrings("second body", entries.items[1].text);
+    try std.testing.expect(std.mem.indexOf(u8, entries.items[0].text, "second entry") != null);
+}
+
+test "looksLikeSecret: catches the shapes that must never reach the prompt" {
+    try std.testing.expect(looksLikeSecret("the token is github_pat_11AF5MV7Y04ACt3rAdKfLd_xxx"));
+    try std.testing.expect(looksLikeSecret("key: sk-proj-abc123def456ghi789"));
+    try std.testing.expect(looksLikeSecret("gitee token 9ad1609b7b710d6597a48d14ae0eae51")); // 32 hex
+    try std.testing.expect(looksLikeSecret("password hunter2hunter2hunter2"));
+    try std.testing.expect(!looksLikeSecret("Always use pnpm in this repo."));
+    try std.testing.expect(!looksLikeSecret("Zig 0.17 API: std.mem.indexOfPosIgnoreCase does not exist."));
+    try std.testing.expect(!looksLikeSecret("品牌规范：YCODE 一律全大写。")); // CJK, no runs
+}
+
+test "writeEntry refuses credential-looking text (long_term), allows scratchpad" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [1024]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var paths = try Paths.init(alloc, root);
+    defer paths.deinit();
+    ensureDirs(io, &paths);
+    try std.testing.expectError(error.LooksLikeSecret, writeEntry(io, &paths, .long_term, "releases token github_pat_ABCDEFGHIJKLMNOPQRSTUVWX", "<s>"));
+    // scratchpad is exempt: it never enters the prompt, it is a checklist
+    try writeEntry(io, &paths, .scratchpad, "rotate the leaked github_pat token", "<s>");
+    const view = try readView(alloc, io, &paths, "scratchpad");
+    defer alloc.free(view);
+    try std.testing.expect(std.mem.indexOf(u8, view, "rotate the leaked") != null);
 }
