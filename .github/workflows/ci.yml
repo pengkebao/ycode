@@ -1,23 +1,23 @@
-# zpi CI — six-platform build matrix + native test suites + Windows runtime smoke.
-#   (test moved off macos: the free tier hard-cancels macos jobs at 15:00).
+# zpi CI — build matrix + native test suites + Windows runtime smoke.
+#   (test runs on ubuntu: the free tier hard-cancels macos jobs at 15:00.)
+#
+# Releases are NOT built here: tools/release.sh does the whole tree locally
+# (all 8 targets cross-compile from the maintainer's mac), and the GitHub /
+# Gitee uploads + site deploy are local steps too — CI packaging only ever
+# duplicated that and the free-tier runner walls kept eating the jobs.
 #
 # Jobs:
-#   build      cross-compiles every shipped target (tools/release.sh TARGETS) on
-#              ubuntu-latest and uploads the binaries as artifacts.
-#   test       runs every `zig build test:*` suite natively (ubuntu-latest —
-#   windows    builds x86_64-windows natively on windows-latest and smoke-runs
-#              ycode.exe (--version / --list-models) — the runtime validation the
-#              cross-builds can't provide (PLAN Phase 3).
-#   release    on tag push: full tools/release.sh tree + GitHub Release upload.
+#   build      cross-compiles every shipped target and uploads artifacts
+#              (compile health-check for non-mac hosts).
+#   test       runs every `zig build test:*` suite natively on ubuntu.
+#   windows    builds x86_64-windows natively and smoke-runs ycode.exe
+#              (--version / --list-models) — the runtime validation the
+#              cross-builds can't provide.
 name: ci
 
 on:
   push:
     branches: [main, master]
-    # Tag pushes MUST be listed: once any push filter is present, GitHub
-    # only triggers on matching refs — without this the release job (which
-    # keys off refs/tags/v*) could never run and releases never published.
-    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -120,43 +120,3 @@ jobs:
           ./zig-out/bin/ycode.exe --version
           ./zig-out/bin/ycode.exe --list-models | head -5
 
-  release:
-    name: release
-    if: startsWith(github.ref, 'refs/tags/v')
-    # ubuntu, not macos: macos arm64 hosted runners queue for many minutes
-    # under capacity pressure and the job then gets cancelled ("The job was
-    # not acquired by Runner of type hosted even after multiple attempts" —
-    # v0.5.0 run 87 died exactly here after a 15-minute wait). The release
-    # tree is cross-compiled by tools/release.sh anyway, so no mac runner is
-    # needed; the native macos-x64 binary the mac runner used to produce is
-    # rebuilt by the build matrix (x86_64-macos). timeout-guarded so a
-    # stuck curl (upload connection reset) can never burn the queue slot.
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    # The default workflow token is read-only; creating the release +
-    # uploading assets needs contents write (v0.4.2's first run 403'd
-    # right here).
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Install Zig
-        run: |
-          mkdir -p "$HOME/zig"
-          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
-            | tar -xJ --strip-components=1 -C "$HOME/zig"
-          echo "$HOME/zig" >> "$GITHUB_PATH"
-      - name: Build all platforms
-        run: |
-          # release.sh reads YCODE_VERSION (ZPI_VERSION is a pre-rename
-          # leftover — with it unset the build silently defaulted to 0.1.0).
-          YCODE_VERSION="${GITHUB_REF_NAME#v}" tools/release.sh
-      - name: Upload to GitHub Release
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          # The upload is a SEPARATE step (env does not inherit from the
-          # build step); without this it would publish the 0.1.0 default.
-          YCODE_VERSION: ${{ github.ref_name }}
-        run: tools/release.sh --github
