@@ -182,3 +182,105 @@ test "jsonMcpServer: env values with colons/special chars stay valid JSON" {
     try std.testing.expectEqualStrings("/Users/x/node_modules", e);
     try std.testing.expectEqualStrings("user", root.get("source").?.string);
 }
+
+// ── resolveProjectPath: new_session cwd normalisation ─────────────────────
+
+fn testRpcWithCfg(alloc: std.mem.Allocator, environ: std.process.Environ) !*rpcmod.Rpc {
+    const rpc = try alloc.create(rpcmod.Rpc);
+    const cfg = try alloc.create(@import("src/core/config.zig").Config);
+    const configmod = @import("src/core/config.zig");
+    cfg.* = .{
+        .base_dir = try alloc.dupe(u8, ""),
+        .environ = environ,
+        .models = .init(alloc),
+        .special_models = .init(alloc),
+        .permission = configmod.permissions.Config.init(alloc),
+    };
+    rpc.* = .{
+        .alloc = alloc,
+        .io = undefined,
+        .session = undefined,
+        .cfg = cfg,
+        .sessions_dir = "",
+        .cwd_abs = "",
+        .stdout = undefined,
+    };
+    return rpc;
+}
+
+/// Free a test Rpc built by testRpcWithCfg. Note: NOT cfg.deinit — the
+/// hand-built permission section's rules list is a static empty slice
+/// (Managed.init is lazy), and deinit would free that non-heap pointer.
+fn freeTestCfg(alloc: std.mem.Allocator, rpc: *rpcmod.Rpc) void {
+    alloc.free(rpc.cfg.base_dir);
+    rpc.cfg.models.deinit();
+    rpc.cfg.special_models.deinit();
+    rpc.cfg.permission.deinit(alloc);
+    alloc.destroy(rpc.cfg);
+    alloc.destroy(rpc);
+}
+
+test "resolveProjectPath: POSIX relative joins base" {
+    const alloc = std.testing.allocator;
+    const rpc = try testRpcWithCfg(alloc, std.process.Environ.empty);
+    defer freeTestCfg(alloc, rpc);
+    const p = rpc.resolveProjectPath("/home/u/proj", "myproj");
+    defer alloc.free(p.?);
+    try std.testing.expectEqualStrings("/home/u/proj/myproj", p.?);
+}
+
+test "resolveProjectPath: POSIX absolute passthrough + cleanup" {
+    const alloc = std.testing.allocator;
+    const rpc = try testRpcWithCfg(alloc, std.process.Environ.empty);
+    defer freeTestCfg(alloc, rpc);
+    const p = rpc.resolveProjectPath("/home/u/proj", "/tmp/x/../y");
+    defer alloc.free(p.?);
+    try std.testing.expectEqualStrings("/tmp/y", p.?);
+}
+
+test "resolveProjectPath: trailing slash collapses" {
+    const alloc = std.testing.allocator;
+    const rpc = try testRpcWithCfg(alloc, std.process.Environ.empty);
+    defer freeTestCfg(alloc, rpc);
+    const p = rpc.resolveProjectPath("/home/u/proj", "/tmp/y/");
+    defer alloc.free(p.?);
+    try std.testing.expectEqualStrings("/tmp/y", p.?);
+}
+
+test "resolveProjectPath: ~ expands to HOME" {
+    const alloc = std.testing.allocator;
+    // Build the sentinel-terminated block the way std does: a Map → block.
+    var map = std.process.Environ.Map.init(alloc);
+    defer map.deinit();
+    try map.put("HOME", "/home/tester");
+    const block = try map.createPosixBlock(alloc, .{ .zig_progress_fd = -1 });
+    defer block.deinit(alloc);
+    const env: std.process.Environ = .{ .block = block };
+    const rpc = try testRpcWithCfg(alloc, env);
+    defer freeTestCfg(alloc, rpc);
+    const p1 = rpc.resolveProjectPath("/base", "~");
+    defer alloc.free(p1.?);
+    try std.testing.expectEqualStrings("/home/tester", p1.?);
+    const p2 = rpc.resolveProjectPath("/base", "~/work/x");
+    defer alloc.free(p2.?);
+    try std.testing.expectEqualStrings("/home/tester/work/x", p2.?);
+}
+
+test "resolveProjectPath: Windows drive path survives (cross-build check)" {
+    // The WINDOWS branch (isAbsoluteWindows + backslash join) only compiles
+    // on a Windows target; on POSIX builds this exercises the POSIX path
+    // with the same input shape. The regression it guards: normalizePath
+    // tokenizes on '/' only and would turn "D:\ycode" into "/D:\ycode".
+    const alloc = std.testing.allocator;
+    const rpc = try testRpcWithCfg(alloc, std.process.Environ.empty);
+    defer freeTestCfg(alloc, rpc);
+    const p = rpc.resolveProjectPath("/home/u/proj", "D:\\ycode");
+    defer alloc.free(p.?);
+    if (@import("builtin").os.tag == .windows) {
+        try std.testing.expectEqualStrings("D:\\ycode", p.?);
+    } else {
+        // POSIX: "D:\ycode" is a relative name (backslash is a normal char)
+        // → joined under base.
+        try std.testing.expectEqualStrings("/home/u/proj/D:\\ycode", p.?);
+    }
+}

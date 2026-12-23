@@ -341,6 +341,107 @@ pub const Rpc = struct {
         if (out) |o| self.alloc.free(o);
     }
 
+    /// Absolute, lexically-clean form of a project path typed into the GUI's
+    /// "new session" box (or passed as new_session.cwd). Platform-aware —
+    /// unlike normalizePath (which is review-pane oriented and tokenizes on
+    /// '/' only, mangling Windows backslash paths into "/D:\\..."):
+    ///   • `~` / `~/...` expands to the home dir (HOME, else USERPROFILE);
+    ///   • absolute detection uses the NATIVE rule (POSIX: leading '/';
+    ///     Windows: isAbsoluteWindows — drive letters, UNC, rooted);
+    ///   • relative paths join `base` with the native separator;
+    ///   • `.`/`..` collapse on the native separator (both forms on Windows,
+    ///     where users type either).
+    /// Owned result; null on empty input or buffer overflow.
+    pub fn resolveProjectPath(self: *Rpc, base: []const u8, p: []const u8) ?[]u8 {
+        if (p.len == 0) return null;
+        var s: []const u8 = p;
+        // ~ expansion (home dir), both spellings.
+        if (s.len == 1 and s[0] == '~') {
+            const home = platform.envGet(self.cfg.environ, "HOME") orelse
+                platform.envGet(self.cfg.environ, "USERPROFILE") orelse return null;
+            return self.alloc.dupe(u8, std.mem.sliceTo(home, 0)) catch null;
+        }
+        if (s.len > 1 and s[0] == '~' and (s[1] == '/' or s[1] == '\\')) {
+            const home = platform.envGet(self.cfg.environ, "HOME") orelse
+                platform.envGet(self.cfg.environ, "USERPROFILE") orelse return null;
+            const h = std.mem.sliceTo(home, 0);
+            // Strip trailing separators from home so the join doesn't double.
+            var h_end = h.len;
+            while (h_end > 0 and (h[h_end - 1] == '/' or h[h_end - 1] == '\\')) h_end -= 1;
+            const rest = s[2..];
+            return std.fs.path.join(self.alloc, &.{ h[0..h_end], rest }) catch null;
+        }
+        // Relative paths join `base` (always absolute — cwd_abs), so after
+        // the join the result is absolute too. Re-derive absoluteness from
+        // the JOINED string: tokenizing it below drops the leading root, and
+        // the rebuild must re-add it.
+        var joined: []const u8 = s;
+        var joined_owned = false;
+        const is_abs_raw = if (platform.is_windows)
+            std.fs.path.isAbsoluteWindows(s)
+        else
+            std.fs.path.isAbsolutePosix(s);
+        if (!is_abs_raw) {
+            joined = std.fs.path.join(self.alloc, &.{ base, s }) catch return null;
+            joined_owned = true;
+        }
+        defer if (joined_owned) self.alloc.free(@constCast(joined));
+        const is_abs = if (platform.is_windows)
+            std.fs.path.isAbsoluteWindows(joined)
+        else
+            std.fs.path.isAbsolutePosix(joined);
+        // Lexical cleanup of '.'/'..' on the native separator (Windows also
+        // accepts '/'). Max depth 128 components — a typed path is never
+        // deeper; overflow returns null rather than truncating.
+        var parts: [128][]const u8 = undefined;
+        var n: usize = 0;
+        // On Windows both separators are path separators; on POSIX a
+        // backslash is an ordinary filename character (a user typing
+        // "D:\ycode" on Linux means a file literally named that).
+        var it = std.mem.tokenizeAny(u8, joined, if (platform.is_windows) "/\\" else "/");
+        while (it.next()) |comp| {
+            if (std.mem.eql(u8, comp, ".")) continue;
+            if (std.mem.eql(u8, comp, "..")) {
+                if (n > 0) n -= 1;
+                continue;
+            }
+            if (n >= parts.len) return null;
+            parts[n] = comp;
+            n += 1;
+        }
+        // Rebuild. Preserve the root when the input had one (POSIX "/", or a
+        // Windows drive/UNC root) — tokenizeAny drops it, so re-derive it
+        // from the original absolute form.
+        var out = std.array_list.Managed(u8).init(self.alloc);
+        errdefer out.deinit();
+        if (is_abs) {
+            if (platform.is_windows) {
+                const root = std.fs.path.parsePathWindows(u8, joined).root;
+                out.appendSlice(root) catch return null;
+            } else {
+                out.append('/') catch return null;
+            }
+        }
+        for (parts[0..n], 0..) |comp, i| {
+            out.appendSlice(comp) catch return null;
+            if (i + 1 < n) out.append(if (platform.is_windows) '\\' else '/') catch return null;
+        }
+        // A bare root with no components ("/" or "D:\") — keep as-is.
+        if (n == 0 and is_abs and out.items.len == 0) {
+            if (platform.is_windows) {
+                out.appendSlice(std.fs.path.parsePathWindows(u8, joined).root) catch return null;
+            } else {
+                out.append('/') catch return null;
+            }
+        }
+        // Trailing separator on a non-root path: harmless, but normalize it
+        // away so "proj/" and "proj" land in ONE project bucket.
+        if (out.items.len > 1 and (out.items[out.items.len - 1] == '/' or out.items[out.items.len - 1] == '\\')) {
+            _ = out.pop();
+        }
+        return out.toOwnedSlice() catch null;
+    }
+
     /// Resolve a write/edit tool-call path against the session cwd and
     /// normalize it to a stable, comparable form: relative paths join the
     /// cwd, `..`/`.` collapse lexically, and an existing file's symlink
@@ -1856,7 +1957,12 @@ pub const Rpc = struct {
             escape(&ev, text) catch {};
             ev.appendSlice(",\"role\":\"user\"}}") catch {};
             self.session.jsonLine(ev.items);
-            self.alloc.free(ev.items);
+            // ev is a Managed list: items is a SLICE of the allocated buffer
+            // (len <= capacity). free(ev.items) passes the wrong size to
+            // rawFree (SafeAllocator checks it) — deinit frees the real
+            // allocation. This aborted the steer/follow_up inline path under
+            // the testing allocator (found by test_rpc_gui_sequence).
+            ev.deinit();
             const res = self.session.runPrompt(text);
             const status = self.promptStatusJson();
             defer self.alloc.free(status);
@@ -1886,7 +1992,21 @@ pub const Rpc = struct {
     fn cmdNewSession(self: *Rpc, job: *const Job) !void {
         // Start in the requested project (job.cwd) when given, else the
         // process cwd. This is how the GUI's "new chat in <project>" works.
-        const cwd: []const u8 = job.cwd orelse self.cwd_abs;
+        //
+        // A typed path may be relative ("myproj"), ~-prefixed ("~/work/x")
+        // or absolute in either separator style. Resolve it against the
+        // process cwd FIRST: the session's cwd, its sessions/ bucket name
+        // and the project list all key off this string, so a relative path
+        // stored verbatim would (a) create the directory under whatever the
+        // process cwd happens to be, (b) encode a bucket like
+        // "--relative-proj--" that listProjects can never match, and (c)
+        // show a project name no better than the raw fragment.
+        var cwd_owned: ?[]const u8 = null;
+        defer if (cwd_owned) |c| self.alloc.free(c);
+        const cwd: []const u8 = if (job.cwd) |jcw| blk: {
+            cwd_owned = self.resolveProjectPath(self.cwd_abs, jcw);
+            break :blk cwd_owned orelse jcw;
+        } else self.cwd_abs;
         // A brand-new project may not exist on disk yet — create it so the
         // agent (git, tools) has a working directory.
         if (job.cwd) |_| std.Io.Dir.cwd().createDirPath(self.io, cwd) catch {};
@@ -4145,6 +4265,10 @@ fn readAgentFile(alloc: std.mem.Allocator, io: std.Io, base_dir: []const u8, nam
         defer out.deinit();
         const res = shell.exec(self.alloc, self.io, shell.defaultConfig(), command, .{
             .timeout = 30,
+            // The session's project dir ("!" commands run where the model's
+            // tools run) — not the process cwd, which stays at the directory
+            // `ycode gui` was started from.
+            .cwd = self.sessionCwd(),
         }, &out) catch {
             self.fail(job.id, "bash", "failed to spawn shell") catch {};
             return;

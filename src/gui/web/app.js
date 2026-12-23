@@ -637,6 +637,14 @@ async function newSession(cwd) {
   if (r3.success) reduce(state, r3);
   // Make the freshly-created project visible in the sidebar tree.
   if (cwd) state.openProjects[cwd] = true;
+  // Tell the user WHICH directory the new session actually lives in — the
+  // backend resolves relative / ~-prefixed / mixed-separator paths, so the
+  // typed value and the real cwd can differ; show the resolved one.
+  if (cwd && r0.success && r0.data && r0.data.cwd) {
+    appendSystem(state, `新会话 · 工作目录 ${r0.data.cwd}`);
+  } else if (!r1.success) {
+    appendSystem(state, `新建会话失败：${r1.error || '?'}`);
+  }
   paint();
 }
 

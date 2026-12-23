@@ -96,6 +96,12 @@ pub const ExecOptions = struct {
     abort_ctx: ?*anyopaque = null,
     /// Environment map override (null = inherit).
     env_map: ?*const process.Environ.Map = null,
+    /// Working directory for the child (null = inherit the process cwd).
+    /// The bash/powershell tools pass the SESSION's cwd here: a GUI session
+    /// created in another project must run its commands THERE, not in the
+    /// directory `ycode gui` was started from (the process cwd never changes
+    /// after startup — only exec_ctx.cwd does).
+    cwd: ?[]const u8 = null,
 };
 
 pub const ExecResult = struct {
@@ -300,18 +306,27 @@ pub fn exec(alloc: std.mem.Allocator, io: Io, config: ShellConfig, command: []co
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const env_map: ?*const process.Environ.Map = childEnv(arena_state.allocator(), opts) catch null;
+    // Child cwd: the session's project dir when given (".", an empty cwd or
+    // a null one all mean inherit). SpawnOptions.cwd takes a path string —
+    // POSIX chdir()s after fork, Windows passes it to CreateProcessW.
+    const child_cwd: process.Child.Cwd = if (opts.cwd) |c|
+        (if (c.len > 0 and !std.mem.eql(u8, c, ".")) .{ .path = c } else .inherit)
+    else
+        .inherit;
     const spawn_opts: process.SpawnOptions = if (builtin.os.tag == .windows) .{
         .argv = argv,
         .stdin = .ignore,
         .stdout = if (want_pipe) .pipe else .ignore,
         .stderr = if (want_pipe) .pipe else .ignore,
         .environ_map = env_map,
+        .cwd = child_cwd,
     } else .{
         .argv = argv,
         .stdin = .ignore,
         .stdout = if (want_pipe) .pipe else .ignore,
         .stderr = if (want_pipe) .pipe else .ignore,
         .environ_map = env_map,
+        .cwd = child_cwd,
     };
     var child = platform.spawnNoTty(alloc, io, spawn_opts) catch return error.SpawnFailed;
     // On Windows the process-group concept is unused (taskkill /T handles

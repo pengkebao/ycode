@@ -12636,6 +12636,9 @@ pub const TUI = struct {
         defer out.deinit();
         const res = shell.exec(self.alloc, self.io, shell.defaultConfig(), command, .{
             .timeout = 30,
+            // The TUI's project dir (the events hook above already passes
+            // it as .cwd) — matches what the model's bash tool sees.
+            .cwd = self.cwd_abs,
         }, &out) catch {
             self.note("{s}", .{"failed to spawn shell"});
             return;

@@ -72,6 +72,16 @@ def active_map():
 # The user's real setting — restored on exit no matter what (the Web page
 # writes +/- modifiers; so does this script).
 orig = rpc("get_settings", **({"cwd": CWD} if CWD else {}))["data"]["settings"].get("defaultTools")
+# A clean agent dir has no defaultTools; the OFF write then resolves to the
+# bare 8-item default set (no grep/find/ls/tool_search) and the "non-default
+# built-ins stay active" check below would fail for a reason unrelated to
+# the switches. Seed the user-typical +tools first so the check exercises
+# what it means to exercise (switches must not touch them).
+if orig is None:
+    post({"type": "set_setting", "id": "e2e-seed", "key": "defaultTools",
+          "value": ["+grep", "+find", "+ls", "+tool_search"], "scope": "global"})
+    time.sleep(0.3)
+    orig = rpc("get_settings", **({"cwd": CWD} if CWD else {}))["data"]["settings"].get("defaultTools")
 import atexit
 atexit.register(lambda: post({"type": "set_setting", "id": "e2e-restore", "key": "defaultTools", "value": orig, "scope": "global"}))
 print("original defaultTools:", orig)

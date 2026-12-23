@@ -18,7 +18,7 @@ import os, pty, select, sys, time, json, threading, fcntl, struct, termios, re
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import pyte
 
-BIN = sys.argv[1]
+BIN = os.path.abspath(sys.argv[1])
 ROWS, COLS = 30, 110
 
 def run_case(key_name: str, mode: str, want_dialog: bool, want_ran: bool) -> bool:

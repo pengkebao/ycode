@@ -1306,7 +1306,7 @@ test "fetch_content: gzip-compressed HTML response is decompressed cleanly and T
 
     const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/", .{srv.port});
     defer alloc.free(url);
-    const got = try web.httpGet(alloc, io, .empty, url, 1024 * 1024, null, null);
+    const got = try web.httpGet(alloc, io, .empty, url, 1024 * 1024, null, null, null);
     defer alloc.free(got.body);
     defer alloc.free(got.content_type);
 

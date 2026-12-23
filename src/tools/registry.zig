@@ -504,6 +504,10 @@ fn executeBash(_: *const Tool, args_json: []const u8, ctx: *ExecutionContext) To
         .abort_ctx = ctx.abort_ctx,
         .on_data = ctx.on_output,
         .on_data_ctx = ctx.on_output_ctx,
+        // Run in the SESSION's project dir, not the process cwd: a GUI
+        // session created in another project (new_session cwd / switch)
+        // must execute its commands there.
+        .cwd = ctx.cwd,
     }, &out) catch |e| {
         return .{
             .content = std.fmt.allocPrint(ctx.alloc, "error: {s}", .{@errorName(e)}) catch "",
@@ -611,6 +615,7 @@ fn executePowerShell(_: *const Tool, args_json: []const u8, ctx: *ExecutionConte
         .abort_ctx = ctx.abort_ctx,
         .on_data = ctx.on_output,
         .on_data_ctx = ctx.on_output_ctx,
+        .cwd = ctx.cwd,
     }, &out) catch |e| {
         return .{
             .content = std.fmt.allocPrint(ctx.alloc, "error: {s}", .{@errorName(e)}) catch "",
