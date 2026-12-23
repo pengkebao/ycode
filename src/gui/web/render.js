@@ -813,12 +813,17 @@ export class Renderer {
       head.className = 'proj' + (open ? ' open' : '');
       head.title = p.cwd;
       const pname = p.name || p.cwd;
-      head.innerHTML = `<button class="toggle" type="button"><span class="caret">▸</span><span class="t"></span><span class="n"></span></button><button class="add" type="button" title="在此项目新建会话">＋</button>`;
+      head.innerHTML = `<button class="toggle" type="button"><span class="caret">▸</span><span class="t"></span><span class="n"></span></button><button class="add" type="button" title="在此项目新建会话">＋</button><button class="proj-del" type="button" title="删除此项目（仅会话记录）">×</button>`;
       head.querySelector('.t').textContent = pname;
       head.querySelector('.n').textContent = p.sessions.length;
       head.querySelector('.toggle').addEventListener('click', () => this.onToggleProject && this.onToggleProject(p.cwd));
       // The ＋ starts a new chat in THIS project.
       head.querySelector('.add').addEventListener('click', () => this.onNewProject && this.onNewProject(p.cwd));
+      // The × removes the project's session records (not the project files).
+      head.querySelector('.proj-del').addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.onDeleteProject && this.onDeleteProject(p);
+      });
       nav.appendChild(head);
       if (open) {
         for (const x of p.sessions) nav.appendChild(sessionBtn(x));

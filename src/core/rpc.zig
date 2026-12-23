@@ -74,6 +74,7 @@ fn isReadOnlyCommand(t: []const u8) bool {
         std.mem.eql(u8, t, "search_files") or
         std.mem.eql(u8, t, "list_themes") or
         std.mem.eql(u8, t, "get_settings") or
+        std.mem.eql(u8, t, "list_trash") or
         std.mem.eql(u8, t, "catalog_json");
 }
 
@@ -1192,9 +1193,13 @@ pub const Rpc = struct {
             if (job.text) |t| self.alloc.free(t);
             job.text = null;
         }
-        // revert_file / delete_session carry a path in `name` too; don't let
-        // it leak into `text`.
-        if (std.mem.eql(u8, type_raw, "revert_file") or std.mem.eql(u8, type_raw, "delete_session")) {
+        // revert_file / delete_session / delete_project / list_trash /
+        // restore_trash / purge_trash carry a path or id in `name` too; don't
+        // let it leak into `text`.
+        if (std.mem.eql(u8, type_raw, "revert_file") or std.mem.eql(u8, type_raw, "delete_session") or
+            std.mem.eql(u8, type_raw, "delete_project") or std.mem.eql(u8, type_raw, "list_trash") or
+            std.mem.eql(u8, type_raw, "restore_trash") or std.mem.eql(u8, type_raw, "purge_trash"))
+        {
             job.name = self.strField(v.value, "name");
             if (job.text) |t| self.alloc.free(t);
             job.text = null;
@@ -1368,7 +1373,8 @@ pub const Rpc = struct {
         get_session_stats, export_html, switch_session, clone, get_entries,
         get_tree, get_last_assistant_text, set_session_name, get_messages,
         list_sessions, list_projects,
-        get_commands, takeover_session, delete_session, get_changes, revert_file, search_files,
+        get_commands, takeover_session, delete_session, delete_project, list_trash, restore_trash, purge_trash,
+        get_changes, revert_file, search_files,
         peek_messages, list_themes, set_theme, get_settings, set_setting,
         set_provider, set_mcp, set_memory, set_agent, fetch_models, catalog_json, unknown,
     } {
@@ -1404,6 +1410,10 @@ pub const Rpc = struct {
         else if (std.mem.eql(u8, t, "get_messages")) .get_messages
         else if (std.mem.eql(u8, t, "get_commands")) .get_commands
         else if (std.mem.eql(u8, t, "delete_session")) .delete_session
+        else if (std.mem.eql(u8, t, "delete_project")) .delete_project
+        else if (std.mem.eql(u8, t, "list_trash")) .list_trash
+        else if (std.mem.eql(u8, t, "restore_trash")) .restore_trash
+        else if (std.mem.eql(u8, t, "purge_trash")) .purge_trash
         else if (std.mem.eql(u8, t, "list_sessions")) .list_sessions
         else if (std.mem.eql(u8, t, "list_projects")) .list_projects
         else if (std.mem.eql(u8, t, "takeover_session")) .takeover_session
@@ -1622,6 +1632,26 @@ pub const Rpc = struct {
             .delete_session => {
 
                 self.cmdDeleteSession(job) catch {};
+
+            },
+            .delete_project => {
+
+                self.cmdDeleteProject(job) catch {};
+
+            },
+            .list_trash => {
+
+                self.cmdListTrash(job) catch {};
+
+            },
+            .restore_trash => {
+
+                self.cmdRestoreTrash(job) catch {};
+
+            },
+            .purge_trash => {
+
+                self.cmdPurgeTrash(job) catch {};
 
             },
             .get_commands => {
@@ -4983,6 +5013,278 @@ fn readAgentFile(alloc: std.mem.Allocator, io: std.Io, base_dir: []const u8, nam
             cwd_dir.deleteFile(self.io, h) catch {};
         }
         self.ok(job.id, "delete_session") catch {};
+    }
+
+    /// delete_project: move a project's SESSION BUCKET into the TRASH —
+    /// `sessions/--<encodeCwd(cwd)>--/` is renamed to
+    /// `<base_dir>/trash/<unix-ms>--<encodeCwd(cwd)>` (a sibling of sessions/,
+    /// NOT inside it, so listProjects never sees it).
+    ///
+    /// Two-level deletion (user request):
+    ///   1. Sidebar × / this command  → bucket moves to the trash (recoverable
+    ///      from the settings page's 回收站 section, or by hand: rename the
+    ///      directory back under sessions/).
+    ///   2. Settings → 回收站 → 彻底删除 → purge_trash (deleteTree, permanent).
+    ///
+    /// The project's own directory on disk is NEVER touched. Session files
+    /// are the only data; a user who also wants the project files gone
+    /// deletes them themselves.
+    ///
+    /// Guards (mirror cmdDeleteSession): the ACTIVE session and sessions
+    /// another live process holds are refused — the whole move fails, nothing
+    /// is renamed. The UI moves the open session elsewhere first (newChatHere).
+    ///
+    /// `name` = the project cwd (the same string list_projects reported).
+    /// The bucket is re-derived with encodeCwd, never taken from the request,
+    /// so a crafted path cannot escape sessions_dir.
+    fn cmdDeleteProject(self: *Rpc, job: *const Job) !void {
+        const cwd = job.name orelse {
+            self.fail(job.id, "delete_project", "missing \"name\" (project cwd)") catch {};
+            return;
+        };
+        if (cwd.len == 0) {
+            self.fail(job.id, "delete_project", "empty project cwd") catch {};
+            return;
+        }
+        const enc = ss.Store.encodeCwd(self.alloc, cwd) catch {
+            self.fail(job.id, "delete_project", "cannot encode cwd") catch {};
+            return;
+        };
+        defer self.alloc.free(enc);
+        const bucket = std.fmt.allocPrint(self.alloc, "{s}/--{s}--", .{ self.sessions_dir, enc }) catch {
+            self.fail(job.id, "delete_project", "out of memory") catch {};
+            return;
+        };
+        defer self.alloc.free(bucket);
+
+        // The bucket must exist and be a directory inside sessions_dir.
+        var bdir = std.Io.Dir.openDirAbsolute(self.io, bucket, .{ .iterate = true }) catch {
+            self.fail(job.id, "delete_project", "no such project") catch {};
+            return;
+        };
+        defer bdir.close(self.io);
+
+        // Guard pass: refuse when the active session or a live foreign lock
+        // lives in this bucket. Nothing moves on refusal.
+        var it = bdir.iterateAssumeFirstIteration();
+        while (true) {
+            const e = it.next(self.io) catch break orelse break;
+            if (e.kind != .file) continue;
+            if (!std.mem.endsWith(u8, e.name, ".jsonl")) continue;
+            const spath = std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ bucket, e.name }) catch continue;
+            defer self.alloc.free(spath);
+            if (self.currentSessionPath()) |cur| {
+                if (std.mem.eql(u8, cur, spath)) {
+                    self.fail(job.id, "delete_project", "session is active") catch {};
+                    return;
+                }
+            }
+            const lp = sl.lockPath(self.alloc, spath) catch continue;
+            defer self.alloc.free(lp);
+            if (sl.readHolderPub(self.alloc, self.io, lp)) |h| {
+                defer sl.freeHolder(self.alloc, h);
+                if (h.pid != self.lock_pid and sl.processAlive(h.pid)) {
+                    var hbuf: [holder_json_buf_len]u8 = undefined;
+                    self.failData(job.id, "delete_project", "locked", writeHolderJson(&hbuf, h)) catch {};
+                    return;
+                }
+            } else |_| {}
+        }
+
+        // Move: <base_dir>/trash/<unix-ms>--<enc>. The trash dir is created
+        // on demand. A same-ms collision (two deletes in the same millisecond)
+        // appends a counter so the second rename does not clobber the first.
+        const trash_dir = std.fmt.allocPrint(self.alloc, "{s}/trash", .{self.cfg.base_dir}) catch {
+            self.fail(job.id, "delete_project", "out of memory") catch {};
+            return;
+        };
+        defer self.alloc.free(trash_dir);
+        std.Io.Dir.cwd().createDirPath(self.io, trash_dir) catch {
+            self.fail(job.id, "delete_project", "cannot create trash dir") catch {};
+            return;
+        };
+        const ms = ss.nowMs(self.io);
+        var target = std.fmt.allocPrint(self.alloc, "{s}/{d}--{s}", .{ trash_dir, ms, enc }) catch {
+            self.fail(job.id, "delete_project", "out of memory") catch {};
+            return;
+        };
+        defer self.alloc.free(target);
+        var tries: usize = 0;
+        while (tries < 64) : (tries += 1) {
+            std.Io.Dir.renameAbsolute(bucket, target, self.io) catch |err| {
+                // Already exists (same-ms collision): suffix and retry.
+                if (err == error.PathAlreadyExists or err == error.AccessDenied) {
+                    const alt = std.fmt.allocPrint(self.alloc, "{s}/{d}--{s}-{d}", .{ trash_dir, ms, enc, tries + 1 }) catch continue;
+                    self.alloc.free(target);
+                    target = alt;
+                    continue;
+                }
+                self.fail(job.id, "delete_project", "cannot move to trash") catch {};
+                return;
+            };
+            break;
+        } else {
+            self.fail(job.id, "delete_project", "cannot move to trash") catch {};
+            return;
+        }
+
+        var o = std.array_list.Managed(u8).init(self.alloc);
+        defer o.deinit();
+        try o.print("{{\"trash\":\"{s}\"}}", .{target});
+        self.okData(job.id, "delete_project", o.items) catch {};
+    }
+
+    /// list_trash: enumerate `<base_dir>/trash/*` — one row per trashed
+    /// project bucket. `name` = the trash dir's basename (`<ms>--<enc>`);
+    /// `cwd`/`project` are decoded best-effort from the session files'
+    /// headers inside (the dir name's enc is lossy for '/' and '\\' — the
+    /// headers carry the real cwd). `sessions` = the jsonl files inside.
+    fn cmdListTrash(self: *Rpc, job: *const Job) !void {
+        const trash_dir = std.fmt.allocPrint(self.alloc, "{s}/trash", .{self.cfg.base_dir}) catch {
+            self.fail(job.id, "delete_project", "out of memory") catch {};
+            return;
+        };
+        defer self.alloc.free(trash_dir);
+        var tdir = std.Io.Dir.openDirAbsolute(self.io, trash_dir, .{ .iterate = true }) catch {
+            // No trash yet: an empty list, not an error.
+            self.okData(job.id, "list_trash", "{\"items\":[]}") catch {};
+            return;
+        };
+        defer tdir.close(self.io);
+
+        var o = std.array_list.Managed(u8).init(self.alloc);
+        defer o.deinit();
+        try o.appendSlice("{\"items\":[");
+        var first = true;
+        var it = tdir.iterateAssumeFirstIteration();
+        while (true) {
+            const e = it.next(self.io) catch break orelse break;
+            if (e.kind != .directory) continue;
+            // Only our own buckets: `<ms>--<enc>` (a leading digit run, then
+            // "--"). Foreign dirs in trash/ are skipped.
+            const dash2 = std.mem.indexOf(u8, e.name, "--") orelse continue;
+            if (dash2 == 0) continue;
+            const ms_part = e.name[0..dash2];
+            {
+                var all_digit = ms_part.len > 0;
+                for (ms_part) |ch| if (!std.ascii.isDigit(ch)) { all_digit = false; break; };
+                if (!all_digit) continue;
+            }
+            const ms = std.fmt.parseInt(i64, ms_part, 10) catch continue;
+
+            const sub = std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ trash_dir, e.name }) catch continue;
+            defer self.alloc.free(sub);
+            // Decode the real cwd from the first session file's header.
+            var cwd_dec: ?[]u8 = null;
+            var n_sessions: usize = 0;
+            var sdir = std.Io.Dir.openDirAbsolute(self.io, sub, .{ .iterate = true }) catch continue;
+            var sit = sdir.iterateAssumeFirstIteration();
+            while (true) {
+                const se = sit.next(self.io) catch break orelse break;
+                if (se.kind != .file) continue;
+                if (!std.mem.endsWith(u8, se.name, ".jsonl")) continue;
+                n_sessions += 1;
+                if (cwd_dec == null) {
+                    const spath = std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ sub, se.name }) catch continue;
+                    defer self.alloc.free(spath);
+                    cwd_dec = ss.headerCwd(self.alloc, self.io, spath);
+                }
+            }
+            sdir.close(self.io);
+
+            if (!first) try o.append(',');
+            first = false;
+            try o.appendSlice("{\"name\":");
+            try escape(&o, e.name);
+            try o.appendSlice(",\"deletedAt\":");
+            try o.print("{d}", .{ms});
+            try o.appendSlice(",\"sessions\":");
+            try o.print("{d}", .{n_sessions});
+            if (cwd_dec) |c| {
+                try o.appendSlice(",\"cwd\":");
+                try escape(&o, c);
+                self.alloc.free(c);
+            }
+            try o.appendSlice("}");
+        }
+        try o.appendSlice("]}");
+        self.okData(job.id, "list_trash", o.items) catch {};
+    }
+
+    /// restore_trash: move a trashed bucket back under sessions/ as
+    /// `--<enc>--`. `name` = the trash dir basename (from list_trash).
+    /// Refuses when the target bucket already exists (the project was
+    /// re-created meanwhile — merging two buckets is ambiguous).
+    fn cmdRestoreTrash(self: *Rpc, job: *const Job) !void {
+        const name = job.name orelse {
+            self.fail(job.id, "restore_trash", "missing \"name\" (trash dir)") catch {};
+            return;
+        };
+        const trash_dir = std.fmt.allocPrint(self.alloc, "{s}/trash", .{self.cfg.base_dir}) catch {
+            self.fail(job.id, "restore_trash", "out of memory") catch {};
+            return;
+        };
+        defer self.alloc.free(trash_dir);
+        const src = std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ trash_dir, name }) catch {
+            self.fail(job.id, "restore_trash", "out of memory") catch {};
+            return;
+        };
+        defer self.alloc.free(src);
+        // The bucket name is `<ms>--<enc>`; rebuild `--<enc>--`.
+        const dash2 = std.mem.indexOf(u8, name, "--") orelse {
+            self.fail(job.id, "restore_trash", "bad trash name") catch {};
+            return;
+        };
+        const enc = name[dash2 + 2 ..];
+        const bucket = std.fmt.allocPrint(self.alloc, "{s}/--{s}--", .{ self.sessions_dir, enc }) catch {
+            self.fail(job.id, "restore_trash", "out of memory") catch {};
+            return;
+        };
+        defer self.alloc.free(bucket);
+        // Target must not exist.
+        if (std.Io.Dir.openDirAbsolute(self.io, bucket, .{}) catch null != null) {
+            self.fail(job.id, "restore_trash", "project already exists") catch {};
+            return;
+        }
+        std.Io.Dir.renameAbsolute(src, bucket, self.io) catch {
+            self.fail(job.id, "restore_trash", "cannot restore") catch {};
+            return;
+        };
+        self.ok(job.id, "restore_trash") catch {};
+    }
+
+    /// purge_trash: PERMANENTLY delete one trashed bucket (deleteTree).
+    /// `name` = the trash dir basename. This is the "real delete" — the
+    /// session files are gone for good.
+    fn cmdPurgeTrash(self: *Rpc, job: *const Job) !void {
+        const name = job.name orelse {
+            self.fail(job.id, "purge_trash", "missing \"name\" (trash dir)") catch {};
+            return;
+        };
+        const trash_dir = std.fmt.allocPrint(self.alloc, "{s}/trash", .{self.cfg.base_dir}) catch {
+            self.fail(job.id, "purge_trash", "out of memory") catch {};
+            return;
+        };
+        defer self.alloc.free(trash_dir);
+        const target = std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ trash_dir, name }) catch {
+            self.fail(job.id, "purge_trash", "out of memory") catch {};
+            return;
+        };
+        defer self.alloc.free(target);
+        // Must be inside trash/ and a real directory (no path traversal).
+        if (std.mem.indexOf(u8, name, "/") != null or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) {
+            self.fail(job.id, "purge_trash", "bad trash name") catch {};
+            return;
+        }
+        _ = std.Io.Dir.openDirAbsolute(self.io, target, .{}) catch {
+            self.fail(job.id, "purge_trash", "no such trash entry") catch {};
+            return;
+        };
+        std.Io.Dir.cwd().deleteTree(self.io, target) catch {
+            self.fail(job.id, "purge_trash", "cannot delete") catch {};
+            return;
+        };
+        self.ok(job.id, "purge_trash") catch {};
     }
 
     fn cmdGetCommands(self: *Rpc, job: *const Job) !void {

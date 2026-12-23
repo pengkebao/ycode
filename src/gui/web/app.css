@@ -279,6 +279,13 @@ button, select, textarea, input { font: inherit; color: inherit; }
 }
 .proj:hover .add { opacity: 1; }
 .proj .add:hover { color: var(--accent); }
+.proj .proj-del {
+  flex-shrink: 0; width: 22px; background: none; border: 0; cursor: pointer;
+  color: var(--ink-dim); font-size: 14px; line-height: 1; padding: 6px 4px;
+  opacity: 0; transition: opacity 0.1s;
+}
+.proj:hover .proj-del { opacity: 1; }
+.proj .proj-del:hover { color: var(--error); }
 .proj ~ .sess { padding-left: 22px; }
 .side-foot { padding: 6px 12px; border-top: 1px solid var(--line); font-family: var(--mono); font-size: 11px; }
 .side-foot .ver { color: var(--ink-dim); margin-right: 10px; }

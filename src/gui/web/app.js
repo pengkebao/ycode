@@ -8,6 +8,7 @@
 import { initialState, reduce, appendUser, appendSystem, appendError } from './state.js';
 import { Renderer } from './render.js';
 import { initSettings, settingsOpen, settingsOnSessionChanged } from './settings.js';
+import { escapeHtml, confirmDialog } from './dialog.js';
 
 const state = initialState();
 const r = new Renderer(state, document);
@@ -1115,47 +1116,6 @@ window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && themeOpen)
 r.onSelectSession = (x) => selectSession(x);
 r.onSwitchTab = (tag) => switchTab(tag);
 r.onCloseTab = (tag) => closeTab(tag);
-// Styled confirm() built on <dialog #confirm-dialog>. Resolves true when the
-// user confirmed. `opts`: { title, message (may contain <b>…</b>), okText,
-// danger, icon (a glyph for the chip), meta ([{k,v}] rows shown under the
-// message, e.g. the file path being removed) }.
-function escapeHtml(s) { return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
-function confirmDialog(opts) {
-  const dlg = document.getElementById('confirm-dialog');
-  const icon = document.getElementById('confirm-icon');
-  const title = document.getElementById('confirm-title');
-  const body = document.getElementById('confirm-body');
-  const meta = document.getElementById('confirm-meta');
-  const ok = document.getElementById('confirm-ok');
-  const cancel = document.getElementById('confirm-cancel');
-  dlg.classList.toggle('danger', !!opts.danger);
-  icon.textContent = opts.icon || (opts.danger ? '!' : '?');
-  title.textContent = opts.title || '确认';
-  body.innerHTML = opts.message || '';
-  ok.textContent = opts.okText || '确定';
-  ok.classList.toggle('solid', !!opts.danger);
-  if (opts.meta?.length) {
-    meta.hidden = false;
-    meta.textContent = '';
-    for (const row of opts.meta) {
-      const d = document.createElement('div');
-      const k = document.createElement('span'); k.className = 'k'; k.textContent = row.k + '  ';
-      const v = document.createElement('span'); v.className = 'v'; v.textContent = row.v;
-      d.appendChild(k); d.appendChild(v); meta.appendChild(d);
-    }
-  } else meta.hidden = true;
-  return new Promise((resolve) => {
-    let done = false;
-    const finish = (val) => { if (done) return; done = true; dlg.close(); resolve(val); };
-    ok.onclick = () => finish(true);
-    cancel.onclick = () => finish(false);
-    dlg.oncancel = (e) => { e.preventDefault(); finish(false); };   // Esc
-    dlg.onclick = (e) => { if (e.target === dlg) finish(false); };  // backdrop
-    dlg.showModal();
-    ok.focus();
-  });
-}
-
 // Sidebar "×": delete a session. The server refuses the ACTIVE session and
 // one another live process holds; both come back as errors. Deleting the
 // session that is open would leave the page on a dead store, so we start a
@@ -1199,6 +1159,46 @@ r.onToggleProject = (cwd) => {
   paint();
 };
 r.onNewProject = (cwd) => newSession(cwd);
+// Sidebar project ×: move the project's SESSION records to the TRASH — the
+// project directory on disk is never touched. Recover from 设置 → 回收站,
+// or permanently delete there. If the project holds the open session, start
+// a fresh chat first (the server refuses the active session).
+r.onDeleteProject = async (p) => {
+  const name = p.name || p.cwd;
+  const n = (p.sessions || []).length;
+  const okGo = await confirmDialog({
+    title: '删除这个项目？',
+    message: `项目 <b>${escapeHtml(name)}</b> 的 ${n} 个会话记录将移入回收站，<b>项目文件不受影响</b>。` +
+      `<br><span class="mut">可在 设置 → 回收站 中还原或彻底删除。</span>`,
+    okText: '移入回收站',
+    danger: true,
+    icon: '×',
+    meta: [
+      { k: '项目', v: name },
+      { k: '会话', v: `${n} 个` },
+      { k: '路径', v: p.cwd },
+    ],
+  });
+  if (!okGo) return;
+  // The active session may live in this project: move to a fresh chat in the
+  // same project first, so the server's "session is active" guard never trips.
+  const activeIn = (p.sessions || []).some((x) => x.id === state.session?.id);
+  if (activeIn) await newChatHere();
+  const r1 = await rpc('delete_project', { name: p.cwd });
+  if (!r1.success) {
+    appendSystem(state, r1.error === 'locked' ? '无法删除：有会话正在其它窗口中使用' : `删除项目失败：${r1.error || ''}`);
+    paint();
+    return;
+  }
+  // Drop it from the local view immediately; list_projects is authoritative.
+  state.projects = (state.projects || []).filter((x) => x.cwd !== p.cwd);
+  delete state.openProjects[p.cwd];
+  const [r2, r3] = await Promise.all([rpc('list_sessions'), rpc('list_projects')]);
+  if (r2.success) reduce(state, r2);
+  if (r3.success) reduce(state, r3);
+  appendSystem(state, `已将项目「${name}」的会话记录移入回收站（项目文件保留）`);
+  paint();
+};
 r.onApprove = async (callId, allow) => {
   await fetch('/api/approve', {
     method: 'POST', headers: { 'content-type': 'application/json' },

@@ -60,6 +60,7 @@ const assets = [_]Asset{
     .{ .path = "/state.js", .mime = JS, .body = @embedFile("web/state.js") },
     .{ .path = "/render.js", .mime = JS, .body = @embedFile("web/render.js") },
     .{ .path = "/settings.js", .mime = JS, .body = @embedFile("web/settings.js") },
+    .{ .path = "/dialog.js", .mime = JS, .body = @embedFile("web/dialog.js") },
     .{ .path = "/markdown.js", .mime = JS, .body = @embedFile("web/markdown.js") },
     // PWA (issue #21): manifest + service worker + icons. The SW does ALL
     // caching (the server still sends no-store on these, matching the rest).

@@ -8,6 +8,8 @@
 // page just hides #settings-page, so an in-flight turn keeps streaming and
 // re-paints on the way back.
 
+import { escapeHtml, confirmDialog } from './dialog.js';
+
 const SECTIONS = [
   // [group, id, title, keywords, render(data, el, api)]
   { group: '基础设置', id: 'general', title: '常规', kw: '默认 模型 思考 压缩 记忆 审批 搜索 工具 消息', render: renderGeneral },
@@ -19,6 +21,7 @@ const SECTIONS = [
   { group: 'Agent 能力', id: 'skills', title: '技能', kw: 'skills 技能 插件', render: renderSkills },
   { group: 'Agent 能力', id: 'subagents', title: '子代理', kw: 'subagent 子代理 代理 agent 委派 审查', render: renderSubagents },
   { group: '项目', id: 'project', title: '项目设置', kw: 'project 项目 当前 覆盖', render: renderProject },
+  { group: '其他', id: 'trash', title: '回收站', kw: 'trash 回收站 删除 还原 恢复 restore purge', render: renderTrash },
   { group: '其他', id: 'about', title: '关于', kw: 'about 版本 version 信息', render: renderAbout },
 ];
 
@@ -337,6 +340,7 @@ function sectionDesc(id) {
     case 'mcp': return 'MCP 服务器（~/.ycode/mcp.json + 项目 .ycode/mcp.json）。';
     case 'skills': return '已发现的技能（/skill:name 可调用）。';
     case 'project': return `当前项目的覆盖设置（${(data && data.projectCwd) || ''}）。`;
+    case 'trash': return '已删除项目的会话记录（~/.ycode/trash/）。可还原，也可彻底删除。项目文件不受影响。';
     case 'about': return '版本与运行信息。';
     default: return '';
   }
@@ -913,7 +917,7 @@ function paintModelsDetail(d, detail, api2) {
 
   delBtn.addEventListener('click', async () => {
     if (!p) return;
-    if (!confirm('删除供应商 ' + (p.name || p.id) + '？')) return;
+    if (!(await confirmDialog({ title: '删除供应商', message: '删除供应商 <b>' + escapeHtml(p.name || p.id) + '</b>？其下的自定义模型将一并消失。', okText: '删除', danger: true, icon: '×' }))) return;
     delBtn.disabled = true;
     const r = await api2.rpc('set_provider', { action: 'remove', providerId: p.id });
     delBtn.disabled = false;
@@ -984,7 +988,7 @@ function renderMemory(d, el, api2) {
       rm.textContent = '✕';
       rm.title = '删除这条记忆';
       rm.addEventListener('click', async () => {
-        if (!confirm('删除这条记忆？\n' + e.text)) return;
+        if (!(await confirmDialog({ title: '删除这条记忆', message: escapeHtml(e.text.slice(0, 200)), okText: '删除', danger: true, icon: '×' }))) return;
         const r = await api2.rpc('set_memory', { action: 'forget', scope, target: 'long_term', needle: e.text, cwd: targetProjectCwd() });
         if (!r.success) { api2.toast(r.error || '删除失败', true); return; }
         api2.toast('已删除', false);
@@ -1310,7 +1314,7 @@ function renderMcp(d, el, api2) {
       del.textContent = '✕';
       del.title = '删除';
       del.addEventListener('click', async () => {
-        if (!confirm('删除 MCP 服务器 ' + s.name + '（' + (scope === 'project' ? '项目' : '全局') + '）？')) return;
+        if (!(await confirmDialog({ title: '删除 MCP 服务器', message: '删除 <b>' + escapeHtml(s.name) + '</b>（' + (scope === 'project' ? '项目' : '全局') + '）？', okText: '删除', danger: true, icon: '×' }))) return;
         const r = await api2.rpc('set_mcp', { action: 'remove', name: s.name, scope, cwd: targetProjectCwd() });
         if (!r.success) { api2.toast(r.error || '删除失败', true); return; }
         api2.toast('已删除', false);
@@ -1578,7 +1582,7 @@ function renderSubagents(d, el, api2) {
       del.textContent = '✕';
       del.title = '删除';
       del.addEventListener('click', async () => {
-        if (!confirm('删除子代理 ' + s.name + '（' + (scope === 'project' ? '项目' : '全局') + '）？')) return;
+        if (!(await confirmDialog({ title: '删除子代理', message: '删除 <b>' + escapeHtml(s.name) + '</b>（' + (scope === 'project' ? '项目' : '全局') + '）？', okText: '删除', danger: true, icon: '×' }))) return;
         const r = await api2.rpc('set_agent', { action: 'remove', name: s.name, scope, cwd: targetProjectCwd() });
         if (!r.success) { api2.toast(r.error || '删除失败', true); return; }
         api2.toast('已删除', false);
@@ -1799,6 +1803,74 @@ function renderProject(d, el, api2) {
     await refreshSettings(api2);
   }, 'false = 只用项目 mcp.json');
   el.appendChild(elMsg('项目设置只影响当前项目（<项目>/.ycode/settings.json），不影响全局。其余覆盖项可直接编辑该文件。'));
+}
+
+// ---- 回收站 ------------------------------------------------------------------
+// Deleted projects' session buckets live under <base_dir>/trash/<ms>--<enc>/.
+// Two-level deletion: sidebar × moves here (recoverable); 彻底删除 here is
+// permanent (purge_trash → deleteTree). The project's own files are never
+// touched by either.
+async function renderTrash(d, el, api2) {
+  const r = await api2.rpc('list_trash');
+  if (!r.success) {
+    el.appendChild(elMsg('读取回收站失败：' + (r.error || '?')));
+    return;
+  }
+  const items = (r.data && r.data.items) || [];
+  if (!items.length) {
+    el.appendChild(elMsg('回收站是空的。侧栏项目行的 × 会把项目的会话记录移到这里。'));
+    return;
+  }
+  for (const it of items) {
+    const card = document.createElement('div');
+    card.className = 'prov-card';
+    const nm = document.createElement('div');
+    nm.className = 'prov-name';
+    nm.textContent = it.cwd || it.name;
+    card.appendChild(nm);
+    const meta = document.createElement('div');
+    meta.className = 'prov-meta';
+    const when = it.deletedAt ? new Date(it.deletedAt).toLocaleString() : '';
+    meta.textContent = `${it.sessions} 个会话` + (when ? ' · 删除于 ' + when : '') + (it.cwd ? ' · ' + it.cwd : '');
+    card.appendChild(meta);
+    const btns = document.createElement('div');
+    btns.className = 'prov-actions';
+    const rb = document.createElement('button');
+    rb.className = 'btn ghost';
+    rb.textContent = '还原';
+    rb.addEventListener('click', async () => {
+      const rr = await api2.rpc('restore_trash', { name: it.name });
+      if (!rr.success) { api2.toast('还原失败：' + (rr.error || '?'), true); return; }
+      api2.toast('已还原「' + (it.cwd || it.name) + '」');
+      // The sidebar project list changed: refresh it + re-render this section.
+      api2.state && api2.state.projects !== undefined && refreshProjectsAfterTrash(api2);
+      render();
+    });
+    const pb = document.createElement('button');
+    pb.className = 'btn danger';
+    pb.textContent = '彻底删除';
+    pb.addEventListener('click', async () => {
+      if (!(await confirmDialog({ title: '彻底删除', message: '彻底删除「<b>' + escapeHtml(it.cwd || it.name) + '</b>」的 ' + it.sessions + ' 个会话记录？<br><span class="mut">此操作不可恢复。</span>', okText: '彻底删除', danger: true, icon: '×' }))) return;
+      const rr = await api2.rpc('purge_trash', { name: it.name });
+      if (!rr.success) { api2.toast('删除失败：' + (rr.error || '?'), true); return; }
+      api2.toast('已彻底删除');
+      render();
+    });
+    btns.appendChild(rb);
+    btns.appendChild(pb);
+    card.appendChild(btns);
+    el.appendChild(card);
+  }
+}
+
+// After a trash restore/delete, refresh the sidebar's project list so the
+// restored project reappears (or stays gone) without a page reload.
+function refreshProjectsAfterTrash(api2) {
+  api2.rpc('list_projects').then((r) => {
+    if (r.success && api2.state) {
+      api2.state.projects = (r.data && r.data.projects) || [];
+    }
+  });
 }
 
 function renderAbout(d, el, api2) {

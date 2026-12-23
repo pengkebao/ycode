@@ -84,6 +84,7 @@ def main():
             n = int(self.headers.get("Content-Length", 0)); self.rfile.read(n)
             self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
             self.wfile.write(b'data: {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}\n\n')
+            self.wfile.write(b'data: [DONE]\n\n')
             self.wfile.flush()
     mock_srv = HTTPServer(("127.0.0.1", mock_port), H)
     threading.Thread(target=mock_srv.serve_forever, daemon=True).start()
