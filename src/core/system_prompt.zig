@@ -16,7 +16,7 @@
 const std = @import("std");
 
 pub const PREAMBLE =
-    \\You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.
+    \\You are a coding assistant running inside Ycode, a coding agent harness. Help users inspect files, run commands, and modify code.
 ;
 
 /// One discovered context file (AGENTS.md / CLAUDE.md / …).
