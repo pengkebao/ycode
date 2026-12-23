@@ -236,12 +236,26 @@ pub const Repo = struct {
 /// in agent.zig; this helper only dedups/formats.
 pub fn normalizePath(alloc: std.mem.Allocator, cwd: []const u8, path: []const u8) ?[]u8 {
     // Make path relative to cwd when possible (snapshot scope = project).
+    // Absoluteness is judged by the SHAPE of the input (drive `X:\` / UNC
+    // `\\srv` → Windows rules), not the compile target — the same binary
+    // must normalize whatever the model typed, and a `C:\x` under a POSIX
+    // check here used to be treated as RELATIVE and joined into
+    // `<cwd>/C:\x` (the same nonsense platform.setCwd once produced).
     if (path.len == 0) return null;
-    const abs = if (path[0] == '/') path else std.fmt.allocPrint(alloc, "{s}/{s}", .{ cwd, path }) catch return null;
-    defer if (abs.ptr != path.ptr) alloc.free(@constCast(abs));
+    const win_shape = (path.len >= 2 and path[1] == ':' and
+        ((path[0] >= 'a' and path[0] <= 'z') or (path[0] >= 'A' and path[0] <= 'Z'))) or
+        (path.len >= 2 and path[0] == '\\' and path[1] == '\\');
+    const posix_abs = path[0] == '/';
+    var abs: []const u8 = path;
+    var abs_owned: ?[]u8 = null;
+    defer if (abs_owned) |a| alloc.free(a);
+    if (!win_shape and !posix_abs) {
+        abs_owned = std.fmt.allocPrint(alloc, "{s}{s}{s}", .{ cwd, if (std.mem.indexOfScalar(u8, cwd, '/') != null) "/" else "\\", path }) catch return null;
+        abs = abs_owned.?;
+    }
     if (std.mem.startsWith(u8, abs, cwd)) {
         var rel = abs[cwd.len..];
-        while (rel.len > 0 and (rel[0] == '/')) rel = rel[1..];
+        while (rel.len > 0 and (rel[0] == '/' or rel[0] == '\\')) rel = rel[1..];
         return alloc.dupe(u8, rel) catch null;
     }
     // Outside cwd: store as-is (absolute) — restore still works.

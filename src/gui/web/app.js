@@ -94,7 +94,9 @@ async function openTab(opts) {
   // back to the file-derived name. The filename timestamp meant every tab
   // read as "2026-12-08T00-…".
   const cwd = r.data.cwd || opts.cwd || '';
-  const name = cwd ? cwd.split('/').filter(Boolean).pop() : (opts.path ? (opts.path.split('/').pop() || '').replace(/\.jsonl$/, '').slice(0, 20) : '新会话');
+  // Split on BOTH separators: a Windows cwd (C:\\u\\proj) under a plain
+  // '/' split stayed one chunk — the tab showed the whole path as its name.
+  const name = cwd ? cwd.split(/[\\/]/).filter(Boolean).pop() : (opts.path ? (opts.path.split(/[\\/]/).pop() || '').replace(/\.jsonl$/, '').slice(0, 20) : '新会话');
   reduce(state, { type: 'tab_opened', tag: r.data.tag, name, session: { id: r.data.sessionId, path: r.data.sessionFile || null, cwd } });
   // The view just moved to a NEW session: the review pane must not keep the
   // previous session's change set (same hazard as switchTab).
@@ -1132,7 +1134,7 @@ r.onDeleteSession = async (x) => {
     meta: [
       { k: '消息', v: `${x.messageCount ?? 0} 条` },
       ...(when ? [{ k: '时间', v: when }] : []),
-      ...(x.path ? [{ k: '文件', v: x.path.split('/').pop() }] : []),
+      ...(x.path ? [{ k: '文件', v: x.path.split(/[\\/]/).pop() }] : []),
     ],
   });
   if (!okGo) return;

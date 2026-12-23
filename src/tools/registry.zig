@@ -1043,8 +1043,11 @@ fn appendNotice(
 }
 
 /// True if any path component is a noise directory we skip by default.
+/// Splits on BOTH separators: the walker's `e.path` uses the native
+/// separator (`\` on Windows), and a plain `'/'` split made the whole
+/// path one component there — node_modules/.git etc. were never skipped.
 fn shouldSkipPath(path: []const u8) bool {
-    var it = std.mem.splitScalar(u8, path, '/');
+    var it = std.mem.tokenizeAny(u8, path, "/\\");
     while (it.next()) |comp| {
         if (std.mem.eql(u8, comp, "node_modules") or
             std.mem.eql(u8, comp, ".git") or
@@ -1246,7 +1249,14 @@ fn executeGrep(_: *const Tool, args_json: []const u8, ctx: *ExecutionContext) To
             if (e.kind != .file) continue;
             if (shouldSkipPath(e.path)) continue;
             if (glob) |g| {
-                const target = if (std.mem.indexOfScalar(u8, g, '/') == null) e.basename else e.path;
+                // Match against a POSIX-normalized path: globs are written
+                // with '/' (`src/**/*.zig`), but the walker's `e.path` is
+                // native (`src\x.zig` on Windows) — globMatch never matched
+                // there. (toPosix already exists; it was used only for the
+                // OUTPUT below, not for the match.)
+                const posix_path = toPosix(ctx.alloc, e.path) catch continue;
+                defer ctx.alloc.free(posix_path);
+                const target = if (std.mem.indexOfScalar(u8, g, '/') == null) e.basename else posix_path;
                 if (!match.globMatch(g, target)) continue;
             }
             if (ctx.abort_check != null and ctx.abort_check.?(ctx.abort_ctx)) {
@@ -1339,7 +1349,15 @@ fn executeFind(_: *const Tool, args_json: []const u8, ctx: *ExecutionContext) To
         if (ctx.abort_check != null and ctx.abort_check.?(ctx.abort_ctx)) {
             return .{ .content = std.fmt.allocPrint(ctx.alloc, "Operation aborted", .{}) catch "", .is_error = true };
         }
-        const target = if (match_full) e.path else e.basename;
+        // Match POSIX-normalized when the pattern can span directories
+        // (globs use '/'; the walker's e.path is native-separator).
+        var target: []const u8 = e.basename;
+        var target_owned: ?[]u8 = null;
+        defer if (target_owned) |t| ctx.alloc.free(t);
+        if (match_full) {
+            target_owned = toPosix(ctx.alloc, e.path) catch null;
+            target = target_owned orelse e.path;
+        }
         if (!match.globMatch(pattern, target)) continue;
         blk: {
             const rel = toPosix(ctx.alloc, e.path) catch break :blk;

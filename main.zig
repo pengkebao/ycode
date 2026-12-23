@@ -876,6 +876,12 @@ fn runGui(
     /// trust for projects other than the boot cwd (project switcher).
     trust_store: ?*trust.Store,
 ) void {
+    // Console code page + VT: the banner (std.debug.print) writes UTF-8
+    // bytes ("YCODE gui · …"), and on a Chinese Windows conhost the default
+    // GBK code page (936) renders that as 乱码. enableVirtualTerminal is
+    // idempotent and harmless under Windows Terminal / a redirected pipe;
+    // the TUI branch already does the same before it paints.
+    terminal.enableVirtualTerminal();
     // Version identity for the TUI header / /bug / /changelog (see also
     // gui_server.build_version below).
     tui.version_str = @import("build_info").version;

@@ -197,6 +197,79 @@ fn readerMain(ctx: ReaderCtx) void {
     ctx.done.store(true, .unordered);
 }
 
+/// True when `s` is entirely well-formed UTF-8.
+fn isWellFormedUtf8(s: []const u8) bool {
+    return std.unicode.utf8ValidateSlice(s);
+}
+
+/// In-place repair of child output encoding. See the call site in exec().
+/// No-op when the bytes are already valid UTF-8. On Windows, invalid bytes
+/// are re-decoded from the ANSI code page (cp936 practically everywhere a
+/// user sees 乱码); bytes invalid in BOTH encodings become U+FFFD so no raw
+/// garbage reaches the model or the UI. On POSIX we can't guess a legacy
+/// code page reliably, so invalid bytes just become U+FFFD.
+fn fixOutputEncoding(alloc: std.mem.Allocator, out: *std.array_list.Managed(u8)) void {
+    if (isWellFormedUtf8(out.items)) return;
+    if (builtin.os.tag == .windows) {
+        const fixed = ansiToUtf8(alloc, out.items) catch null;
+        if (fixed) |f| {
+            // The ANSI decode yields well-formed UTF-8 by construction
+            // (utf16LeToUtf8Alloc), so it always improves on U+FFFD soup.
+            out.clearRetainingCapacity();
+            out.appendSlice(f) catch {};
+            alloc.free(f);
+            return;
+        }
+    }
+    // Fallback: replace every invalid byte/sequence with U+FFFD.
+    const clean = sanitizeUtf8Lossy(alloc, out.items) catch return;
+    out.clearRetainingCapacity();
+    out.appendSlice(clean) catch {};
+    alloc.free(clean);
+}
+
+/// std's Utf16Le-to-Utf8 helpers applied to an ANSI-codepage decode.
+fn sanitizeUtf8Lossy(alloc: std.mem.Allocator, s: []const u8) ![]u8 {
+    var o: std.array_list.Managed(u8) = .init(alloc);
+    errdefer o.deinit();
+    var i: usize = 0;
+    while (i < s.len) {
+        const len = std.unicode.utf8ByteSequenceLength(s[i]) catch {
+            try o.appendSlice("\xEF\xBF\xBD"); // U+FFFD
+            i += 1;
+            continue;
+        };
+        if (i + len > s.len or !std.unicode.utf8ValidateSlice(s[i .. i + len])) {
+            try o.appendSlice("\xEF\xBF\xBD");
+            i += 1;
+            continue;
+        }
+        try o.appendSlice(s[i .. i + len]);
+        i += len;
+    }
+    return o.toOwnedSlice();
+}
+
+/// Decode `s` from the Windows ANSI code page (GetACP(), 936/GBK on Chinese
+/// Windows) into UTF-8. Uses MultiByteToWideChar with MB_ERR_INVALID_CHARS so
+/// truly-binary garbage errors out instead of mapping to '?' silently.
+const win32 = struct {
+    // std's kernel32 stubs don't import MultiByteToWideChar; declare it
+    // directly (same pattern as terminal.zig's SetConsoleOutputCP).
+    extern "kernel32" fn MultiByteToWideChar(codePage: u32, dwFlags: u32, lpMultiByteStr: [*]const u8, cbMultiByte: i32, lpWideCharStr: [*]u16, cchWideChar: i32) i32;
+};
+
+fn ansiToUtf8(alloc: std.mem.Allocator, s: []const u8) ![]u8 {
+    const CP_ACP: u32 = 0;
+    const MB_ERR_INVALID_CHARS: u32 = 8;
+    const wlen = win32.MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, s.ptr, @intCast(s.len), undefined, 0);
+    if (wlen == 0) return error.InvalidAnsi;
+    const wbuf = try alloc.alloc(u16, @intCast(wlen));
+    defer alloc.free(wbuf);
+    if (win32.MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, s.ptr, @intCast(s.len), wbuf.ptr, wlen) == 0) return error.InvalidAnsi;
+    return std.unicode.utf16LeToUtf8Alloc(alloc, wbuf);
+}
+
 fn isAborted(opts: ExecOptions) bool {
     if (opts.abort_check) |f| return f(opts.abort_ctx);
     return false;
@@ -409,6 +482,16 @@ pub fn exec(alloc: std.mem.Allocator, io: Io, config: ShellConfig, command: []co
     // (EOF) or when kill/wait closes the read ends (BADF -> break).
     stdout_thread.join();
     stderr_thread.join();
+
+    // Encoding repair (Windows): native commands emit the console's ANSI
+    // code page (GBK/cp936 on Chinese Windows) despite the PowerShell UTF-8
+    // prefix — that prefix only sets PS's own output encoding; a native
+    // exe's stdout bytes pass through untouched. Valid UTF-8 is left alone
+    // (git/node are UTF-8); anything else is re-decoded as cp936 via
+    // MultiByteToWideChar, and bytes that fail BOTH decodings become U+FFFD
+    // (the same contract the session JSONL writer applies). Off Windows the
+    // output is virtually always UTF-8, so it's a no-op there.
+    fixOutputEncoding(alloc, out);
 
     var result: ExecResult = .{ .exit_code = null };
     if (killed) {

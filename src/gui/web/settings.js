@@ -244,7 +244,7 @@ function renderProjectSwitcher(content) {
   const follow = document.createElement('option');
   follow.value = '';
   const sess = api.state && api.state.session && api.state.session.cwd;
-  follow.textContent = '跟随当前会话' + (sess ? '（' + sess.split('/').filter(Boolean).pop() + '）' : '');
+  follow.textContent = '跟随当前会话' + (sess ? '（' + sess.split(/[\\/]/).filter(Boolean).pop() + '）' : '');
   sel.appendChild(follow);
   const projects = (api.state && api.state.projects) || [];
   const seen = new Set();
