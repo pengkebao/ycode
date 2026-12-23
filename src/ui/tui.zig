@@ -38,6 +38,7 @@ const ansi = @import("ansi.zig");
 const theme = @import("theme.zig");
 const spinner = @import("spinner.zig");
 const keys = @import("keys.zig");
+const approval_mod = @import("approval.zig");
 const editor_mod = @import("editor.zig");
 const wmod = @import("width.zig");
 const markdown = @import("markdown.zig");
@@ -270,7 +271,7 @@ pub const TUI = struct {
     /// leading slash (pi item.value: label may differ, e.g. models show the
     /// id but complete to "provider/id"); empty = use `name`.
     const MenuEntry = struct { name: []const u8, desc: []const u8, model_idx: ?usize = null, value: []const u8 = "" };
-    pub const MenuMode = enum { hidden, commands, models, settings, proj_settings, files, sessions, tree, forksel, mcp, mcp_server, mcp_tools, mcp_exposure, trust, scoped, model_selector, thinking_selector, themes, login_select, login_key, logout_select, llama, ext_ui };
+    pub const MenuMode = enum { hidden, commands, models, settings, proj_settings, files, sessions, tree, forksel, mcp, mcp_server, mcp_tools, mcp_exposure, trust, approve, scoped, model_selector, thinking_selector, themes, login_select, login_key, logout_select, llama, ext_ui };
 
     /// /llama sub-state (pi extensions/llama/ui.js LlamaView): the model list,
     /// a progress bar (load/unload/download), an unload confirm, or the
@@ -702,6 +703,15 @@ pub const TUI = struct {
     compacting: bool = false,
     /// Set by the compact thread when it finishes (the main loop polls it).
     compact_done: bool = false,
+    /// Permission "ask" for the terminal: a rule wants a human decision.
+    /// The tool's worker thread parks in approval_ch.request(); the run loop
+    /// sees approve_pending on its poll tick, shows the y/n dialog, and
+    /// answers with approval_ch.decide(). Owned here; the session borrows it.
+    approval_ch: approval_mod.Channel,
+    /// The menu the approval dialog displaced (restored when it closes), so
+    /// an approval arriving while /settings is open does not throw the user
+    /// out of the settings page.
+    approve_prev_menu: MenuMode = .hidden,
     compact_res: ?ss.CompactionInfo = null,
     compact_err: ?anyerror = null,
     /// Messages submitted while compaction runs (pi compactionQueuedMessages):
@@ -2046,6 +2056,9 @@ pub const TUI = struct {
                 self.applyTrustChoice();
                 return false;
             },
+            // The approval dialog answers with y / n / Esc only (see the
+            // key loop); Enter does nothing.
+            .approve => return false,
             .hidden => return false,
         }
     }
@@ -6190,6 +6203,37 @@ pub const TUI = struct {
                 // reappear in the editor as literal "[47;1R" when the turn
                 // ends.
                 if (keys.isNegotiationReply(seq)) continue;
+                // Permission approval dialog on screen (a rule said "ask"
+                // and the tool's worker is parked): THIS key answers it and
+                // nothing else. Checked before the lone-ESC / ctrl+c abort
+                // handling so "deny" never also kills the turn. y = allow;
+                // n, Esc, ctrl+c = deny; other keys are swallowed.
+                if (self.approval_ch.peek() != null) {
+                    if (keys.parseSequence(seq, self.key_reader.kitty_active)) |k| {
+                        var decided = false;
+                        var allow = false;
+                        if (k == .char and !k.char.ctrl and (k.char.c == 'y' or k.char.c == 'Y')) {
+                            decided = true;
+                            allow = true;
+                        } else if (k == .char and !k.char.ctrl and (k.char.c == 'n' or k.char.c == 'N')) {
+                            decided = true;
+                        } else if (k == .escape or k == .char and k.char.ctrl and k.char.c == 'c') {
+                            decided = true;
+                        }
+                        if (decided) {
+                            self.approval_ch.decide(allow);
+                            self.render_mutex.lock(self.io) catch continue;
+                            self.menu_mode = if (self.approval_ch.peek() != null) .approve else self.approve_prev_menu;
+                            self.approve_prev_menu = .hidden;
+                            self.force_full_repaint = true;
+                            self.render_mutex.unlock(self.io);
+                            self.redrawCached();
+                            continue;
+                        }
+                    }
+                    // Not an answer: swallow (no steering text, no abort).
+                    continue;
+                }
                 if (seq.len == 1 and seq[0] == 0x1b) {
                     // pi onEscape while streaming: restoreQueuedMessagesTo
                     // Editor({abort:true}) — every queued message (steering
@@ -6785,6 +6829,7 @@ pub const TUI = struct {
             .compact_thread_active = false,
             .compacting = false,
             .compact_done = false,
+            .approval_ch = approval_mod.Channel.init(alloc, io),
             .compact_res = null,
             .compact_err = null,
             .compact_queue = std.array_list.Managed(CompactQueueEntry).init(alloc),
@@ -7504,6 +7549,15 @@ pub const TUI = struct {
     }
 
     pub fn redrawLocked(self: *TUI) void {
+        // Permission approval: a rule asked for a human while the main
+        // thread is inside runPrompt (only the spinner and the watcher run
+        // during a turn), so the dialog is opened from HERE, on the render
+        // path. The watcher answers it with approval_ch.decide().
+        if (self.menu_mode != .approve and self.approval_ch.peek() != null) {
+            self.approve_prev_menu = self.menu_mode;
+            self.menu_mode = .approve;
+            self.force_full_repaint = true;
+        }
         // A resize (or lost SIGWINCH after suspend) repaints everything at
         // the fresh size; the rest of this function just renders normally.
         // While an MCP manager view is open, EVERY frame hard-clears: the
@@ -7600,6 +7654,10 @@ pub const TUI = struct {
         // list and a key-hint footer below (pi TrustSelectorComponent frame).
         const trust_head: usize = if (self.menu_mode == .trust) 4 else 0;
         const trust_foot: usize = if (self.menu_mode == .trust) 1 else 0;
+        // Permission approval dialog (a rule said "ask"): title, the call,
+        // the key hint. Uses the menu rows below the editor like the trust
+        // prompt does; nothing else in the budget moves.
+        const approve_h: usize = if (self.menu_mode == .approve) 3 else 0;
         // Settings selector (pi SettingsSelectorComponent): renders inside
         // the editor borders — search line (the editor), blank, up to 10
         // item rows, scroll count, blank, wrapped description, hint.
@@ -7668,7 +7726,7 @@ pub const TUI = struct {
         // messages — “↳ alt+up to edit all queued messages”. Budgeted like
         // the queue rows so the frame never overruns the terminal.
         const q_hint_h: usize = if (live_q_h > 0) 1 else 0;
-        const fixed_bottom = editor_h + 4 + menu_h + count_line + trust_head + trust_foot + settings_h + proj_h + ms_h + ts_h + th_h + sc_h + llama_h + mcp_h + compact_q_h + live_q_h + q_hint_h + login_h;
+        const fixed_bottom = editor_h + 4 + menu_h + count_line + trust_head + trust_foot + approve_h + settings_h + proj_h + ms_h + ts_h + th_h + sc_h + llama_h + mcp_h + compact_q_h + live_q_h + q_hint_h + login_h;
         const transcript_h = if (self.height > fixed_bottom) self.height - fixed_bottom else 1;
 
         var frame: std.ArrayListUnmanaged([]u8) = .empty;
@@ -8034,6 +8092,29 @@ pub const TUI = struct {
                 frame.append(self.alloc, foot) catch return;
             }
         }
+        // 4.6 Permission approval dialog: a rule said "ask" and the tool's
+        // worker is parked. Three rows: accent title, the call (name +
+        // args, truncated to the width), the key hint. y = allow, n / Esc =
+        // deny. (The args are a snapshot taken when the dialog opened —
+        // the worker's copy lives until decide().)
+        if (self.menu_mode == .approve) {
+            const title = printOwned(self.alloc, "\x1b[1m\x1b[38;2;167;152;215m", "Permission required", .{}, ansi.RESET) catch return;
+            frame.append(self.alloc, title) catch return;
+            const line = blk: {
+                self.approval_ch.mutex.lock(self.io) catch break :blk self.alloc.dupe(u8, "") catch return;
+                defer self.approval_ch.mutex.unlock(self.io);
+                const p = self.approval_ch.pending orelse break :blk self.alloc.dupe(u8, "") catch return;
+                // cap the args so the row never autowraps (the width clamp
+                // at the end of redrawLocked is the backstop, this keeps it
+                // readable). Tool name in accent, args indented in muted.
+                const a = p.args_json;
+                const acap = if (a.len > self.width -| 24) a[0 .. self.width -| 24] else a;
+                break :blk std.fmt.allocPrint(self.alloc, "{s}{s}{s}  {s}{s}{s}", .{ ACCENT(), p.name, ansi.RESET, MUTED(), acap, ansi.RESET }) catch return;
+            };
+            frame.append(self.alloc, line) catch return;
+            const hint = printOwned(self.alloc, FG_MUTED(), "[y] allow   [n] deny   [esc] deny", .{}, ansi.RESET) catch return;
+            frame.append(self.alloc, hint) catch return;
+        }
 
         // 5. Cwd line (home-abbreviated), with the flash message on the
         // right (pi: the flash stack renders bottom-center; ours parks in
@@ -8214,10 +8295,13 @@ pub const TUI = struct {
         // setWorkingIndicator overrides the spinner frames; setWorkingVisible
         // (false) / setWorkingIndicator({frames: []}) hide the row.
         if (!self.ext_working_visible) return self.borderLineMore(hidden);
-        const label: []const u8 = self.retry_label orelse self.ext_working_message orelse (if (self.compacting)
-            " Compacting context... (esc to cancel)"
-        else
-            " Working");
+        const label: []const u8 = self.retry_label orelse self.ext_working_message orelse blk: {
+            if (self.menu_mode == .approve) break :blk " Waiting for your approval";
+            break :blk if (self.compacting)
+                " Compacting context... (esc to cancel)"
+            else
+                " Working";
+        };
         const spin_set = self.ext_spinner_frames orelse self.spinner_frames;
         const frame = spin_set[self.spinner_frame % spin_set.len];
         // The frame's real cell count: conhost's CJK font draws the block
@@ -14120,6 +14204,14 @@ pub const TUI = struct {
     pub fn run(self: *TUI) !void {
         tty_log.configure(platform.envGet(self.environ, "YCODE_TTY_LOG"));
         self.key_reader.io = self.io;
+        // A permission rule's "ask" parks the tool's worker on this channel;
+        // the run loop answers it from the y/n dialog. Released on exit so
+        // no worker stays parked after the terminal is gone.
+        self.session.approval = &self.approval_ch;
+        defer {
+            self.session.approval = null;
+            self.approval_ch.releaseAll();
+        }
         self.setupTerminal();
         defer self.restoreTerminal();
         self.setTerminalTitle();
@@ -14180,7 +14272,7 @@ pub const TUI = struct {
             // context.invalidate()). Without this the loop blocked on the
             // next keypress and the timer froze until some unrelated
             // redraw happened to repaint the row.
-            self.key_reader.poll = self.sv.hide_at_ms != null or self.flash_msg != null or self.wheel_frame_pending or self.drag_frame_pending or self.compacting or self.anyPendingShellTool() or self.mcp_connect_pending or self.force_full_repaint or self.llama_thread_active or self.hf_thread_active or self.hf_search_at != null or (self.sel_in_editor and self.editor_autoscroll != 0);
+            self.key_reader.poll = self.sv.hide_at_ms != null or self.flash_msg != null or self.wheel_frame_pending or self.drag_frame_pending or self.compacting or self.anyPendingShellTool() or self.mcp_connect_pending or self.force_full_repaint or self.llama_thread_active or self.hf_thread_active or self.hf_search_at != null or (self.sel_in_editor and self.editor_autoscroll != 0) or self.approval_ch.peek() != null or self.menu_mode == .approve;
             const key = self.key_reader.nextKey() catch break;
             // Compaction finished on its worker thread: render the result and
             // flush the queue (main thread only, like a normal turn end).
@@ -14287,6 +14379,13 @@ pub const TUI = struct {
                 var editor_autoscrolled = false;
                 if (self.sel_in_editor and self.editor_autoscroll != 0) {
                     editor_autoscrolled = self.editorScrollLocked(self.editor_autoscroll);
+                }
+                // A permission rule asked for a human: open the y/n dialog
+                // (once — the worker stays parked until decide()).
+                if (self.approval_ch.peek() != null and self.menu_mode != .approve) {
+                    self.approve_prev_menu = self.menu_mode;
+                    self.menu_mode = .approve;
+                    self.force_full_repaint = true;
                 }
                 const need = editor_autoscrolled or drag_ticked or self.wheel_frame_pending or scrollbar_ticked or tool_timer_ticked or
                     (had_flash and self.flash_msg == null) or self.force_full_repaint;
@@ -14646,6 +14745,32 @@ pub const TUI = struct {
                     continue;
                 }
                 // anything else falls through to the editor (live filtering)
+            }
+            if (self.menu_mode == .approve) {
+                // Permission approval: y = allow, anything else that is a
+                // deliberate "no" (n, Esc, ctrl+c) = deny. Other keys are
+                // swallowed so nothing leaks into the editor or a menu.
+                var decided = false;
+                var allow = false;
+                if (key == .char and (key.char.c == 'y' or key.char.c == 'Y')) {
+                    decided = true;
+                    allow = true;
+                } else if (key == .char and (key.char.c == 'n' or key.char.c == 'N')) {
+                    decided = true;
+                } else if (key == .escape or self.bindings.matches(key, .clear_editor_exit)) {
+                    decided = true;
+                }
+                if (decided) {
+                    self.approval_ch.decide(allow);
+                    // Back to whatever was open before the dialog displaced
+                    // it (a second queued request re-opens the dialog on the
+                    // next tick).
+                    self.menu_mode = if (self.approval_ch.peek() != null) .approve else self.approve_prev_menu;
+                    self.approve_prev_menu = .hidden;
+                    self.force_full_repaint = true;
+                    self.redraw();
+                }
+                continue;
             }
             if (self.menu_mode == .trust) {
                 // Trust prompt: arrows + Enter + Esc only (pi TrustSelector).

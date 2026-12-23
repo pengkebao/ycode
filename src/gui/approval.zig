@@ -78,7 +78,14 @@ pub const Gate = struct {
     }
 
     fn preToolCall(self: *Gate, p: events.PreToolPayload, bus_alloc: std.mem.Allocator) ?[]const u8 {
-        if (!self.enabled.load(.acquire)) return null;
+        // Three passes reach pre_tool_call; only two are the Gate's business:
+        //   hooks_only — hooks.json; never prompts.
+        //   from_rule   — a permission rule said "ask": ALWAYS prompts.
+        //   blanket     — the "审批" switch: prompts only while it is ON.
+        if (p.hooks_only) return null;
+        if (p.from_rule) {
+            // falls through to the prompt below
+        } else if (!self.enabled.load(.acquire)) return null;
         if (!needsApproval(p.name)) return null;
 
         const call_id = self.alloc.dupe(u8, p.call_id) catch return null;

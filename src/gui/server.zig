@@ -815,6 +815,14 @@ pub const GuiServer = struct {
         errdefer alloc.destroy(session);
         session.* = try agent.Session.init(alloc, io, model, factory.registry, provider, "test");
         session.quiet = true;
+        // Native permission engine — the SAME wiring main.zig gives the boot
+        // session. Without it session.permission stayed null on every tab,
+        // execTool skipped the whole permission block, and the Web settings
+        // page's rules / mode / approval switch had NO effect on any session
+        // opened after startup (rules of any kind ran unimpeded).
+        session.permission = &factory.cfg.permission;
+        session.permission_mode = &factory.cfg.permission_mode;
+        session.permission_debug = @import("../platform.zig").envContains(factory.cfg.environ, "YCODE_DEBUG");
 
         const rpc = try alloc.create(rpcmod.Rpc);
         errdefer alloc.destroy(rpc);

@@ -17,6 +17,17 @@ pub const PreToolPayload = struct {
     /// (the GUI's approval gate) correlate its decision with this call.
     /// Empty for callers that have none.
     call_id: []const u8 = "",
+    /// True when a permission RULE decided "ask" (as opposed to the GUI's
+    /// blanket approval switch). A rule's ask must prompt regardless of the
+    /// approval switch — the two used to share one gate, so with the switch
+    /// off a rule's ask silently ran, and with it on everything prompted.
+    from_rule: bool = false,
+    /// True for the hooks pass emitted BEFORE the permission rules; the GUI
+    /// approval Gate ignores it.
+    hooks_only: bool = false,
+    /// True for the blanket "approval switch" pass emitted AFTER the rules;
+    /// the Gate prompts on it only while its switch is ON.
+    blanket: bool = false,
 };
 
 pub const PostToolPayload = struct {

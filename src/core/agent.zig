@@ -10,6 +10,9 @@ const stream_guard = @import("../ai/stream_guard.zig");
 const sse = @import("../ai/sse.zig");
 const events = @import("events.zig");
 const tools = @import("../tools/registry.zig");
+/// The TUI's y/n approval channel (src/ui/approval.zig); sessions hold a
+/// pointer so execTool can park a rule's "ask" on a human decision.
+pub const ApprovalChannel = @import("../ui/approval.zig").Channel;
 const todo_tool = @import("../tools/todo.zig");
 const config = @import("config.zig");
 const goal_mod = @import("goal.zig");
@@ -910,8 +913,24 @@ pub const Session = struct {
     permission: ?*const config.permissions.Config = null,
     /// When true, "ask" degrades to "deny" (headless/TUI has no interactive
     /// approval channel; --strict-permissions). GUI sessions keep false and
-    /// route ask through the approval Gate instead.
+    /// route ask through the approval Gate instead. (Set by --strict-
+    /// permissions; the settings "strict" mode is read live from
+    /// `permission_mode` on every call.)
     permission_strict_ask: bool = false,
+    /// Live view of the settings row (points into the shared cfg). Read at
+    /// EVERY tool call, so switching the mode on the settings page reaches
+    /// every running session (tab) without a restart:
+    ///   .off     → the rule engine is skipped entirely ("不做权限检查")
+    ///   .strict  → ask degrades to deny
+    ///   .custom  → rules apply; ask prompts where a channel exists
+    permission_mode: ?*const config.PermissionMode = null,
+    /// YCODE_DEBUG: print the permission decision inputs on every tool call.
+    permission_debug: bool = false,
+    /// Interactive approval for terminals (the TUI): when a rule says "ask"
+    /// and no event-bus listener answers (the GUI's Gate), the call is
+    /// routed here and parks until the user presses y / n. Null in headless
+    /// mode, where ask falls back to the strict/allow rule below.
+    approval: ?*ApprovalChannel = null,
     /// pi setActiveTools: when set, ONLY these tools go out in the wire
     /// request AND execution of anything outside the list is rejected
     /// (pi ToolFilter semantics; plan-mode uses it to hide write/edit).
@@ -3520,7 +3539,11 @@ pub const Session = struct {
         // the call, `Math.round(now - startedAt)` after it.
         const start = ss.monoMs(self.io);
         if (events.getGlobal()) |bus| {
-            if (bus.emitBlocking(.{ .pre_tool_call = .{ .name = name, .args_json = args_json, .call_id = id } })) |reason| {
+            // `hooks_only = true`: hooks.json runs first and may veto. The
+            // GUI approval Gate ignores this pass — the blanket approval is
+            // decided AFTER the permission rules (see execTool), so a rule
+            // that denies never prompts, and a rule that asks prompts once.
+            if (bus.emitBlocking(.{ .pre_tool_call = .{ .name = name, .args_json = args_json, .call_id = id, .hooks_only = true } })) |reason| {
                 // The hook's reason (hook stderr) is fed back to the model
                 // (Claude Code semantics: exit 2 stderr becomes the error).
                 const blocked = std.fmt.allocPrint(
@@ -3540,7 +3563,7 @@ pub const Session = struct {
         self.live_tool_last_ms[slot] = 0;
         self.live_tool_ids[slot] = id;
         self.live_tool_mutex.unlock(self.io);
-        var result = self.execTool(slot, name, args_json);
+        var result = self.execTool(slot, name, id, args_json);
         if (events.getGlobal()) |bus| {
             bus.emit(.{ .post_tool_call = .{
                 .name = name,
@@ -3658,7 +3681,7 @@ pub const Session = struct {
         return out;
     }
 
-    fn execTool(self: *Session, slot: usize, name: []const u8, args_json: []const u8) tools.ToolResult {
+    fn execTool(self: *Session, slot: usize, name: []const u8, call_id: []const u8, args_json: []const u8) tools.ToolResult {
         const tool = self.registry.find(name) orelse
             return .{ .content = std.fmt.allocPrint(self.alloc, "unknown tool: {s}", .{name}) catch "", .is_error = true };
         // pi setActiveTools: tools outside the override list are not just
@@ -3680,7 +3703,19 @@ pub const Session = struct {
         // events bus (GUI approval Gate parks the worker there). Bash is
         // matched by the COMMAND string (bash rules take precedence), other
         // tools by name.
-        if (self.permission) |perm| {
+        const mode: config.PermissionMode = if (self.permission_mode) |pm| pm.* else .custom;
+        // Set when a rule's ask already prompted (and was allowed): the
+        // blanket pass below must not prompt a second time for the same call.
+        var prompted_by_rule = false;
+        if (self.permission_debug) {
+            const n_rules = if (self.permission) |pp| pp.tools.rules.items.len + pp.bash.rules.items.len else 999;
+            std.debug.print("[perm-debug] {s}: mode={s} perm_ptr={} rules={d} strict={}\n", .{ name, mode.name(), self.permission != null, n_rules, self.permission_strict_ask });
+        }
+        if (mode == .off) {
+            // "关闭（off）— 不做权限检查": the rules are not consulted at
+            // all. (They used to run regardless of the mode, so a leftover
+            // rule kept denying after the user switched the page to off.)
+        } else if (self.permission) |perm| {
             // NOTE: command_text must be dup'd out of the parsed handle —
             // parseArgs' arena dies with the defer below.
             var command_text: []u8 = &.{};
@@ -3697,23 +3732,47 @@ pub const Session = struct {
                 perm.decideTool(name);
             // Frontends without an approval channel (headless -p, TUI) run
             // with strict_ask: ask degrades to deny. GUI keeps false.
-            if (self.permission_strict_ask and action == .ask) action = .deny;
+            if ((self.permission_strict_ask or mode == .strict) and action == .ask) action = .deny;
             switch (action) {
                 .deny => return .{ .content = std.fmt.allocPrint(self.alloc, "blocked by permission rules: the \"{s}\" tool call is denied", .{name}) catch "blocked by permission rules", .is_error = true },
                 .ask => {
-                    // The events-bus listener (GUI approval Gate) parks this
-                    // thread until the user decides; a non-null return means
-                    // denied. Without a listener (TUI/headless), ask passes
-                    // (non-strict default: rules tighten rather than block).
-                    if (events.getGlobal()) |bus| {
-                        if (bus.emitBlocking(.{ .pre_tool_call = .{ .name = name, .args_json = args_json, .call_id = "" } })) |reason| {
+                    // Who can answer "ask"?  1) the TUI's approval channel
+                    // (a y/n dialog — the TUI also has an events bus for
+                    // hooks, so "a bus exists" says nothing about a Gate;
+                    // the channel is checked FIRST), 2) the GUI's approval
+                    // Gate (an events-bus listener), 3) nobody — headless:
+                    // the call passes (rules tighten rather than block)
+                    // unless strict.
+                    if (self.approval) |ch| {
+                        if (!ch.request(name, args_json)) {
+                            const blocked = std.fmt.allocPrint(self.alloc, "user denied the {s} tool call (permission: ask)", .{name}) catch "user denied";
+                            return .{ .content = blocked, .is_error = true, .duration_ms = 0 };
+                        }
+                        prompted_by_rule = true;
+                    } else if (events.getGlobal()) |bus| {
+                        if (bus.emitBlocking(.{ .pre_tool_call = .{ .name = name, .args_json = args_json, .call_id = call_id, .from_rule = true } })) |reason| {
                             const blocked = std.fmt.allocPrint(self.alloc, "user denied the {s} tool call (permission: ask)", .{name}) catch "user denied";
                             bus.alloc.free(reason);
                             return .{ .content = blocked, .is_error = true, .duration_ms = 0 };
                         }
+                        prompted_by_rule = true;
                     }
                 },
                 .allow => {},
+            }
+        }
+        // Blanket approval (the GUI's "审批" switch): every world-changing
+        // tool prompts while it is ON, independent of the rules. Runs AFTER
+        // the rules so the two never double-prompt and a rule's deny wins.
+        // (It used to ride the hooks event BEFORE the rules: with the switch
+        // on, a rule that said "deny" still popped a prompt first.)
+        if (!prompted_by_rule) {
+            if (events.getGlobal()) |bus| {
+                if (bus.emitBlocking(.{ .pre_tool_call = .{ .name = name, .args_json = args_json, .call_id = call_id, .blanket = true } })) |reason| {
+                    const blocked = std.fmt.allocPrint(self.alloc, "user denied the {s} tool call", .{name}) catch "user denied";
+                    bus.alloc.free(reason);
+                    return .{ .content = blocked, .is_error = true, .duration_ms = 0 };
+                }
             }
         }
         // Plan mode: mutating tools are rejected outright; bash is filtered
@@ -3997,7 +4056,7 @@ test "a tool switched OFF in settings is rejected at execute time" {
 
     // Sanity: with everything active, bash runs (this call fails on purpose
     // — an unparseable argument — but it must NOT be the "switched off" error).
-    const on = session.execTool(0, "bash", "{not json");
+    const on = session.execTool(0, "bash", "t1", "{not json}");
     try std.testing.expect(std.mem.indexOf(u8, on.content, "switched off") == null);
 
     // The settings page's "off": everything except bash.
@@ -4011,12 +4070,12 @@ test "a tool switched OFF in settings is rejected at execute time" {
     registry.activateOnly(sel[0..n]);
 
     // The model was never told about bash; if it names it anyway, nothing runs.
-    const off = session.execTool(0, "bash", "{\"command\":\"echo pwned > /tmp/ycode-switch-test\"}");
+    const off = session.execTool(0, "bash", "t2", "{\"command\":\"echo pwned > /tmp/ycode-switch-test\"}");
     try std.testing.expect(off.is_error);
     try std.testing.expect(std.mem.indexOf(u8, off.content, "switched off") != null);
     // (the command must not have run; bash never executed, verified by the error above)
 
     // A tool that is still ON is untouched by the gate.
-    const still_on = session.execTool(0, "read", "{}");
+    const still_on = session.execTool(0, "read", "t3", "{}");
     try std.testing.expect(std.mem.indexOf(u8, still_on.content, "switched off") == null);
 }

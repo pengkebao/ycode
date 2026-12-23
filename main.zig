@@ -885,6 +885,8 @@ fn runGui(
     // rules route through the approval Gate below (the browser decides).
     session.permission = &cfg.permission;
     session.permission_strict_ask = false;
+    session.permission_mode = &cfg.permission_mode;
+    session.permission_debug = platform.envContains(cfg.environ, "YCODE_DEBUG");
     // Structured events go to the hub (both the agent's jsonEvent stream and
     // Rpc's responses), never to stdout — the terminal only shows the URL.
     const rpc = alloc.create(rpcmod.Rpc) catch {
@@ -2368,9 +2370,9 @@ pub fn main(init: std.process.Init) !void {
     // default (non-strict) ask passes through when nothing listens.
     session.permission = &cfg.permission;
     session.permission_strict_ask = strict_permissions;
-    // permissionMode (settings row) feeds the same strict flag: strict =
-    // ask denies without a channel; off/custom keep the default behaviour.
-    if (cfg.permission_mode == .strict) session.permission_strict_ask = true;
+    // permissionMode (settings row) is read live on every tool call: strict
+    // = ask denies without a channel, off = the rules are skipped entirely.
+    session.permission_mode = &cfg.permission_mode;
     // Web search settings snapshot (the tool reads it per call; cfg
     // outlives the session so the borrowed pointer stays valid). The TUI
     // mutates cfg fields + calls cfg.syncWebSettings(); this pointer sees
