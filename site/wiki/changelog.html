@@ -40,6 +40,14 @@
 <p class="lede">每个版本的变更摘要。完整提交历史见 <a href="https://github.com/pengkebao/ycode/commits/main">GitHub</a>；本页由仓库根的 CHANGELOG.md 自动生成。</p>
 <p>所有显著变更都会记录在本文件。格式基于 <a href="https://keepachangelog.com/zh-CN/1.1.0/">Keep a Changelog</a>，</p>
 <p>版本号遵循 <a href="https://semver.org/lang/zh-CN/">语义化版本</a>。</p>
+<h2 id="0.5.4">[0.5.4] - 2026-12-23</h2>
+<p>新会话 cwd 真实生效 + 删除项目移入回收站 + 侧栏项目行交互优化。</p>
+<ul>
+<li><b>修复</b>：新会话 cwd 不生效（bash 跑在项目目录）；路径平台感知绝对化（<code>resolveProjectPath</code>）；项目行 spinner 的 <code>d</code> 未定义（侧栏空）；<code>cmdQueue</code> 内存释放；<code>test_pending.zig</code> 编译。</li>
+<li><b>新增</b>：删除项目 = 移入回收站（<code>delete_project</code> / <code>list_trash</code> / <code>restore_trash</code> / <code>purge_trash</code>）；设置页回收站 section；确认框统一美化（<code>dialog.js</code>）；侧栏项目行去 ＋ 号 + running 项目 spinner 禁删。</li>
+<li><b>测试</b>：<code>trash_e2e.py</code> 6 场景 ALL PASS；<code>new_session_e2e.py</code> mock 补 <code>[DONE]</code>；<code>test_rpc.zig</code> +4 resolveProjectPath 测试。</li>
+</ul>
+
 <h2 id="0.5.3">[0.5.3] - 2026-12-23</h2>
 <p>本版两件事：权限系统从「有壳没核」到真实生效并新增 TUI 审批弹窗；记忆注入不再漏密、不再吃满上下文。</p>
 <h3>修复</h3>

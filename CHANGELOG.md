@@ -3,6 +3,31 @@
 所有显著变更都会记录在本文件。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.5.4] - 2026-12-23
+
+本版三件事：新会话 cwd 真实生效（bash 跑在项目目录）；删除项目 = 移入回收站（两级删除，项目文件不受影响）；侧栏项目行交互优化（去 ＋ 号、running 项目禁删）。
+
+### 修复
+
+- **新会话 cwd 不生效**：`new_session` 的 cwd 只用于创建 Store，bash 工具仍跑在进程启动目录。现在 `ExecOptions` 加 `cwd` 字段，`executeBash`/`executePowerShell`/`cmdBash` 全部透传；TUI 的 `runUserBash` 同样传 `cwd_abs`。
+- **路径平台感知绝对化**：新增 `resolveProjectPath`——`~` 展开、POSIX/Windows 绝对判定、相对路径 join base、`.`/`..` 词法清理（128 层上限）、尾分隔符归一。`new_session` 的 cwd 先绝对化再建目录。
+- **项目行 spinner 的 `d` 未定义**：`sessions()` 里项目行循环用了 `d.createElement` 但 `d` 只在 `sessionBtn` 闭包里定义 → ReferenceError → 侧栏渲染中断、项目全消失。加 `const d = this.doc` 到 `sessions()` 顶部。
+- **`cmdQueue` 内存释放错误**：`self.alloc.free(ev.items)` → `ev.deinit()`（`Managed(u8)` 的 items 是 buffer 内 slice，`free(slice)` 用 `slice.len` 当 size，capacity>len 时 SafeAllocator abort）。
+- **`test_pending.zig` 编译错误**：`web.httpGet` 少传 `authorization` 参数（`62662d5` 加参后没跟上）。
+
+### 新增
+
+- **删除项目 = 移入回收站**（两级删除）：侧栏项目行 hover 出 `×` → `delete_project` 把会话桶 rename 到 `<base_dir>/trash/<ms>--<enc>/`（项目文件永不触碰）；设置页新增「回收站」section：列表 + 还原 + 彻底删除（`purge_trash` → `deleteTree`，不可恢复）。桶名由 `Store.encodeCwd` 重新推导（不信任请求路径，防逃逸）；活动会话 + 他进程持锁则整体拒绝。
+- **`list_trash` / `restore_trash` / `purge_trash` 三个 RPC**：`list_trash` 进 `isReadOnlyCommand`（bypass，mid-turn 可查）；cwd 从会话头解码（目录名编码有损）。
+- **确认框统一美化**：新模块 `dialog.js`（`escapeHtml` + `confirmDialog` 从 app.js 抽出，settings.js 不能 import app.js——循环依赖），settings.js 的 5 处 `window.confirm` 全部换成美化版（供应商/记忆/MCP/子代理/回收站彻底删除）。
+- **侧栏项目行交互优化**：去掉 ＋ 号（顶部新对话已覆盖）；项目有会话进行中 → 显示旋转 spinner 替代 ×（不可删），复用 `busyIds`（`tabBusy`/`tabCompacting` → sessionId）。
+
+### 测试
+
+- `tools/trash_e2e.py`（新）：移入→列表→还原→再删→真删→活动保护 6 场景 ALL PASS。
+- `tools/new_session_e2e.py`：mock 模型补 `data: [DONE]`（缺它会 hang 住 job 线程，后续队列命令全超时）。
+- `test_rpc.zig` 加 4 个 `resolveProjectPath` 测试（191 全绿）。
+
 ## [0.5.3] - 2026-12-23
 
 本版两件事：权限系统从「有壳没核」到真实生效并新增 TUI 审批弹窗；记忆注入不再漏密、不再吃满上下文。
