@@ -813,17 +813,36 @@ export class Renderer {
       head.className = 'proj' + (open ? ' open' : '');
       head.title = p.cwd;
       const pname = p.name || p.cwd;
-      head.innerHTML = `<button class="toggle" type="button"><span class="caret">▸</span><span class="t"></span><span class="n"></span></button><button class="add" type="button" title="在此项目新建会话">＋</button><button class="proj-del" type="button" title="删除此项目（仅会话记录）">×</button>`;
+      // Project row: toggle + delete. The ＋ is gone (the top 新对话 button
+      // already covers "new chat in this project" — pick the project, then
+      // hit it). While ANY session of this project is mid-turn, the × becomes
+      // the working spinner and the project cannot be deleted (the server
+      // refuses the active session anyway; this just shows it).
+      const projBusy = p.sessions.some((x) => busyIds.has(x.id));
+      head.innerHTML = `<button class="toggle" type="button"><span class="caret">▸</span><span class="t"></span><span class="n"></span></button>`;
       head.querySelector('.t').textContent = pname;
       head.querySelector('.n').textContent = p.sessions.length;
       head.querySelector('.toggle').addEventListener('click', () => this.onToggleProject && this.onToggleProject(p.cwd));
-      // The ＋ starts a new chat in THIS project.
-      head.querySelector('.add').addEventListener('click', () => this.onNewProject && this.onNewProject(p.cwd));
-      // The × removes the project's session records (not the project files).
-      head.querySelector('.proj-del').addEventListener('click', (e) => {
-        e.stopPropagation();
-        this.onDeleteProject && this.onDeleteProject(p);
-      });
+      if (projBusy) {
+        const run = d.createElement('span');
+        run.className = 'sess-run ycode-spin f1';
+        run.title = '此项目有会话正在运行';
+        run.setAttribute('aria-label', '项目 ' + pname + ' 有会话正在运行');
+        for (let k = 0; k < 6; k++) run.appendChild(d.createElement('i'));
+        head.appendChild(run);
+      } else {
+        const del = d.createElement('button');
+        del.type = 'button';
+        del.className = 'proj-del';
+        del.title = '删除此项目（仅会话记录）';
+        del.setAttribute('aria-label', '删除项目 ' + pname);
+        del.textContent = '×';
+        del.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.onDeleteProject && this.onDeleteProject(p);
+        });
+        head.appendChild(del);
+      }
       nav.appendChild(head);
       if (open) {
         for (const x of p.sessions) nav.appendChild(sessionBtn(x));

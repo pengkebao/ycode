@@ -272,13 +272,6 @@ button, select, textarea, input { font: inherit; color: inherit; }
 .proj.open .caret { transform: rotate(90deg); }
 .proj .t { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .proj .n { font-family: var(--mono); font-size: 10px; font-weight: 400; color: var(--ink-dim); flex-shrink: 0; }
-.proj .add {
-  flex-shrink: 0; background: none; border: 0; cursor: pointer;
-  color: var(--ink-dim); font-size: 14px; line-height: 1; padding: 6px 8px;
-  opacity: 0; transition: opacity 0.1s;
-}
-.proj:hover .add { opacity: 1; }
-.proj .add:hover { color: var(--accent); }
 .proj .proj-del {
   flex-shrink: 0; width: 22px; background: none; border: 0; cursor: pointer;
   color: var(--ink-dim); font-size: 14px; line-height: 1; padding: 6px 4px;

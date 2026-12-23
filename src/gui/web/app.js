@@ -1158,7 +1158,6 @@ r.onToggleProject = (cwd) => {
   else state.openProjects[cwd] = true;
   paint();
 };
-r.onNewProject = (cwd) => newSession(cwd);
 // Sidebar project ×: move the project's SESSION records to the TRASH — the
 // project directory on disk is never touched. Recover from 设置 → 回收站,
 // or permanently delete there. If the project holds the open session, start
