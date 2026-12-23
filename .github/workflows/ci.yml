@@ -69,14 +69,24 @@ jobs:
 
   test:
     name: test suites (macos)
-    runs-on: macos-latest
+    # Pinned macos-15, NOT macos-latest: the free-tier "latest" arm64 pool
+    # reclaims runners mid-job under capacity pressure — every recent run
+    # (v0.5.5 main/tag, caebcb0) was cancelled at EXACTLY 15:00 with all
+    # steps unreported; a low-traffic window completed the same matrix in
+    # 7.5 min. The pinned pool is smaller and less contended. Explicit
+    # timeout documents the budget; the zig cache trims the build step so
+    # the whole job fits inside one lease with margin.
+    runs-on: macos-15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Install Zig
         run: |
           mkdir -p "$HOME/zig"
-          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-aarch64-macos-${ZIG_VERSION}.tar.xz" \
-            | tar -xJ --strip-components=1 -C "$HOME/zig"
+          if [ ! -x "$HOME/zig/zig" ]; then
+            curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-aarch64-macos-${ZIG_VERSION}.tar.xz" \
+              | tar -xJ --strip-components=1 -C "$HOME/zig"
+          fi
           echo "$HOME/zig" >> "$GITHUB_PATH"
       - name: Build
         run: zig build
