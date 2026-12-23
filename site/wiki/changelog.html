@@ -40,6 +40,14 @@
 <p class="lede">每个版本的变更摘要。完整提交历史见 <a href="https://github.com/pengkebao/ycode/commits/main">GitHub</a>；本页由仓库根的 CHANGELOG.md 自动生成。</p>
 <p>所有显著变更都会记录在本文件。格式基于 <a href="https://keepachangelog.com/zh-CN/1.1.0/">Keep a Changelog</a>，</p>
 <p>版本号遵循 <a href="https://semver.org/lang/zh-CN/">语义化版本</a>。</p>
+<h2 id="0.5.5">[0.5.5] - 2026-12-23</h2>
+<p>Windows 字符编码与路径成批修复（终端乱码）+ subagent 并行坏 JSON 修复 + 回收站。</p>
+<ul>
+<li><b>修复</b>：bash 工具 GBK 输出乱码（按系统 ANSI 代码页重解码）；GUI 横幅乱码；subagent 并行调用坏 JSON（缺 index 叠加）；bg_wait 死等；Windows Web 新会话失败（路径按形状判规则）；node_modules 过滤失效；glob 永不匹配；checkpoint 路径拼错；tab 名全路径；侧栏 spinner 报错；cmdQueue 内存。</li>
+<li><b>新增</b>：删除项目 = 移入回收站（还原/彻底删除）；确认框统一美化（dialog.js）；侧栏项目行去 ＋ 号 + running spinner 禁删；system prompt pi→Ycode。</li>
+<li><b>测试</b>：subagent/trash/new_session e2e；resolveProjectPath 形状测试。</li>
+</ul>
+
 <h2 id="0.5.4">[0.5.4] - 2026-12-23</h2>
 <p>新会话 cwd 真实生效 + 删除项目移入回收站 + 侧栏项目行交互优化。</p>
 <ul>

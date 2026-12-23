@@ -69,7 +69,7 @@
   // reply, status line, footer. Classes match style.css (.u .a .t .o .g .k).
   var COLS = 86;
   var script = [
-    { t: 0,    s: 'YCODE  v0.5.4\n', c: 'g' },
+    { t: 0,    s: 'YCODE  v0.5.5\n', c: 'g' },
     { t: 0,    s: 'esc interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more\n\n', c: 'k' },
 
     // pi's user block: no border — a blank row, the text rows, a blank

@@ -3,6 +3,38 @@
 所有显著变更都会记录在本文件。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.5.5] - 2026-12-23
+
+本版三件事：Windows 字符编码与路径的成批修复（终端乱码）；subagent 并行调用的坏 JSON 修复；侧栏项目行交互收尾。
+
+### 修复
+
+- **Windows 终端乱码（bash 工具输出）**：native 命令输出 ANSI 代码页字节（中文 Windows = GBK/cp936）直接透传 → ycode 按 UTF-8 解码变 `\uFFFD`。现在子进程输出统一编码修复：合法 UTF-8 原样（git/node 不受影响）；无效字节在 Windows 上按系统 ANSI 代码页经 `MultiByteToWideChar` 重解码为 UTF-8；两种解码都不行的字节 → U+FFFD。
+- **GUI 启动横幅乱码**：`runGui` 没调 `enableVirtualTerminal()`（TUI 分支早有）→ banner 在 GBK conhost 下乱码。补调。
+- **subagent 并行调用坏 JSON**：SSE 解析 `tool_calls` 数组元素缺 `index` 字段时（部分 OpenAI 兼容网关）全落 slot 0，两个调用的 arguments 拼成非法 JSON → 模型收到 "truncated or invalid JSON"。缺 index 的元素现按数组内位置各占一个 slot。
+- **subagent bg_wait 死等**：永不完成的 job 会把 session 队列线程永久挂死。加 10 分钟上限 + 忙等改 10ms sleep + 超时明确提示。
+- **Web 新会话在 Windows 失败**：`resolveProjectPath` 按编译目标判 Windows/POSIX → GUI 在 Windows 上收到 POSIX 形状路径解析错。改为按输入/base 的形状判断（盘符 `X:\` / UNC `\\` → Windows 规则）；`~` 展开后继续归一化（避免混合分隔符编码出不同会话桶）。
+- **node_modules 过滤在 Windows 失效**：`shouldSkipPath` 按 `/` 切组件，walker 的反斜杠路径整条一个组件。改双分隔符 tokenize。
+- **find/grep 的 glob 在 Windows 永不匹配**：globs 用 `/` 语义，target 是反斜杠路径。匹配前先转 POSIX。
+- **checkpoint 路径在 Windows 拼错**：`path[0]=='/'` 判绝对 → `C:\x` 被当相对路径拼成 `<cwd>/C:\x`。按形状判（与 `resolveProjectPath` 同款）。
+- **Windows 下 tab 名显示全路径**：前端 `split('/')` 不认反斜杠。改双分隔符正则（tab 名 / 删除确认框文件行 / 设置页）。
+- **侧栏项目行 spinner 的 `d` 未定义**：项目行循环用了 `sessionBtn` 闭包里的 `d` → ReferenceError → 侧栏全空。补 `const d = this.doc`。
+- **`cmdQueue` 内存释放错误**：`free(ev.items)` → `ev.deinit()`（SafeAllocator 在 capacity>len 时 abort）。
+
+### 新增
+
+- **删除项目 = 移入回收站（两级删除）**：侧栏项目行 hover 出 `×` → 会话桶移入 `<base_dir>/trash/`（项目文件永不触碰）；设置页「回收站」section 可还原/彻底删除（`delete_project` / `list_trash` / `restore_trash` / `purge_trash`）。活动会话 + 他进程持锁拒绝；桶名由 `encodeCwd` 重算（防路径逃逸）。
+- **确认框统一美化**：新共享模块 `dialog.js`，settings 页 5 处原生 `confirm` 全部换成美化版（供应商/记忆/MCP/子代理/回收站真删）。
+- **侧栏项目行**：去掉 `＋`（顶部新对话已覆盖）；项目有会话进行中 → 旋转 spinner 替代 `×`（不可删）。
+- **system prompt**：`pi` → `Ycode`（用户可见的产品名）。
+
+### 测试
+
+- `tools/subagent_e2e.py` / `tools/subagent_bg_e2e.py`（新）：subagent 三模式 + 后台完整往返。
+- `tools/trash_e2e.py`（新）：回收站 6 场景。
+- `tools/new_session_e2e.py`：mock 补 `data: [DONE]`（缺它 hang 住 job 线程）。
+- `test_rpc.zig`：+`resolveProjectPath` 形状判断等测试。
+
 ## [0.5.4] - 2026-12-23
 
 本版三件事：新会话 cwd 真实生效（bash 跑在项目目录）；删除项目 = 移入回收站（两级删除，项目文件不受影响）；侧栏项目行交互优化（去 ＋ 号、running 项目禁删）。
