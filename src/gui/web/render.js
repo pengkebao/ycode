@@ -718,6 +718,7 @@ export class Renderer {
   sessions() {
     const nav = this.el.sessions;
     const s = this.state;
+    const d = this.doc;
     const projects = s.projects && s.projects.length ? s.projects : null;
     // Which sessions are RUNNING (their tab's turn is live): the sidebar
     // row shows the working spinner instead of the delete ×.
