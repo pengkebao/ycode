@@ -124,6 +124,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/test_keybindings_load.zig"),
         .target = target,
         .optimize = .ReleaseFast,
+        .link_libc = true,
     });
     const kb_tests = b.addTest(.{
         .name = "keybindings",
@@ -138,6 +139,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/test_llama.zig"),
         .target = target,
         .optimize = .ReleaseFast,
+        .link_libc = true,
     });
     const llama_tests = b.addTest(.{
         .name = "llama",
@@ -152,6 +154,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/test_models.zig"),
         .target = target,
         .optimize = .ReleaseFast,
+        // models_api pulls libc symbols (curl glue): linux targets need this
+        // explicit — macOS resolves it implicitly and the gap only surfaced
+        // when CI's test job moved from macos to ubuntu runners.
+        .link_libc = true,
     });
     const models_tests = b.addTest(.{
         .name = "models",
@@ -166,6 +172,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/test_mcp.zig"),
         .target = target,
         .optimize = .ReleaseFast,
+        .link_libc = true,
     });
     const mcp_tests = b.addTest(.{
         .name = "mcp",
@@ -180,6 +187,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/test_shell.zig"),
         .target = target,
         .optimize = .ReleaseFast,
+        .link_libc = true,
     });
     const shell_tests = b.addTest(.{
         .name = "shell",
@@ -194,6 +202,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/test_cache_warming.zig"),
         .target = target,
         .optimize = .ReleaseFast,
+        .link_libc = true,
     });
     const cw_tests = b.addTest(.{
         .name = "cache_warming",
@@ -223,7 +232,7 @@ pub fn build(b: *std.Build) void {
     // retry-policy tables and the SSE transport helpers.
     const retry_tests = b.addTest(.{
         .name = "retry_policy",
-        .root_module = b.createModule(.{ .root_source_file = b.path("src/ai/retry_policy.zig"), .target = target }),
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/ai/retry_policy.zig"), .target = target, .link_libc = true }),
     });
     const test_retry_step = b.step("test:retry-policy", "Run the provider retry classification tests");
     test_retry_step.dependOn(&b.addRunArtifact(retry_tests).step);
@@ -231,7 +240,7 @@ pub fn build(b: *std.Build) void {
     // permission engine: settings.permission rules (tools/bash allow/ask/deny).
     const perm_tests = b.addTest(.{
         .name = "permissions",
-        .root_module = b.createModule(.{ .root_source_file = b.path("src/core/permissions.zig"), .target = target }),
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/core/permissions.zig"), .target = target, .link_libc = true }),
     });
     const test_perm_step = b.step("test:permissions", "Run the permission engine tests");
     test_perm_step.dependOn(&b.addRunArtifact(perm_tests).step);
@@ -239,7 +248,7 @@ pub fn build(b: *std.Build) void {
     // subagent definitions: agents/*.md frontmatter parser.
     const subagent_tests = b.addTest(.{
         .name = "subagents",
-        .root_module = b.createModule(.{ .root_source_file = b.path("src/core/subagents.zig"), .target = target }),
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/core/subagents.zig"), .target = target, .link_libc = true }),
     });
     const test_subagent_step = b.step("test:subagents", "Run the subagent definition tests");
     test_subagent_step.dependOn(&b.addRunArtifact(subagent_tests).step);
@@ -247,7 +256,7 @@ pub fn build(b: *std.Build) void {
     // goal loop: /goal condition, evaluator prompts, verdict parsing.
     const goal_tests = b.addTest(.{
         .name = "goal",
-        .root_module = b.createModule(.{ .root_source_file = b.path("src/core/goal.zig"), .target = target }),
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/core/goal.zig"), .target = target, .link_libc = true }),
     });
     const test_goal_step = b.step("test:goal", "Run the goal loop tests");
     test_goal_step.dependOn(&b.addRunArtifact(goal_tests).step);
@@ -255,7 +264,7 @@ pub fn build(b: *std.Build) void {
     // todo concurrency: parallel executeTodo vs the process-wide list.
     const todo_par_tests = b.addTest(.{
         .name = "todo-parallel",
-        .root_module = b.createModule(.{ .root_source_file = b.path("test_todo_parallel.zig"), .target = target }),
+        .root_module = b.createModule(.{ .root_source_file = b.path("test_todo_parallel.zig"), .target = target, .link_libc = true }),
     });
     const test_todo_par_step = b.step("test:todo-parallel", "Run the todo concurrency tests");
     test_todo_par_step.dependOn(&b.addRunArtifact(todo_par_tests).step);
@@ -264,7 +273,7 @@ pub fn build(b: *std.Build) void {
     // discovery (project-first, trust-gated, global fallback).
     const prompt_tests = b.addTest(.{
         .name = "prompt",
-        .root_module = b.createModule(.{ .root_source_file = b.path("src/core/system_prompt.zig"), .target = target }),
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/core/system_prompt.zig"), .target = target, .link_libc = true }),
     });
     const test_prompt_step = b.step("test:prompt", "Run the system prompt tests");
     test_prompt_step.dependOn(&b.addRunArtifact(prompt_tests).step);
@@ -273,7 +282,7 @@ pub fn build(b: *std.Build) void {
     // array (the model is never told about it).
     const tool_switch_tests = b.addTest(.{
         .name = "tool-switch",
-        .root_module = b.createModule(.{ .root_source_file = b.path("test_tool_switch.zig"), .target = target }),
+        .root_module = b.createModule(.{ .root_source_file = b.path("test_tool_switch.zig"), .target = target, .link_libc = true }),
     });
     const test_tool_switch_step = b.step("test:tool-switch", "Run the tool on/off switch tests");
     test_tool_switch_step.dependOn(&b.addRunArtifact(tool_switch_tests).step);
@@ -281,7 +290,7 @@ pub fn build(b: *std.Build) void {
     // memory: MEMORY.md/scratchpad/daily + context block.
     const memory_tests = b.addTest(.{
         .name = "memory",
-        .root_module = b.createModule(.{ .root_source_file = b.path("src/core/memory.zig"), .target = target }),
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/core/memory.zig"), .target = target, .link_libc = true }),
     });
     const test_memory_step = b.step("test:memory", "Run the memory tests");
     test_memory_step.dependOn(&b.addRunArtifact(memory_tests).step);
@@ -289,14 +298,14 @@ pub fn build(b: *std.Build) void {
     // checkpoints: shadow-repo commit/restore behind /rewind.
     const cp_tests = b.addTest(.{
         .name = "checkpoints",
-        .root_module = b.createModule(.{ .root_source_file = b.path("src/test_checkpoints.zig"), .target = target }),
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/test_checkpoints.zig"), .target = target, .link_libc = true }),
     });
     const test_cp_step = b.step("test:checkpoints", "Run the checkpoint tests");
     test_cp_step.dependOn(&b.addRunArtifact(cp_tests).step);
 
     const sse_tests = b.addTest(.{
         .name = "sse",
-        .root_module = b.createModule(.{ .root_source_file = b.path("src/ai/sse.zig"), .target = target }),
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/ai/sse.zig"), .target = target, .link_libc = true }),
     });
     const test_sse_step = b.step("test:sse", "Run the SSE transport + retry-after tests");
     test_sse_step.dependOn(&b.addRunArtifact(sse_tests).step);
@@ -306,7 +315,7 @@ pub fn build(b: *std.Build) void {
     // rule out a tools/-rooted zig test).
     const web_tests = b.addTest(.{
         .name = "web",
-        .root_module = b.createModule(.{ .root_source_file = b.path("src/test_web.zig"), .target = target }),
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/test_web.zig"), .target = target, .link_libc = true }),
     });
     const test_web_step = b.step("test:web", "Run the web tools tests");
     test_web_step.dependOn(&b.addRunArtifact(web_tests).step);
@@ -314,7 +323,7 @@ pub fn build(b: *std.Build) void {
     // connect_guard: abort/budget interrupts a black-holed request() connect.
     const connect_tests = b.addTest(.{
         .name = "connect",
-        .root_module = b.createModule(.{ .root_source_file = b.path("src/test_connect.zig"), .target = target }),
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/test_connect.zig"), .target = target, .link_libc = true }),
     });
     const test_connect_step = b.step("test:connect", "Run the connect-phase abort tests");
     test_connect_step.dependOn(&b.addRunArtifact(connect_tests).step);
