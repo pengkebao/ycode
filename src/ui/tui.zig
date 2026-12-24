@@ -335,6 +335,7 @@ pub const TUI = struct {
         hide_thinking,
         tool_outputs_expanded,
         mermaid,
+        memory_allow_secret,
         collapse_changelog,
         quiet_startup,
         default_project_trust,
@@ -381,6 +382,7 @@ pub const TUI = struct {
         .{ .kind = .hide_thinking, .label = "Hide thinking", .desc = "Hide thinking blocks in assistant responses", .values = &.{ "true", "false" } },
         .{ .kind = .tool_outputs_expanded, .label = "Tool output expanded", .desc = "Tool panels start expanded (Ctrl+O toggles and re-saves; pi display.tool_outputs_expanded)", .values = &.{ "true", "false" } },
         .{ .kind = .mermaid, .label = "Mermaid diagrams", .desc = "Render Mermaid code blocks as Unicode diagrams", .values = &.{ "off", "final", "streaming" } },
+        .{ .kind = .memory_allow_secret, .label = "Memory credentials", .desc = "Allow memory writes to store credentials (tokens/keys). off (default): credential-shaped text is refused unless prefixed with [allow-secret]. on: stored verbatim — memory is injected into every future prompt, so this is a deliberate trade-off", .values = &.{ "off", "on" } },
         .{ .kind = .collapse_changelog, .label = "Collapse changelog", .desc = "Show condensed changelog after updates", .values = &.{ "true", "false" } },
         .{ .kind = .quiet_startup, .label = "Quiet startup", .desc = "Disable verbose printing at startup (header: keep only the startup header)", .values = &.{ "true", "header", "false" } },
         .{ .kind = .default_project_trust, .label = "Default project trust", .desc = "Fallback behavior when no extension or saved trust decision decides project trust", .values = &.{ "Ask", "Always trust", "Never trust" } },
@@ -4304,6 +4306,7 @@ pub const TUI = struct {
             } else "idle",
             .hide_thinking => if (cfg) |c| (if (c.hide_thinking) "true" else "false") else "false",
             .tool_outputs_expanded => if (cfg) |c| (if (c.tool_outputs_expanded) "true" else "false") else "false",
+            .memory_allow_secret => if (cfg) |c| (if (c.memory_allow_secret) "on" else "off") else "off",
             .mermaid => if (cfg) |c| switch (c.mermaid) {
                 .off => "off",
                 .final => "final",
@@ -4490,6 +4493,17 @@ pub const TUI = struct {
             .tool_outputs_expanded => {
                 cfg.tool_outputs_expanded = std.mem.eql(u8, next, "true");
                 self.setToolsExpanded(cfg.tool_outputs_expanded);
+            },
+            .memory_allow_secret => {
+                cfg.memory_allow_secret = std.mem.eql(u8, next, "on");
+                // Live: re-snapshot the memory tool's settings (the toggle
+                // must take effect without a restart).
+                const proj_ycode2: ?[]const u8 = if (cfg.memory_use_project and self.project_trusted)
+                    std.fmt.allocPrint(self.alloc, "{s}/.ycode", .{self.cwd_abs}) catch null
+                else
+                    null;
+                defer if (proj_ycode2) |p| self.alloc.free(p);
+                memory_tool.installSettings(self.alloc, self.io, cfg.memory_enabled, cfg.memory_use_global, cfg.memory_use_project and self.project_trusted, proj_ycode2, cfg.memory_allow_secret);
             },
             .mermaid => {
                 cfg.mermaid = if (std.mem.eql(u8, next, "off"))
@@ -6204,25 +6218,25 @@ pub const TUI = struct {
         var redraw_pending = false;
         while (!self.watch_stop.load(.acquire)) {
             const n = watchRead(&buf, stdin_tty);
-                if (n == 0) {
-                    // Poll timeout: also the resize check for turns in flight —
-                    // the main loop is inside runPrompt, not reading keys, so
-                    // SIGWINCH would otherwise sit unhandled until it ends (pi:
-                    // the resize handler requestRender()s in every state).
-                    var resized = false;
-                    self.render_mutex.lock(self.io) catch continue;
-                    resized = self.refreshSize();
+            if (n == 0) {
+                // Poll timeout: also the resize check for turns in flight —
+                // the main loop is inside runPrompt, not reading keys, so
+                // SIGWINCH would otherwise sit unhandled until it ends (pi:
+                // the resize handler requestRender()s in every state).
+                var resized = false;
+                self.render_mutex.lock(self.io) catch continue;
+                resized = self.refreshSize();
+                self.render_mutex.unlock(self.io);
+                if (resized) self.redrawCached();
+                // Editor drag auto-scroll while streaming (the main loop's
+                // tick equivalent; watcher polls at 100 ms).
+                if (self.sel_in_editor and self.editor_autoscroll != 0) {
+                    var moved_as = false;
+                    self.render_mutex.lockUncancelable(self.io);
+                    moved_as = self.editorScrollLocked(self.editor_autoscroll);
                     self.render_mutex.unlock(self.io);
-                    if (resized) self.redrawCached();
-                    // Editor drag auto-scroll while streaming (the main loop's
-                    // tick equivalent; watcher polls at 100 ms).
-                    if (self.sel_in_editor and self.editor_autoscroll != 0) {
-                        var moved_as = false;
-                        self.render_mutex.lockUncancelable(self.io);
-                        moved_as = self.editorScrollLocked(self.editor_autoscroll);
-                        self.render_mutex.unlock(self.io);
-                        if (moved_as) self.redrawCached();
-                    }
+                    if (moved_as) self.redrawCached();
+                }
                 if (redraw_pending) {
                     redraw_pending = false;
                     last_frame_ms = ss.nowMs(self.io);
@@ -8172,7 +8186,7 @@ pub const TUI = struct {
                 // at the end of redrawLocked is the backstop, this keeps it
                 // readable). Tool name in accent, args indented in muted.
                 const a = p.args_json;
-                const acap = if (a.len > self.width -| 24) a[0 .. self.width -| 24] else a;
+                const acap = if (a.len > self.width -| 24) a[0..self.width -| 24] else a;
                 break :blk std.fmt.allocPrint(self.alloc, "{s}{s}{s}  {s}{s}{s}", .{ ACCENT(), p.name, ansi.RESET, MUTED(), acap, ansi.RESET }) catch return;
             };
             frame.append(self.alloc, line) catch return;
@@ -11959,7 +11973,7 @@ pub const TUI = struct {
                 else
                     null;
                 defer if (proj_ycode) |p| self.alloc.free(p);
-                memory_tool.installSettings(self.alloc, self.io, cfg.memory_enabled, cfg.memory_use_global, cfg.memory_use_project and self.project_trusted, proj_ycode);
+                memory_tool.installSettings(self.alloc, self.io, cfg.memory_enabled, cfg.memory_use_global, cfg.memory_use_project and self.project_trusted, proj_ycode, cfg.memory_allow_secret);
             }
             // Session-level live values (same assignments the settings-menu
             // cycle paths use).

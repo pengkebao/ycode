@@ -463,13 +463,17 @@ function renderGeneral(d, el, api2) {
   }, '上下文接近窗口上限时自动摘要');
   // Memory.
   toggle(el, '记忆工具', !!s.memoryEnabled, async (v) => {
-    const ok = await api2.saveSetting('memory', { enabled: v, useGlobal: s.memoryUseGlobal !== false, useProject: !!s.memoryUseProject }, 'global');
+    const ok = await api2.saveSetting('memory', { enabled: v, useGlobal: s.memoryUseGlobal !== false, useProject: !!s.memoryUseProject, allowSecret: !!s.memoryAllowSecret }, 'global');
     if (ok) data.settings.memoryEnabled = v;
   });
   toggle(el, '项目记忆', !!s.memoryUseProject, async (v) => {
-    const ok = await api2.saveSetting('memory', { enabled: s.memoryEnabled !== false, useGlobal: s.memoryUseGlobal !== false, useProject: v }, 'global');
+    const ok = await api2.saveSetting('memory', { enabled: s.memoryEnabled !== false, useGlobal: s.memoryUseGlobal !== false, useProject: v, allowSecret: !!s.memoryAllowSecret }, 'global');
     if (ok) data.settings.memoryUseProject = v;
   }, '读写 <项目>/.ycode/memory/');
+  toggle(el, '凭据豁免', !!s.memoryAllowSecret, async (v) => {
+    const ok = await api2.saveSetting('memory', { enabled: s.memoryEnabled !== false, useGlobal: s.memoryUseGlobal !== false, useProject: !!s.memoryUseProject, allowSecret: v }, 'global');
+    if (ok) data.settings.memoryAllowSecret = v;
+  }, '开启后记忆可直接存 token/密钥（默认拒绝，需 [allow-secret] 前缀）——注意会随记忆注入每轮提示词');
   // Context files.
   toggle(el, '注入上下文文件', s.contextFiles !== false, async (v) => {
     const ok = await api2.saveSetting('contextFiles', v, 'global');

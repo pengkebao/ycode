@@ -38,6 +38,10 @@ var g_project_scope: bool = false;
 /// pre-project-memory single-store behavior.
 var g_use_global: bool = true;
 var g_use_project: bool = false;
+/// settings "memory": {"allowSecret": bool} — credential exemption. False
+/// (default): credential-shaped writes are refused unless "[allow-secret] "-
+/// prefixed. True: stored verbatim without the prefix.
+var g_allow_secret: bool = false;
 /// Guards the file-level read-modify-write mutations (write/forget/done)
 /// and the install-time state: the parallel tool executor runs non-first
 /// tool calls on worker threads, and one message can carry several memory
@@ -114,12 +118,14 @@ pub fn installSettings(
     use_global: bool,
     use_project: bool,
     project_dir: ?[]const u8,
+    allow_secret: bool,
 ) void {
     g_mut_mutex.lockUncancelable(io);
     defer g_mut_mutex.unlock(io);
     g_enabled = enabled;
     g_use_global = use_global;
     g_use_project = use_project and enabled;
+    g_allow_secret = allow_secret;
     g_project_scope = g_use_project;
     if (g_project) |*p| {
         p.deinit();
@@ -194,16 +200,19 @@ fn execute(t: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionCon
         const target_s = tools.getStr(parsed.value, "target") orelse "long_term";
         const target = memory.parseTarget(target_s) orelse
             return errMsg(ctx.alloc, "error: target must be long_term|daily|scratchpad");
-        // [allow-secret] prefix: the user explicitly wants a credential
-        // stored. The marker is stripped and the value lands verbatim —
-        // memory is the user's file, not ours to censor. Without the marker,
-        // credential-shaped text is refused with guidance.
+        // Credential exemption, two ways in (either suffices):
+        //   1. settings memory.allowSecret=true — the user opted in globally
+        //      (Web 设置页 / TUI /settings); no prefix needed.
+        //   2. the "[allow-secret] " text prefix — an explicit per-write
+        //      intent; the marker is stripped and the value lands verbatim.
+        // Without either, credential-shaped text is refused with guidance.
         const marker = "[allow-secret]";
-        const allow_secret = std.mem.startsWith(u8, std.mem.trim(u8, raw_text, " \t\r\n"), marker);
-        const text = if (allow_secret) std.mem.trim(u8, raw_text[marker.len..], " \t\r\n") else raw_text;
-        memory.writeEntryEx(io, scope_paths, target, text, stamp(io, ctx.alloc), allow_secret) catch |e| {
+        const prefixed = std.mem.startsWith(u8, std.mem.trim(u8, raw_text, " \t\r\n"), marker);
+        const text = if (prefixed) std.mem.trim(u8, raw_text[marker.len..], " \t\r\n") else raw_text;
+        const allow = prefixed or g_allow_secret;
+        memory.writeEntryEx(io, scope_paths, target, text, stamp(io, ctx.alloc), allow) catch |e| {
             if (e == error.LooksLikeSecret) {
-                return errMsg(ctx.alloc, "write refused: the text looks like a live credential (token/key/password pattern). Memory is injected into every future prompt — a stored secret is sent to the model vendor on every turn. If the user explicitly asked to store it, retry with the text prefixed by \"[allow-secret] \" (the value is then stored verbatim); otherwise store the credential's ROLE instead (e.g. \"the deploy token lives in the macOS keychain, added Dec 16\").");
+                return errMsg(ctx.alloc, "write refused: the text looks like a live credential (token/key/password pattern). Memory is injected into every future prompt — a stored secret is sent to the model vendor on every turn. If the user explicitly asked to store it, retry with the text prefixed by \"[allow-secret] \" (the value is then stored verbatim), or ask them to enable memory.allowSecret in settings; otherwise store the credential's ROLE instead (e.g. \"the deploy token lives in the macOS keychain, added Dec 16\").");
             }
             return fmtErr(ctx.alloc, "write failed", e);
         };

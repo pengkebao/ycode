@@ -2257,12 +2257,13 @@ pub const Rpc = struct {
             c.compaction.reserve_tokens,
             c.compaction.keep_recent_tokens,
         });
-        try o.print(",\"showImages\":{s},\"contextFiles\":{s},\"memoryEnabled\":{s},\"memoryUseGlobal\":{s},\"memoryUseProject\":{s}", .{
+        try o.print(",\"showImages\":{s},\"contextFiles\":{s},\"memoryEnabled\":{s},\"memoryUseGlobal\":{s},\"memoryUseProject\":{s},\"memoryAllowSecret\":{s}", .{
             if (c.show_images) "true" else "false",
             if (c.context_files_enabled) "true" else "false",
             if (c.memory_enabled) "true" else "false",
             if (c.memory_use_global) "true" else "false",
             if (c.memory_use_project) "true" else "false",
+            if (c.memory_allow_secret) "true" else "false",
         });
         try o.print(",\"mcpUseGlobal\":{s},\"permissionMode\":\"{s}\",\"webSearchEnabled\":{s},\"webSearchProvider\":\"{s}\",\"enableSkillCommands\":{s}", .{
             if (c.mcp_use_global) "true" else "false",
@@ -3726,15 +3727,17 @@ pub const Rpc = struct {
             const d = es.getDaySeconds();
             const stamp = try std.fmt.allocPrint(self.alloc, "{s} {d:0>2}:{d:0>2}:{d:0>2}", .{ day, d.getHoursIntoDay(), d.getMinutesIntoHour(), d.getSecondsIntoMinute() });
             defer self.alloc.free(stamp);
-            // [allow-secret] prefix: explicit user intent to store a
-            // credential. Marker stripped, value stored verbatim (memory is
-            // the user's file). See memory_tool.zig for the same path.
+            // Credential exemption, two ways in (either suffices): the
+            // settings memory.allowSecret switch (global opt-in) or the
+            // "[allow-secret] " text prefix (per-write intent, marker
+            // stripped). See memory_tool.zig for the same path.
             const marker = "[allow-secret]";
-            const allow_secret = std.mem.startsWith(u8, std.mem.trim(u8, raw_text, " \t\r\n"), marker);
-            const text = if (allow_secret) std.mem.trim(u8, raw_text[marker.len..], " \t\r\n") else raw_text;
-            memory.writeEntryEx(self.io, &paths, target, text, stamp, allow_secret) catch |e| {
+            const prefixed = std.mem.startsWith(u8, std.mem.trim(u8, raw_text, " \t\r\n"), marker);
+            const text = if (prefixed) std.mem.trim(u8, raw_text[marker.len..], " \t\r\n") else raw_text;
+            const allow = prefixed or self.cfg.memory_allow_secret;
+            memory.writeEntryEx(self.io, &paths, target, text, stamp, allow) catch |e| {
                 if (e == error.LooksLikeSecret) {
-                    self.fail(job.id, "set_memory", "write refused: the text looks like a live credential (token/key/password pattern). Memory is injected into every future prompt — a stored secret is sent to the model vendor on every turn. If the user explicitly asked to store it, retry with the text prefixed by \"[allow-secret] \" (the value is then stored verbatim); otherwise store the credential's ROLE instead (e.g. \"the deploy token lives in the macOS keychain\").") catch {};
+                    self.fail(job.id, "set_memory", "write refused: the text looks like a live credential (token/key/password pattern). Memory is injected into every future prompt — a stored secret is sent to the model vendor on every turn. If the user explicitly asked to store it, retry with the text prefixed by \"[allow-secret] \" (the value is then stored verbatim), or ask them to enable memory.allowSecret in settings; otherwise store the credential's ROLE instead (e.g. \"the deploy token lives in the macOS keychain\").") catch {};
                     return;
                 }
                 return self.fail(job.id, "set_memory", @errorName(e)) catch {};

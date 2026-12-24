@@ -272,7 +272,7 @@ apiKey 支持 字面量 / `$ENV_VAR` / `!command` 三种写法；凭据回退顺
 
 亮点：
 
-- **`/settings`**：**36 项**设置，每一项都真实生效并持久化（边框内渲染 + type-to-search + Enter/Space 循环值）：
+- **`/settings`**：**37 项**设置，每一项都真实生效并持久化（边框内渲染 + type-to-search + Enter/Space 循环值）：
   - 外观：Theme、TUI mode（regular/fullscreen 可热切换）、Fullscreen scrollbar / copy-on-select / wheel scrolling / exit output、Editor padding、Output padding
   - 模型：Steering mode、Follow-up mode、Default thinking level per model（子菜单，每模型一行）、HTTP idle timeout、Transport
   - 上下文：Auto-compact、Quiet startup、Hide thinking
@@ -343,7 +343,7 @@ zig run -lc bench_markdown.zig   # markdown 渲染器微基准
 | 会话 | jsonl 持久化，`ycode -c` 继续、`-r` 选择历史会话 |
 | 技能/模板 | SKILL.md 与提示模板，`skills/` `prompts/`，user + project 两级 |
 | MCP | `~/.ycode/mcp.json`（项目可用 `"mcp": {"useGlobal": false}` 关闭全局、只用 `<项目>/.ycode/mcp.json`），工具命名 `mcp__server__tool` |
-| 设置 | `/settings` 36 项（含 Web search / Permissions），读写 settings.json |
+| 设置 | `/settings` 37 项（含 Web search / Permissions），读写 settings.json |
 | 交互 | 统一键位、斜杠命令、启动头、工具卡片（Elapsed/Took 格式） |
 
 ## Roadmap
@@ -353,7 +353,7 @@ zig run -lc bench_markdown.zig   # markdown 渲染器微基准
 - [x] 主题体系（多主题选择器，`/themes` + `~/.ycode/themes/`）
 - [x] Windows 终端支持（conhost + Windows Terminal，`ycode.exe` 交叉编译）
 - [x] skills 校验诊断（`[Skill warnings]` 启动节）
-- [x] `/settings` 36 项全部接线 + 持久化
+- [x] `/settings` 37 项全部接线 + 持久化
 - [x] 原生工具箱：todo / memory / subagent（前台+并行+后台）/ goal 循环 / 代码检查点（/rewind）/ 权限引擎 / web_search+fetch_content，全部零依赖
 - [x] `/plan` 原生规划模式（TUI + Web 双端，会话持久化）
 - [x] Mermaid → Unicode 图渲染（flowchart/sequence 紧凑渲染，其余回退源码；/settings → Mermaid diagrams 三档：off / final / streaming）
