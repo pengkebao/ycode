@@ -3870,7 +3870,6 @@ fn jsonSkill(o: *std.array_list.Managed(u8), sk: skills.Skill) !void {
             "fullscreenScrollbar", "fullscreenWheelScrollLines", "tuiMode",
             "defaultProjectTrust", "cacheWarming", "markdown", "collapseChangelog",
             "images", "showHardwareCursor", "warnings", "notices", "transport",
-            "sessionShareDestination",
         };
         const project_keys = [_][]const u8{
             "memory", "mcp", "contextFiles", "permission", "permissionMode",

@@ -329,7 +329,6 @@ pub const TUI = struct {
         steering_mode,
         follow_up_mode,
         transport,
-        share_destination,
         http_idle_timeout,
         retry_attempts,
         cache_warming,
@@ -374,7 +373,6 @@ pub const TUI = struct {
         .{ .kind = .steering_mode, .label = "Steering mode", .desc = "Enter while streaming queues steering messages. 'one-at-a-time': deliver one, wait for response. 'all': deliver all at once.", .values = &.{ "one-at-a-time", "all" } },
         .{ .kind = .follow_up_mode, .label = "Follow-up mode", .desc = "alt+enter queues follow-up messages until agent stops. 'one-at-a-time': deliver one, wait for response. 'all': deliver all at once.", .values = &.{ "one-at-a-time", "all" } },
         .{ .kind = .transport, .label = "Transport", .desc = "Preferred transport for providers that support multiple transports", .values = &.{ "sse", "websocket", "websocket-cached", "auto" } },
-        .{ .kind = .share_destination, .label = "Session share destination", .desc = "Where to upload sessions with /share (auto prefers Radius when authenticated, otherwise GitHub Gist)", .values = &.{ "auto", "gist", "radius" } },
         .{ .kind = .http_idle_timeout, .label = "HTTP idle timeout", .desc = "Maximum idle gap while waiting for HTTP headers or body chunks. Disable for local models that pause longer than five minutes.", .values = &.{ "30 sec", "1 min", "2 min", "5 min", "disabled" } },
         .{ .kind = .retry_attempts, .label = "Auto retry", .desc = "Retries of a turn that failed with a transient provider error (overload, 429, 5xx, stream drop), exponential backoff 2s/4s/8s. Quota and billing errors never retry.", .values = &.{ "off", "1", "2", "3", "5" } },
         .{ .kind = .web_search, .label = "Web search", .desc = "web_search tool switch and provider. 'off' disables the tool; a pinned provider uses only its key (set via webSearch.apiKey in settings.json or the provider's env: TAVILY_API_KEY / BRAVE_API_KEY / BOCHA_API_KEY). 'bing'/'so' are key-free engines (cn.bing.com / 360 Search) — pin one, or leave 'auto' to try the key'd providers first and fall back to the free ones. fetch_content needs no key and stays available.", .values = &.{ "off", "auto", "tavily", "brave", "bocha", "bing", "so" } },
@@ -4276,11 +4274,6 @@ pub const TUI = struct {
                 .websocket_cached => "websocket-cached",
                 .auto => "auto",
             } else "auto",
-            .share_destination => if (cfg) |c| switch (c.share_destination) {
-                .auto => "auto",
-                .gist => "gist",
-                .radius => "radius",
-            } else "auto",
             .http_idle_timeout => config.httpIdleLabel(if (cfg) |c| c.http_idle_timeout_ms else 300_000),
             .retry_attempts => blk: {
                 const c = cfg orelse break :blk "3";
@@ -4432,12 +4425,6 @@ pub const TUI = struct {
                 .websocket
             else if (std.mem.eql(u8, next, "websocket-cached"))
                 .websocket_cached
-            else
-                .auto,
-            .share_destination => cfg.share_destination = if (std.mem.eql(u8, next, "gist"))
-                .gist
-            else if (std.mem.eql(u8, next, "radius"))
-                .radius
             else
                 .auto,
             .http_idle_timeout => {

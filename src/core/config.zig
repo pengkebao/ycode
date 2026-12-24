@@ -439,8 +439,6 @@ pub const Config = struct {
     /// "transport": "sse" | "websocket" | "websocket-cached" | "auto"
     /// (pi default "auto"). ycode only speaks SSE; stored for pi.
     transport: enum { sse, websocket, websocket_cached, auto } = .auto,
-    /// "sessionShareDestination": "auto" | "gist" | "radius" (pi default auto).
-    share_destination: enum { auto, gist, radius } = .auto,
     /// "cacheWarming": "off" | "streaming" | "idle" (pi default "idle").
     cache_warming: enum { off, streaming, idle } = .idle,
     /// "markdown.mermaid": "off" | "final" | "streaming" (pi default streaming).
@@ -841,11 +839,6 @@ pub const Config = struct {
             if (std.mem.eql(u8, m, "websocket")) self.transport = .websocket;
             if (std.mem.eql(u8, m, "websocket-cached")) self.transport = .websocket_cached;
             if (std.mem.eql(u8, m, "auto")) self.transport = .auto;
-        }
-        if (strIn(root, "sessionShareDestination")) |m| {
-            if (std.mem.eql(u8, m, "gist")) self.share_destination = .gist;
-            if (std.mem.eql(u8, m, "radius")) self.share_destination = .radius;
-            if (std.mem.eql(u8, m, "auto")) self.share_destination = .auto;
         }
         if (strIn(root, "cacheWarming")) |m| {
             if (std.mem.eql(u8, m, "off")) self.cache_warming = .off;
@@ -1443,11 +1436,6 @@ pub const Config = struct {
             .websocket => "websocket",
             .websocket_cached => "websocket-cached",
             .auto => "auto",
-        } });
-        if (self.share_destination != .auto) try root.object.put(arena, "sessionShareDestination", .{ .string = switch (self.share_destination) {
-            .auto => "auto",
-            .gist => "gist",
-            .radius => "radius",
         } });
         if (self.cache_warming != .idle) try root.object.put(arena, "cacheWarming", .{ .string = switch (self.cache_warming) {
             .off => "off",
