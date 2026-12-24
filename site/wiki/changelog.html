@@ -40,6 +40,14 @@
 <p class="lede">每个版本的变更摘要。完整提交历史见 <a href="https://github.com/pengkebao/ycode/commits/main">GitHub</a>；本页由仓库根的 CHANGELOG.md 自动生成。</p>
 <p>所有显著变更都会记录在本文件。格式基于 <a href="https://keepachangelog.com/zh-CN/1.1.0/">Keep a Changelog</a>，</p>
 <p>版本号遵循 <a href="https://semver.org/lang/zh-CN/">语义化版本</a>。</p>
+<h2 id="0.5.6">[0.5.6] - 2026-12-24</h2>
+<p>修掉 v0.5.5 的 edit 工具崩溃事故 + 模型识图能力全面体现 + tool_search 中文查询支持。另含 Mermaid 图渲染。</p>
+<ul>
+<li><b>修复</b>：edit 工具双重释放崩溃（oldText==newText 或空 oldText 时 TUI 崩溃，errdefer 与手动清理重复释放）；tool_search 中文查询 0 token（非 ASCII 字母保留 + CJK 单字/二字分词 + 查询侧补归一化）；Linux test 模块 link_libc。</li>
+<li><b>新增</b>：模型识图能力三处体现（Web 设置页「识图」checkbox、模型下拉 txt·无识图 标记、TUI 识图能力标签与搜索过滤）；Mermaid → Unicode 图渲染（flowchart/sequence 紧凑渲染，设置页三档切换）。</li>
+<li><b>移除</b>：Session share destination 设置项（/share 从未实现）。</li>
+<li><b>测试</b>：tool_search_cjk / edit_nochange / mermaid e2e；识图 Playwright 验证。</li>
+</ul>
 <h2 id="0.5.5">[0.5.5] - 2026-12-23</h2>
 <p>Windows 字符编码与路径成批修复（终端乱码）+ subagent 并行坏 JSON 修复 + 回收站。</p>
 <ul>
