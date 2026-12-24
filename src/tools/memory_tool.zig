@@ -18,7 +18,8 @@ const description_text =
     "Actions: write {target: long_term|daily|scratchpad, text, scope?: global|project} — long_term for durable facts/preferences/decisions (injected into every future session's context), daily for a dated log line, scratchpad for a thing-to-fix checklist item; scope picks the store (default: project when available, else global). " ++
     "read {which: memory|scratchpad|daily|daily_logs}; " ++
     "forget {needle, target?, scope?} — deletes matching lines and returns them (to replace a fact, forget then write the correction); " ++
-    "done {index} — mark the Nth open scratchpad item done. Use it when the user says 'remember', states a durable preference, or asks what you remember.";
+    "done {index} — mark the Nth open scratchpad item done. Use it when the user says 'remember', states a durable preference, or asks what you remember. " ++
+    "Credential-shaped text (tokens/keys/passwords) is refused by default — memory is injected into every future prompt. When the USER explicitly asks to store a credential, prefix the text with \"[allow-secret] \" and it is stored verbatim.";
 
 var g_paths: ?memory.Paths = null;
 var g_dirty = std.atomic.Value(bool).init(false);
@@ -186,16 +187,23 @@ fn execute(t: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionCon
         paths;
 
     if (std.ascii.eqlIgnoreCase(action, "write")) {
-        const text = tools.getStr(parsed.value, "text") orelse
+        const raw_text = tools.getStr(parsed.value, "text") orelse
             return errMsg(ctx.alloc, "error: write needs \"text\"");
         g_mut_mutex.lockUncancelable(io);
         defer g_mut_mutex.unlock(io);
         const target_s = tools.getStr(parsed.value, "target") orelse "long_term";
         const target = memory.parseTarget(target_s) orelse
             return errMsg(ctx.alloc, "error: target must be long_term|daily|scratchpad");
-        memory.writeEntry(io, scope_paths, target, text, stamp(io, ctx.alloc)) catch |e| {
+        // [allow-secret] prefix: the user explicitly wants a credential
+        // stored. The marker is stripped and the value lands verbatim —
+        // memory is the user's file, not ours to censor. Without the marker,
+        // credential-shaped text is refused with guidance.
+        const marker = "[allow-secret]";
+        const allow_secret = std.mem.startsWith(u8, std.mem.trim(u8, raw_text, " \t\r\n"), marker);
+        const text = if (allow_secret) std.mem.trim(u8, raw_text[marker.len..], " \t\r\n") else raw_text;
+        memory.writeEntryEx(io, scope_paths, target, text, stamp(io, ctx.alloc), allow_secret) catch |e| {
             if (e == error.LooksLikeSecret) {
-                return errMsg(ctx.alloc, "write refused: the text looks like a live credential (token/key/password pattern). NEVER store secret values in memory — memory is injected into every future prompt. Store the credential's ROLE instead (e.g. \"the deploy token lives in the macOS keychain, added Dec 16\"), then retry.");
+                return errMsg(ctx.alloc, "write refused: the text looks like a live credential (token/key/password pattern). Memory is injected into every future prompt — a stored secret is sent to the model vendor on every turn. If the user explicitly asked to store it, retry with the text prefixed by \"[allow-secret] \" (the value is then stored verbatim); otherwise store the credential's ROLE instead (e.g. \"the deploy token lives in the macOS keychain, added Dec 16\").");
             }
             return fmtErr(ctx.alloc, "write failed", e);
         };

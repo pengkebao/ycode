@@ -166,8 +166,8 @@ pub const WriteError = error{ Empty, LooksLikeSecret, OutOfMemory };
 /// ("the deploy token lives in the keychain") instead of its value.
 pub fn looksLikeSecret(s: []const u8) bool {
     const patterns = [_][]const u8{
-        "github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
-        "sk-ant-", "sk-proj-", "xoxb-", "xoxp-", "AKIA",
+        "github_pat_", "ghp_",     "gho_",  "ghu_",  "ghs_", "ghr_",
+        "sk-ant-",     "sk-proj-", "xoxb-", "xoxp-", "AKIA",
     };
     for (patterns) |pat| {
         if (std.mem.indexOf(u8, s, pat) != null) return true;
@@ -204,23 +204,69 @@ pub fn looksLikeSecret(s: []const u8) bool {
         if (has_kw) break;
     }
     if (has_kw) {
-        // Only when a long value follows on the same logical stretch.
-        var vrun: usize = 0;
-        for (s) |c| {
-            if (c == ' ' or c == '\t' or c == '\n') {
-                if (vrun >= 16) return true;
-                vrun = 0;
-            } else vrun += 1;
+        // Only when a long value follows the keyword. Two earlier bugs made
+        // this fire on ordinary Chinese prose ("access_token 走查询参数加
+        // header…"): ① the scan covered the WHOLE text, not the part after
+        // the keyword; ② the run counted BYTES, and CJK characters are 3
+        // bytes each — six consecutive hanzi (Chinese has no spaces) already
+        // reached 18 ≥ 16. Now: scan from the keyword onward, count only
+        // "value-shaped" characters (alnum and base64/jwt punctuation — the
+        // shapes a real token value has); prose characters (CJK, full-width
+        // punctuation) break the run instead of extending it. Threshold 20
+        // matches the hex-run rule above; a 16+ char English word after the
+        // keyword no longer trips it.
+        const kw_start = blk: {
+            var best: usize = s.len;
+            for (kw) |word| {
+                var i: usize = 0;
+                while (i + word.len <= s.len) : (i += 1) {
+                    var m = true;
+                    for (word, 0..) |wc, wi| {
+                        const sc = s[i + wi];
+                        if (!(sc == wc or (sc >= 'A' and sc <= 'Z' and sc + 32 == wc) or (sc >= 'a' and sc <= 'z' and sc - 32 == wc))) {
+                            m = false;
+                            break;
+                        }
+                    }
+                    if (m and i < best) best = i;
+                }
+            }
+            break :blk best;
+        };
+        if (kw_start < s.len) {
+            var vrun: usize = 0;
+            for (s[kw_start..]) |c| {
+                // Value-shaped = any printable ASCII (a real token value is
+                // ASCII: hex, base64, printable passwords with &!@#…). CJK
+                // and full-width punctuation BREAK the run — that is what
+                // stops Chinese prose from tripping the rule.
+                const value_char = c >= 0x21 and c < 0x7f;
+                if (value_char) {
+                    vrun += 1;
+                    if (vrun >= 20) return true;
+                } else {
+                    vrun = 0;
+                }
+            }
         }
-        if (vrun >= 16) return true;
     }
     return false;
 }
 
 pub fn writeEntry(io: std.Io, paths: *const Paths, target: WriteTarget, text: []const u8, now_stamp: []const u8) !void {
+    return writeEntryEx(io, paths, target, text, now_stamp, false);
+}
+
+/// `allow_secret` = the caller saw the `[allow-secret]` marker and the user
+/// explicitly wants the value stored. The full text lands in the file
+/// verbatim — no redaction: a stored credential that is masked is not a
+/// credential anymore. The warning lives in the refusal/error message, not
+/// in a silent transformation.
+pub fn writeEntryEx(io: std.Io, paths: *const Paths, target: WriteTarget, text: []const u8, now_stamp: []const u8, allow_secret: bool) !void {
     const clean = std.mem.trim(u8, text, " \t\r\n");
     if (clean.len == 0) return error.Empty;
-    if (target != .scratchpad and looksLikeSecret(clean)) return error.LooksLikeSecret;
+    if (target != .scratchpad and !allow_secret and looksLikeSecret(clean)) return error.LooksLikeSecret;
+    const stored = clean;
     switch (target) {
         .long_term => {
             var line = std.array_list.Managed(u8).init(paths.alloc);
@@ -228,7 +274,7 @@ pub fn writeEntry(io: std.Io, paths: *const Paths, target: WriteTarget, text: []
             try line.appendSlice("<!-- ");
             try line.appendSlice(now_stamp);
             try line.appendSlice(" -->\n");
-            try line.appendSlice(clean);
+            try line.appendSlice(stored);
             try line.appendSlice("\n");
             try appendFile(io, paths.memory_file, line.items);
         },
@@ -240,7 +286,7 @@ pub fn writeEntry(io: std.Io, paths: *const Paths, target: WriteTarget, text: []
             var line = std.array_list.Managed(u8).init(paths.alloc);
             defer line.deinit();
             try line.appendSlice("- ");
-            try line.appendSlice(clean);
+            try line.appendSlice(stored);
             try line.appendSlice("\n");
             try appendFile(io, path, line.items);
         },
@@ -914,9 +960,37 @@ test "looksLikeSecret: catches the shapes that must never reach the prompt" {
     try std.testing.expect(looksLikeSecret("key: sk-proj-abc123def456ghi789"));
     try std.testing.expect(looksLikeSecret("gitee token 9ad1609b7b710d6597a48d14ae0eae51")); // 32 hex
     try std.testing.expect(looksLikeSecret("password hunter2hunter2hunter2"));
+    try std.testing.expect(looksLikeSecret("token = 9ad1609b7b710d6597a48d14ae0eae51 用于发布"));
+    try std.testing.expect(looksLikeSecret("api_key: abcdef0123456789abcde"));
+    try std.testing.expect(looksLikeSecret("password: Tr0ub4dor&3xF8kQ2mZ9pL")); // printable symbols in the value
+    try std.testing.expect(looksLikeSecret("TOKEN=ghp_16C7e42F292c6912E7710c838347Ae178B4a 已用于推送"));
+    try std.testing.expect(looksLikeSecret(
+        "private key: MIIEowIBAAKCAQEA4p0jhqRGV1xVZu00aCcQ3rLGDkK8o8ZkQ0aBcDeFgHiJkLmNoPqRsTuVwXyZ01234567890abcdefghij\n-----END RSA PRIVATE KEY-----",
+    ));
     try std.testing.expect(!looksLikeSecret("Always use pnpm in this repo."));
     try std.testing.expect(!looksLikeSecret("Zig 0.17 API: std.mem.indexOfPosIgnoreCase does not exist."));
     try std.testing.expect(!looksLikeSecret("品牌规范：YCODE 一律全大写。")); // CJK, no runs
+    try std.testing.expect(!looksLikeSecret("the token lives in the macOS keychain, added Dec 16"));
+    try std.testing.expect(!looksLikeSecret("Gitee 令牌由用户手动提供，用完即删临时文件。"));
+}
+
+test "looksLikeSecret: CJK prose after a keyword is not a credential" {
+    // Regression: the old rule counted BYTES after a keyword anywhere in the
+    // text — six consecutive hanzi (18 bytes, Chinese has no spaces) tripped
+    // the ≥16 threshold and every Chinese memory entry containing the word
+    // "token" was refused. The run must now count value-shaped ASCII only,
+    // starting at the keyword.
+    try std.testing.expect(!looksLikeSecret(
+        "2026-12-24 v0.5.6 发布完成：定版 8aeb7d0，tag v0.5.6 三远端。8 平台构建。GitHub Release 先建后逐资产上传。Gitee Release id 1508466（12 资产），创建时 access_token 走查询参数加 header 双带才 200。官网部署校验全过，本机自升级实证通过。",
+    ));
+    try std.testing.expect(!looksLikeSecret("token 走查询参数加"));
+    try std.testing.expect(!looksLikeSecret("access_token 走查询参数加 header 双带才 200。官网部署校验全过，本机自升级实证通过。"));
+    try std.testing.expect(!looksLikeSecret("password 中文中文中文中文中文中文中文中文"));
+    try std.testing.expect(!looksLikeSecret("password 后面跟一个特别长的中文句子但是没有任何英文数字符号所以应该没问题吧"));
+    // A long ENGLISH word after the keyword (>= 20 value chars) still fires —
+    // the threshold is 20, so ordinary prose words stay safe.
+    try std.testing.expect(!looksLikeSecret("the token is followed by a perfectly ordinary long english phrase here"));
+    try std.testing.expect(looksLikeSecret("token abcdefghijklmnopqrstuvwxyz0123456789 end"));
 }
 
 test "writeEntry refuses credential-looking text (long_term), allows scratchpad" {
@@ -935,4 +1009,30 @@ test "writeEntry refuses credential-looking text (long_term), allows scratchpad"
     const view = try readView(alloc, io, &paths, "scratchpad");
     defer alloc.free(view);
     try std.testing.expect(std.mem.indexOf(u8, view, "rotate the leaked") != null);
+}
+
+test "writeEntryEx allow_secret stores the credential verbatim" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [1024]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    var paths = try Paths.init(alloc, root);
+    defer paths.deinit();
+    ensureDirs(io, &paths);
+    // Without the flag: refused (same text).
+    try std.testing.expectError(error.LooksLikeSecret, writeEntryEx(io, &paths, .long_term, "gitee token 9ad1609b7b710d6597a48d14ae0eae51 for releases", "<s>", false));
+    // With the flag: stored verbatim — no redaction, no marker left behind.
+    try writeEntryEx(io, &paths, .long_term, "gitee token 9ad1609b7b710d6597a48d14ae0eae51 for releases", "<s>", true);
+    const view = try readView(alloc, io, &paths, "memory");
+    defer alloc.free(view);
+    try std.testing.expect(std.mem.indexOf(u8, view, "9ad1609b7b710d6597a48d14ae0eae51") != null);
+    try std.testing.expect(std.mem.indexOf(u8, view, "allow-secret") == null);
+    // The injected context block carries the value too (that is the trade-off
+    // the user accepted by asking for it) — document it so a future change
+    // to the injection path is a conscious one.
+    const block = contextBlock(alloc, io, &paths) orelse return error.OutOfMemory;
+    defer alloc.free(block);
+    try std.testing.expect(std.mem.indexOf(u8, block, "9ad1609b7b710d6597a48d14ae0eae51") != null);
 }
