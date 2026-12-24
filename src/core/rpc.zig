@@ -4202,6 +4202,11 @@ fn readAgentFile(alloc: std.mem.Allocator, io: std.Io, base_dir: []const u8, nam
             try escape(&o, m.id);
             try o.appendSlice(",\"name\":");
             try escape(&o, m.name);
+            // Vision capability (models.json "input" — absent = permissive
+            // true). Lets the chat page tag the model dropdown so a text-only
+            // model is recognisable before an image paste errors out.
+            try o.appendSlice(",\"supportsImages\":");
+            try o.print("{s}", .{if (m.supports_images) "true" else "false"});
             try o.append('}');
         }
         try o.appendSlice("]}");

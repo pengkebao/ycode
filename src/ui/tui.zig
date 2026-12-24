@@ -2323,6 +2323,12 @@ pub const TUI = struct {
                 clean.appendSlice("[") catch return;
                 clean.appendSlice(m.provider) catch return;
                 clean.appendSlice("]") catch return;
+                clean.appendSlice(reset) catch return;
+                if (self.modelVisionTag(m, muted, reset)) |vt| {
+                    clean.appendSlice(vt) catch return;
+                    self.alloc.free(vt);
+                }
+                clean.appendSlice(reset) catch return;
                 if (self.isDefaultModel(idx)) clean.appendSlice(" \u{b7} default") catch return;
                 clean.appendSlice(reset) catch return;
                 frame.append(self.alloc, clean.toOwnedSlice() catch return) catch return;
@@ -2337,7 +2343,12 @@ pub const TUI = struct {
                 (if (sel_idx < c.models.items.len) c.models.items[sel_idx].name else "")
             else
                 "";
-            const name_line = std.fmt.allocPrint(self.alloc, "  {s}Model Name: {s}{s}", .{ muted, sel_name, reset }) catch return;
+            var name_buf: [256]u8 = undefined;
+            const sel_caps = if (sel_idx < self.cfg.?.models.items.len) modelCapsLine(&self.cfg.?.models.items[sel_idx], &name_buf) else "";
+            const name_line = if (sel_caps.len > 0)
+                std.fmt.allocPrint(self.alloc, "  {s}Model Name: {s} ({s}){s}", .{ muted, sel_name, sel_caps, reset }) catch return
+            else
+                std.fmt.allocPrint(self.alloc, "  {s}Model Name: {s}{s}", .{ muted, sel_name, reset }) catch return;
             frame.append(self.alloc, name_line) catch return;
         }
         const hint = std.fmt.allocPrint(self.alloc, "  {s}Enter to select \u{b7} Ctrl+S to set as default \u{b7} Escape/Ctrl+C to cancel{s}", .{ muted, reset }) catch return;
@@ -5535,8 +5546,14 @@ pub const TUI = struct {
         if (idx >= cfg.models.items.len) return "";
         const m = &cfg.models.items[idx];
         const is_default = self.isDefaultModel(idx);
-        return std.fmt.bufPrint(buf, "{s} {s}/{s} {s} {s}{s}", .{
-            m.provider,                         m.provider, m.id, m.provider, m.id,
+        // Vision is searchable: "image" / "text" (the same words the selector
+        // shows), so the user can filter the list by capability. Space-separated
+        // (no slash between fields — Zig 0.17 fmt has a quirk with `{s}/{s}`
+        // at 5+ args).
+        return std.fmt.bufPrint(buf, "{s} {s} {s}{s}", .{
+            m.provider,
+            m.id,
+            if (m.supports_images) " image vision" else " text only",
             if (is_default) " default" else "",
         }) catch "";
     }
@@ -5556,6 +5573,37 @@ pub const TUI = struct {
         return cfg.default_provider != null and cfg.default_model != null and
             std.mem.eql(u8, cfg.default_provider.?, m.provider) and
             std.mem.eql(u8, cfg.default_model.?, m.id);
+    }
+
+    /// Vision capability tag for a model row. The models.json `input`
+    /// field decides ("image" present); absent = permissive (pi default),
+    /// rendered as capable. Shows only for text-only models so the common
+    /// case stays uncluttered: `id [provider] [text] · default`.
+    fn modelVisionTag(self: *TUI, m: *const config.Config.Model, muted: []const u8, reset: []const u8) ?[]u8 {
+        if (m.supports_images) return null;
+        return std.fmt.allocPrint(self.alloc, " {s}[text]{s}", .{ muted, reset }) catch null;
+    }
+
+    /// Capability summary for the Model Name line: vision (识图) and context
+    /// window. Returns a stack-buffer string or "" when nothing to show.
+    fn modelCapsLine(m: *const config.Config.Model, buf: []u8) []const u8 {
+        var n: usize = 0;
+        // Vision word.
+        const vis = if (m.supports_images) "识图" else "仅文本";
+        if (n + vis.len <= buf.len) {
+            @memcpy(buf[n .. n + vis.len], vis);
+            n += vis.len;
+        }
+        // Context window (M / K suffix), same convention as the status bar.
+        if (m.context_window >= 1_000_000) {
+            const w = std.fmt.bufPrint(buf[n..], " {d}M", .{m.context_window / 1_000_000}) catch return "";
+            n += w.len;
+        } else if (m.context_window >= 1_000) {
+            const w = std.fmt.bufPrint(buf[n..], " {d}K", .{m.context_window / 1_000}) catch return "";
+            n += w.len;
+        }
+        if (n == 0) return "";
+        return buf[0..n];
     }
 
     /// pi sortModels: current first, default second, rest by provider.
@@ -5717,10 +5765,15 @@ pub const TUI = struct {
                         clean.appendSlice(" [") catch return;
                         clean.appendSlice(cc.models.items[mi].provider) catch return;
                         clean.appendSlice("]") catch return;
+                        clean.appendSlice(reset) catch return;
+                        if (self.modelVisionTag(&cc.models.items[mi], muted, reset)) |vt| {
+                            clean.appendSlice(vt) catch return;
+                            self.alloc.free(vt);
+                        }
+                        clean.appendSlice(reset) catch return;
                     }
                 }
             }
-            clean.appendSlice(reset) catch return;
             frame.append(self.alloc, clean.toOwnedSlice() catch return) catch return;
         }
         if (self.menu_len > visible_rows) scroll_needed = true;
@@ -5732,7 +5785,15 @@ pub const TUI = struct {
         if (self.menu_selected < self.menu_len) {
             const e3 = self.menu_items[self.menu_selected];
             frame.append(self.alloc, "") catch return;
-            const nl = std.fmt.allocPrint(self.alloc, "  {s}Model Name: {s}{s}", .{ muted, e3.name, reset }) catch return;
+            var caps_buf: [256]u8 = undefined;
+            const caps = if (e3.model_idx) |mi|
+                if (self.cfg) |cc| if (mi < cc.models.items.len) modelCapsLine(&cc.models.items[mi], &caps_buf) else "" else ""
+            else
+                "";
+            const nl = if (caps.len > 0)
+                std.fmt.allocPrint(self.alloc, "  {s}Model Name: {s} ({s}){s}", .{ muted, e3.name, caps, reset }) catch return
+            else
+                std.fmt.allocPrint(self.alloc, "  {s}Model Name: {s}{s}", .{ muted, e3.name, reset }) catch return;
             frame.append(self.alloc, nl) catch return;
         }
         // Footer after the item rows (rendered by the menu loop).

@@ -1019,14 +1019,15 @@ textarea.sfield { resize: vertical; min-height: 44px; line-height: 1.5; }
 /* Model editor grid. The header and the rows must share ONE template or the
    columns drift apart (70px ctx/max columns are too narrow for 7-digit token
    counts — the inputs overflowed into each other). Columns:
-   id / name / ctx / max / reasoning checkbox / delete button. */
-.model-row { display:grid; grid-template-columns: minmax(150px, 1.2fr) minmax(140px, 1fr) minmax(96px, 0.8fr) minmax(96px, 0.8fr) 36px 32px; gap:8px; align-items:center; }
+   id / name / ctx / max / vision checkbox / reasoning checkbox / delete button.
+   The vision column mirrors models.json `input:["text","image"]`. */
+.model-row { display:grid; grid-template-columns: minmax(150px, 1.2fr) minmax(140px, 1fr) minmax(96px, 0.8fr) minmax(96px, 0.8fr) 36px 36px 32px; gap:8px; align-items:center; }
 .model-head { font-size:11px; color:var(--fg-dim); padding:0 0 4px; }
 .model-head span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .model-head .h-ctx, .model-head .h-max { text-align:center; }
-.model-head .h-reason, .model-head .h-rmv { text-align:center; }
+.model-head .h-vision, .model-head .h-reason, .model-head .h-rmv { text-align:center; }
 .model-row .sfield { width:100%; min-width:0; padding:7px 9px; font-size:12.5px; }
-.m-reason { justify-self:center; }
+.m-vision, .m-reason { justify-self:center; }
 /* models: built-in catalog section (系统预设) */
 .models-cat-head { padding:8px 10px 2px; font-size:11px; letter-spacing:.06em;
   text-transform:uppercase; color:var(--fg-dim); margin-top:6px; }
@@ -1143,7 +1144,7 @@ textarea.sfield { resize: vertical; min-height: 44px; line-height: 1.5; }
     padding: 10px; margin-bottom: 8px; background: var(--bg-subtle);
   }
   .model-row .m-id, .model-row .m-name { grid-column: 1 / -1; }
-  .model-row .m-reason { justify-self: start; }
+  .model-row .m-vision, .model-row .m-reason { justify-self: start; }
   .model-row .m-rmv, .model-row button[title="删除模型"] { grid-column: 2; justify-self: end; }
   /* Permission rules + command tools: same story, narrower columns. */
   .perm-row { grid-template-columns: 1fr 80px 28px; }
