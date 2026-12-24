@@ -336,8 +336,11 @@ const Renderer = struct {
         const trimmed = std.mem.trimStart(u8, line, " ");
         const level = headingLevel(trimmed);
         const text = std.mem.trim(u8, trimmed[level..], " ");
-        const style = if (level == 1) C_BOLD ++ C_UNDER ++ C_HEADING else C_BOLD ++ C_HEADING;
-
+        // The underline belongs to the heading TEXT only: it used to be part
+        // of `style`, so every inline style inside the heading resumed it and
+        // C_RESET (which does not clear SGR 4) left the underline on for the
+        // rest of the row — and, when the heading wrapped, onto later rows.
+        const style = C_BOLD ++ C_HEADING;
         var buf: std.ArrayListUnmanaged(u8) = .empty;
         defer buf.deinit(self.alloc);
         try buf.appendSlice(self.alloc, style);
@@ -345,7 +348,9 @@ const Renderer = struct {
             try buf.appendNTimes(self.alloc, '#', level);
             try buf.append(self.alloc, ' ');
         }
+        if (level == 1) try buf.appendSlice(self.alloc, C_UNDER);
         try renderInlineBase(self.alloc, &buf, text, style, false);
+        if (level == 1) try buf.appendSlice(self.alloc, C_UNDER_OFF);
         try buf.appendSlice(self.alloc, C_RESET);
         try self.wrapped(buf.items);
     }
@@ -905,7 +910,7 @@ fn renderInlineBase(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), 
                 try out.appendSlice(alloc, C_CODE);
                 try out.appendSlice(alloc, code);
                 try out.appendSlice(alloc, C_FG_OFF);
-                try out.appendSlice(alloc, base);
+                if (base.len > 0) try out.appendSlice(alloc, base);
                 i = close + ticks;
                 continue;
             }
@@ -919,7 +924,7 @@ fn renderInlineBase(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), 
                 try out.appendSlice(alloc, C_BOLD);
                 try renderInlineBase(alloc, out, text[i + 2 .. close], base, in_link);
                 try out.appendSlice(alloc, C_BOLD_OFF);
-                try out.appendSlice(alloc, base);
+                if (base.len > 0) try out.appendSlice(alloc, base);
                 i = close + 2;
                 continue;
             }
@@ -940,17 +945,25 @@ fn renderInlineBase(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), 
             if (parseLink(text, i)) |link| {
                 const label = text[i + 1 .. link.text_end];
                 const url = text[link.url_start..link.url_end];
-                var link_body: std.ArrayListUnmanaged(u8) = .empty;
-                defer link_body.deinit(alloc);
-                try link_body.appendSlice(alloc, C_LINK ++ C_UNDER);
-                try renderInlineBase(alloc, &link_body, label, C_LINK ++ C_UNDER, true);
-                try link_body.appendSlice(alloc, C_UNDER_OFF ++ C_FG_OFF);
+                // The label is styled with the link style as its base, so an
+                // inline style inside it (e.g. `**bold**`) ends on the link
+                // style instead of dropping back to the document base —
+                // otherwise the rest of the label renders in the document
+                // color with no underline (pi: the link style resumes).
+                const link_style = C_LINK ++ C_UNDER;
                 if (hyperlinks_enabled) {
                     // OSC 8 wraps the whole styled label (pi: hyperlink of the
                     // themed link); the URL stays out of the text.
-                    try osc8(out, alloc, url, link_body.items);
+                    var body: std.ArrayListUnmanaged(u8) = .empty;
+                    defer body.deinit(alloc);
+                    try body.appendSlice(alloc, link_style);
+                    try renderInlineBase(alloc, &body, label, link_style, true);
+                    try body.appendSlice(alloc, C_UNDER_OFF ++ C_FG_OFF);
+                    try osc8(out, alloc, url, body.items);
                 } else {
-                    try out.appendSlice(alloc, link_body.items);
+                    try out.appendSlice(alloc, link_style);
+                    try renderInlineBase(alloc, out, label, link_style, true);
+                    try out.appendSlice(alloc, C_UNDER_OFF ++ C_FG_OFF);
                     // The target is shown unless the label already is the target.
                     const shown = if (std.mem.startsWith(u8, url, "mailto:")) url["mailto:".len..] else url;
                     if (!std.mem.eql(u8, label, url) and !std.mem.eql(u8, label, shown)) {
@@ -959,7 +972,7 @@ fn renderInlineBase(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), 
                         try out.appendSlice(alloc, ")" ++ C_FG_OFF);
                     }
                 }
-                try out.appendSlice(alloc, base);
+                if (base.len > 0) try out.appendSlice(alloc, base);
                 i = link.url_end + 1;
                 continue;
             }
@@ -979,7 +992,7 @@ fn renderInlineBase(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), 
                 } else {
                     try out.appendSlice(alloc, body.items);
                 }
-                try out.appendSlice(alloc, base);
+                if (base.len > 0) try out.appendSlice(alloc, base);
                 i = end;
                 continue;
             }
@@ -990,7 +1003,7 @@ fn renderInlineBase(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), 
                 try out.appendSlice(alloc, C_ITALIC);
                 try renderInlineBase(alloc, out, text[i + 1 .. close], base, in_link);
                 try out.appendSlice(alloc, C_ITALIC_OFF);
-                try out.appendSlice(alloc, base);
+                if (base.len > 0) try out.appendSlice(alloc, base);
                 i = close + 1;
                 continue;
             }
@@ -1299,6 +1312,14 @@ fn wrapStyled(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged([]u8), line
         }
         i = word_end;
     }
+    // A row that ends with an open style (or hyperlink) leaves that state
+    // active on the terminal after the row is painted — the next painted row
+    // (the editor box, a later block) then renders underlined/reversed too.
+    // The renderer's own C_RESET does not clear SGR 4, so the wrap closes the
+    // row's SGR state here (a row whose styles were closed by its own trailing
+    // reset has an empty `active`, so it is left untouched).
+    if (active_link_url != null) try cur.appendSlice(alloc, "\x1b]8;;\x1b\\");
+    if (active.items.len > 0) try cur.appendSlice(alloc, C_RESET);
     const last = try cur.toOwnedSlice(alloc);
     errdefer alloc.free(last);
     try out.append(alloc, last);
@@ -1436,9 +1457,22 @@ test "headings: level 1 underlined, level 3 keeps its prefix" {
     defer freeLines(t.allocator, rows);
     // A blank row separates blocks even though the source has none.
     try expectPlainRows(&.{ "One", "", "Two", "", "### Three" }, rows);
-    try t.expectEqualStrings(C_BOLD ++ C_UNDER ++ C_HEADING ++ "One" ++ C_RESET, rows[0]);
+    // The level-1 underline covers the text only: it is opened after the
+    // style and closed again before the reset, so the row ends clean.
+    try t.expectEqualStrings(C_BOLD ++ C_HEADING ++ C_UNDER ++ "One" ++ C_UNDER_OFF ++ C_RESET, rows[0]);
     try t.expectEqualStrings(C_BOLD ++ C_HEADING ++ "Two" ++ C_RESET, rows[2]);
     try t.expectEqualStrings(C_BOLD ++ C_HEADING ++ "### Three" ++ C_RESET, rows[4]);
+}
+
+test "headings: an inline style inside a level-1 heading closes its underline" {
+    const rows = try render(t.allocator, "# A **bold** word", 80);
+    defer freeLines(t.allocator, rows);
+    // The underline is opened once, before the text; the inline style inside
+    // does NOT resume it (the base carries no C_UNDER). C_RESET alone does not
+    // clear SGR 4, so the heading closes it explicitly after the text — and
+    // the row then ends with the underline closed for the rows painted after.
+    const style = C_BOLD ++ C_HEADING;
+    try t.expectEqualStrings(style ++ C_UNDER ++ "A " ++ C_BOLD ++ "bold" ++ C_BOLD_OFF ++ style ++ " word" ++ C_UNDER_OFF ++ C_RESET, rows[0]);
 }
 
 test "heading and bold" {
@@ -1723,8 +1757,10 @@ test "wide characters wrap by column, and can start a row" {
 test "styles carry over a wrapped row" {
     const rows = try render(t.allocator, "**bold words here**", 10);
     defer freeLines(t.allocator, rows);
+    // The wrap closes the row's SGR state (a reset at the break) and replays
+    // it at the head of the next row; the row's own closing codes end it.
     try t.expectEqualStrings(C_BOLD ++ "bold words" ++ C_RESET, rows[0]);
-    try t.expectEqualStrings(C_BOLD ++ "here" ++ C_BOLD_OFF, rows[1]);
+    try t.expectEqualStrings(C_BOLD ++ "here" ++ C_BOLD_OFF ++ C_RESET, rows[1]);
 }
 
 test "box-drawing characters are one column wide" {

@@ -198,7 +198,7 @@ fn readerMain(ctx: ReaderCtx) void {
 }
 
 /// True when `s` is entirely well-formed UTF-8.
-fn isWellFormedUtf8(s: []const u8) bool {
+pub fn isWellFormedUtf8(s: []const u8) bool {
     return std.unicode.utf8ValidateSlice(s);
 }
 
@@ -259,7 +259,7 @@ const win32 = struct {
     extern "kernel32" fn MultiByteToWideChar(codePage: u32, dwFlags: u32, lpMultiByteStr: [*]const u8, cbMultiByte: i32, lpWideCharStr: [*]u16, cchWideChar: i32) i32;
 };
 
-fn ansiToUtf8(alloc: std.mem.Allocator, s: []const u8) ![]u8 {
+pub fn ansiToUtf8(alloc: std.mem.Allocator, s: []const u8) ![]u8 {
     const CP_ACP: u32 = 0;
     const MB_ERR_INVALID_CHARS: u32 = 8;
     const wlen = win32.MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, s.ptr, @intCast(s.len), undefined, 0);

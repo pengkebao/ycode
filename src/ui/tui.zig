@@ -9741,6 +9741,13 @@ pub const TUI = struct {
             out.appendSlice(self.alloc, mv[0..ml]) catch return;
         }
         out.appendSlice(self.alloc, ansi.CLEAR_EOL) catch return;
+        // Belt-and-braces: a painted row starts from a clean SGR state. A
+        // content row that ends with an open style (or an OSC 8 link) would
+        // otherwise leak it into the NEXT painted row — the observed "stray
+        // underline" over the whole region under the offending content, and
+        // over the editor box below it. The content rows are expected to
+        // carry their own resets; this closes whatever they do not.
+        out.appendSlice(self.alloc, ansi.RESET) catch return;
         out.appendSlice(self.alloc, line) catch return;
     }
 
@@ -12584,8 +12591,21 @@ pub const TUI = struct {
     /// images); file paths and plain text fall back to direct insertion.
     fn handleClipboardPaste(self: *TUI) void {
         const alloc = self.alloc;
+        var plog_buf: ?std.Io.Writer.Allocating = null;
+        if (platform.envContains(self.environ, "YCODE_PASTE_LOG")) {
+            plog_buf = std.Io.Writer.Allocating.init(self.alloc);
+            plog_buf.?.writer.print("[paste] dispatched\n", .{}) catch {};
+        }
+        defer if (plog_buf) |*aw| {
+            const line = self.alloc.dupe(u8, aw.written()) catch null;
+            if (line) |l| {
+                self.note("{s}", .{l});
+                self.alloc.free(l);
+            }
+        };
         if (clipboard.readClipboardImage(alloc, self.io, self.environ)) |img| {
             defer alloc.free(img.bytes);
+            if (plog_buf != null) plog_buf.?.writer.print(" img ok", .{}) catch {};
             const path = clipboard.writeImageTempFile(alloc, self.io, img, if (std.mem.eql(u8, img.mime, "image/jpeg")) "jpg" else "png") orelse {
                 self.note("{s}", .{"failed to write clipboard image"});
                 return;
@@ -12601,12 +12621,14 @@ pub const TUI = struct {
         }
         if (clipboard.readClipboardText(alloc, self.io, self.environ)) |text| {
             defer alloc.free(text);
+            if (plog_buf != null) plog_buf.?.writer.print(" text ok len={d}", .{text.len}) catch {};
             self.render_mutex.lockUncancelable(self.io);
             self.editor.pasteText(text) catch {};
             self.render_mutex.unlock(self.io);
             self.redraw();
             return;
         }
+        if (plog_buf != null) plog_buf.?.writer.print(" both probes empty", .{}) catch {};
     }
 
     /// Run a user `!cmd` synchronously (pi handleBashCommand): execute via
@@ -14209,6 +14231,7 @@ pub const TUI = struct {
 
     pub fn run(self: *TUI) !void {
         tty_log.configure(platform.envGet(self.environ, "YCODE_TTY_LOG"));
+        const key_trace = platform.envContains(self.environ, "YCODE_KEY_TRACE");
         self.key_reader.io = self.io;
         // A permission rule's "ask" parks the tool's worker on this channel;
         // the run loop answers it from the y/n dialog. Released on exit so
@@ -14280,6 +14303,31 @@ pub const TUI = struct {
             // redraw happened to repaint the row.
             self.key_reader.poll = self.sv.hide_at_ms != null or self.flash_msg != null or self.wheel_frame_pending or self.drag_frame_pending or self.compacting or self.anyPendingShellTool() or self.mcp_connect_pending or self.force_full_repaint or self.llama_thread_active or self.hf_thread_active or self.hf_search_at != null or (self.sel_in_editor and self.editor_autoscroll != 0) or self.approval_ch.peek() != null or self.menu_mode == .approve;
             const key = self.key_reader.nextKey() catch break;
+            if (key_trace) {
+                var aw: std.Io.Writer.Allocating = .init(self.alloc);
+                var label_buf: [96]u8 = undefined;
+                const label: []const u8 = switch (key) {
+                    .char => |c| std.fmt.bufPrint(&label_buf, "char c={d} ctrl={} alt={}", .{ c.c, c.ctrl, c.alt }) catch "char",
+                    .paste => "paste",
+                    .escape => "escape",
+                    .unknown => "unknown",
+                    else => "other",
+                };
+                aw.writer.print("[key] {s} | last seq len={d} paste={}", .{ label, self.key_reader.dbg_last_seq_len, self.key_reader.dbg_paste_active }) catch {};
+                for (self.key_reader.dbg_last_seq[0..self.key_reader.dbg_last_seq_len]) |b| {
+                    aw.writer.print(" {x:0>2}", .{b}) catch {};
+                }
+                aw.writer.print(" | pend len={d}:", .{self.key_reader.dbg_pending_len}) catch {};
+                for (self.key_reader.dbg_pending_head[0..@min(self.key_reader.dbg_pending_len, self.key_reader.dbg_pending_head.len)]) |b| {
+                    aw.writer.print(" {x:0>2}", .{b}) catch {};
+                }
+                aw.writer.print(" | hit={d}", .{self.key_reader.dbg_hit}) catch {};
+                const line = self.alloc.dupe(u8, aw.written()) catch null;
+                if (line) |l| {
+                    self.note("{s}", .{l});
+                    self.alloc.free(l);
+                }
+            }
             // Compaction finished on its worker thread: render the result and
             // flush the queue (main thread only, like a normal turn end).
             // Checked before the .unknown tick: with no key input the loop

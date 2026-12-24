@@ -41,21 +41,58 @@
 <p>所有显著变更都会记录在本文件。格式基于 <a href="https://keepachangelog.com/zh-CN/1.1.0/">Keep a Changelog</a>，</p>
 <p>版本号遵循 <a href="https://semver.org/lang/zh-CN/">语义化版本</a>。</p>
 <h2 id="0.5.5">[0.5.5] - 2026-12-23</h2>
-<p>Windows 字符编码与路径成批修复（终端乱码）+ subagent 并行坏 JSON 修复 + 回收站。</p>
+<p>本版三件事：Windows 字符编码与路径的成批修复（终端乱码）；subagent 并行调用的坏 JSON 修复；侧栏项目行交互收尾。</p>
+<h3>修复</h3>
 <ul>
-<li><b>修复</b>：bash 工具 GBK 输出乱码（按系统 ANSI 代码页重解码）；GUI 横幅乱码；subagent 并行调用坏 JSON（缺 index 叠加）；bg_wait 死等；Windows Web 新会话失败（路径按形状判规则）；node_modules 过滤失效；glob 永不匹配；checkpoint 路径拼错；tab 名全路径；侧栏 spinner 报错；cmdQueue 内存。</li>
-<li><b>新增</b>：删除项目 = 移入回收站（还原/彻底删除）；确认框统一美化（dialog.js）；侧栏项目行去 ＋ 号 + running spinner 禁删；system prompt pi→Ycode。</li>
-<li><b>测试</b>：subagent/trash/new_session e2e；resolveProjectPath 形状测试。</li>
+<li><strong>Windows 终端乱码（bash 工具输出）</strong>：native 命令输出 ANSI 代码页字节（中文 Windows = GBK/cp936）直接透传 → ycode 按 UTF-8 解码变 <code>\uFFFD</code>。现在子进程输出统一编码修复：合法 UTF-8 原样（git/node 不受影响）；无效字节在 Windows 上按系统 ANSI 代码页经 <code>MultiByteToWideChar</code> 重解码为 UTF-8；两种解码都不行的字节 → U+FFFD。</li>
+<li><strong>GUI 启动横幅乱码</strong>：<code>runGui</code> 没调 <code>enableVirtualTerminal()</code>（TUI 分支早有）→ banner 在 GBK conhost 下乱码。补调。</li>
+<li><strong>subagent 并行调用坏 JSON</strong>：SSE 解析 <code>tool_calls</code> 数组元素缺 <code>index</code> 字段时（部分 OpenAI 兼容网关）全落 slot 0，两个调用的 arguments 拼成非法 JSON → 模型收到 "truncated or invalid JSON"。缺 index 的元素现按数组内位置各占一个 slot。</li>
+<li><strong>subagent bg_wait 死等</strong>：永不完成的 job 会把 session 队列线程永久挂死。加 10 分钟上限 + 忙等改 10ms sleep + 超时明确提示。</li>
+<li><strong>Web 新会话在 Windows 失败</strong>：<code>resolveProjectPath</code> 按编译目标判 Windows/POSIX → GUI 在 Windows 上收到 POSIX 形状路径解析错。改为按输入/base 的形状判断（盘符 <code>X:\</code> / UNC <code>\\</code> → Windows 规则）；<code>~</code> 展开后继续归一化（避免混合分隔符编码出不同会话桶）。</li>
+<li><strong>node_modules 过滤在 Windows 失效</strong>：<code>shouldSkipPath</code> 按 <code>/</code> 切组件，walker 的反斜杠路径整条一个组件。改双分隔符 tokenize。</li>
+<li><strong>find/grep 的 glob 在 Windows 永不匹配</strong>：globs 用 <code>/</code> 语义，target 是反斜杠路径。匹配前先转 POSIX。</li>
+<li><strong>checkpoint 路径在 Windows 拼错</strong>：<code>path[0]=='/'</code> 判绝对 → <code>C:\x</code> 被当相对路径拼成 <code>&lt;cwd&gt;/C:\x</code>。按形状判（与 <code>resolveProjectPath</code> 同款）。</li>
+<li><strong>Windows 下 tab 名显示全路径</strong>：前端 <code>split('/')</code> 不认反斜杠。改双分隔符正则（tab 名 / 删除确认框文件行 / 设置页）。</li>
+<li><strong>侧栏项目行 spinner 的 <code>d</code> 未定义</strong>：项目行循环用了 <code>sessionBtn</code> 闭包里的 <code>d</code> → ReferenceError → 侧栏全空。补 <code>const d = this.doc</code>。</li>
+<li><strong><code>cmdQueue</code> 内存释放错误</strong>：<code>free(ev.items)</code> → <code>ev.deinit()</code>（SafeAllocator 在 capacity&gt;len 时 abort）。</li>
 </ul>
-
+<h3>新增</h3>
+<ul>
+<li><strong>删除项目 = 移入回收站（两级删除）</strong>：侧栏项目行 hover 出 <code>×</code> → 会话桶移入 <code>&lt;base_dir&gt;/trash/</code>（项目文件永不触碰）；设置页「回收站」section 可还原/彻底删除（<code>delete_project</code> / <code>list_trash</code> / <code>restore_trash</code> / <code>purge_trash</code>）。活动会话 + 他进程持锁拒绝；桶名由 <code>encodeCwd</code> 重算（防路径逃逸）。</li>
+<li><strong>确认框统一美化</strong>：新共享模块 <code>dialog.js</code>，settings 页 5 处原生 <code>confirm</code> 全部换成美化版（供应商/记忆/MCP/子代理/回收站真删）。</li>
+<li><strong>侧栏项目行</strong>：去掉 <code>＋</code>（顶部新对话已覆盖）；项目有会话进行中 → 旋转 spinner 替代 <code>×</code>（不可删）。</li>
+<li><strong>system prompt</strong>：<code>pi</code> → <code>Ycode</code>（用户可见的产品名）。</li>
+</ul>
+<h3>测试</h3>
+<ul>
+<li><code>tools/subagent_e2e.py</code> / <code>tools/subagent_bg_e2e.py</code>（新）：subagent 三模式 + 后台完整往返。</li>
+<li><code>tools/trash_e2e.py</code>（新）：回收站 6 场景。</li>
+<li><code>tools/new_session_e2e.py</code>：mock 补 <code>data: [DONE]</code>（缺它 hang 住 job 线程）。</li>
+<li><code>test_rpc.zig</code>：+<code>resolveProjectPath</code> 形状判断等测试。</li>
+</ul>
 <h2 id="0.5.4">[0.5.4] - 2026-12-23</h2>
-<p>新会话 cwd 真实生效 + 删除项目移入回收站 + 侧栏项目行交互优化。</p>
+<p>本版三件事：新会话 cwd 真实生效（bash 跑在项目目录）；删除项目 = 移入回收站（两级删除，项目文件不受影响）；侧栏项目行交互优化（去 ＋ 号、running 项目禁删）。</p>
+<h3>修复</h3>
 <ul>
-<li><b>修复</b>：新会话 cwd 不生效（bash 跑在项目目录）；路径平台感知绝对化（<code>resolveProjectPath</code>）；项目行 spinner 的 <code>d</code> 未定义（侧栏空）；<code>cmdQueue</code> 内存释放；<code>test_pending.zig</code> 编译。</li>
-<li><b>新增</b>：删除项目 = 移入回收站（<code>delete_project</code> / <code>list_trash</code> / <code>restore_trash</code> / <code>purge_trash</code>）；设置页回收站 section；确认框统一美化（<code>dialog.js</code>）；侧栏项目行去 ＋ 号 + running 项目 spinner 禁删。</li>
-<li><b>测试</b>：<code>trash_e2e.py</code> 6 场景 ALL PASS；<code>new_session_e2e.py</code> mock 补 <code>[DONE]</code>；<code>test_rpc.zig</code> +4 resolveProjectPath 测试。</li>
+<li><strong>新会话 cwd 不生效</strong>：<code>new_session</code> 的 cwd 只用于创建 Store，bash 工具仍跑在进程启动目录。现在 <code>ExecOptions</code> 加 <code>cwd</code> 字段，<code>executeBash</code>/<code>executePowerShell</code>/<code>cmdBash</code> 全部透传；TUI 的 <code>runUserBash</code> 同样传 <code>cwd_abs</code>。</li>
+<li><strong>路径平台感知绝对化</strong>：新增 <code>resolveProjectPath</code>——<code>~</code> 展开、POSIX/Windows 绝对判定、相对路径 join base、<code>.</code>/<code>..</code> 词法清理（128 层上限）、尾分隔符归一。<code>new_session</code> 的 cwd 先绝对化再建目录。</li>
+<li><strong>项目行 spinner 的 <code>d</code> 未定义</strong>：<code>sessions()</code> 里项目行循环用了 <code>d.createElement</code> 但 <code>d</code> 只在 <code>sessionBtn</code> 闭包里定义 → ReferenceError → 侧栏渲染中断、项目全消失。加 <code>const d = this.doc</code> 到 <code>sessions()</code> 顶部。</li>
+<li><strong><code>cmdQueue</code> 内存释放错误</strong>：<code>self.alloc.free(ev.items)</code> → <code>ev.deinit()</code>（<code>Managed(u8)</code> 的 items 是 buffer 内 slice，<code>free(slice)</code> 用 <code>slice.len</code> 当 size，capacity&gt;len 时 SafeAllocator abort）。</li>
+<li><strong><code>test_pending.zig</code> 编译错误</strong>：<code>web.httpGet</code> 少传 <code>authorization</code> 参数（<code>62662d5</code> 加参后没跟上）。</li>
 </ul>
-
+<h3>新增</h3>
+<ul>
+<li><strong>删除项目 = 移入回收站</strong>（两级删除）：侧栏项目行 hover 出 <code>×</code> → <code>delete_project</code> 把会话桶 rename 到 <code>&lt;base_dir&gt;/trash/&lt;ms&gt;--&lt;enc&gt;/</code>（项目文件永不触碰）；设置页新增「回收站」section：列表 + 还原 + 彻底删除（<code>purge_trash</code> → <code>deleteTree</code>，不可恢复）。桶名由 <code>Store.encodeCwd</code> 重新推导（不信任请求路径，防逃逸）；活动会话 + 他进程持锁则整体拒绝。</li>
+<li><strong><code>list_trash</code> / <code>restore_trash</code> / <code>purge_trash</code> 三个 RPC</strong>：<code>list_trash</code> 进 <code>isReadOnlyCommand</code>（bypass，mid-turn 可查）；cwd 从会话头解码（目录名编码有损）。</li>
+<li><strong>确认框统一美化</strong>：新模块 <code>dialog.js</code>（<code>escapeHtml</code> + <code>confirmDialog</code> 从 app.js 抽出，settings.js 不能 import app.js——循环依赖），settings.js 的 5 处 <code>window.confirm</code> 全部换成美化版（供应商/记忆/MCP/子代理/回收站彻底删除）。</li>
+<li><strong>侧栏项目行交互优化</strong>：去掉 ＋ 号（顶部新对话已覆盖）；项目有会话进行中 → 显示旋转 spinner 替代 ×（不可删），复用 <code>busyIds</code>（<code>tabBusy</code>/<code>tabCompacting</code> → sessionId）。</li>
+</ul>
+<h3>测试</h3>
+<ul>
+<li><code>tools/trash_e2e.py</code>（新）：移入→列表→还原→再删→真删→活动保护 6 场景 ALL PASS。</li>
+<li><code>tools/new_session_e2e.py</code>：mock 模型补 <code>data: [DONE]</code>（缺它会 hang 住 job 线程，后续队列命令全超时）。</li>
+<li><code>test_rpc.zig</code> 加 4 个 <code>resolveProjectPath</code> 测试（191 全绿）。</li>
+</ul>
 <h2 id="0.5.3">[0.5.3] - 2026-12-23</h2>
 <p>本版两件事：权限系统从「有壳没核」到真实生效并新增 TUI 审批弹窗；记忆注入不再漏密、不再吃满上下文。</p>
 <h3>修复</h3>

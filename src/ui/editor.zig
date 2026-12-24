@@ -850,7 +850,16 @@ pub const Editor = struct {
         defer lk.unlock();
         self.invalidateWrapCache();
         edbg.log("pasteText", text);
-        const body = if (std.mem.endsWith(u8, text, "\n") and text.len > 0) text[0 .. text.len - 1] else text;
+        // Trailing CRLF (PowerShell clipboard output, terminal bracketed
+        // paste): strip the trailing newline AND a preceding \r — insertBytes
+        // rejects \r, which used to silently drop the whole single-line paste.
+        var body = text;
+        if (body.len > 0 and (body[body.len - 1] == '\n' or body[body.len - 1] == '\r')) {
+            body = body[0 .. body.len - 1];
+        }
+        if (body.len > 0 and body[body.len - 1] == '\r') {
+            body = body[0 .. body.len - 1];
+        }
         var count: usize = 1;
         for (body) |ch| {
             if (ch == '\n') count += 1;

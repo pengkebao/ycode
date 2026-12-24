@@ -30,12 +30,12 @@ YCODE 提供完整的终端智能体体验 —— 流式 Markdown、差分渲染
 - OpenAI 兼容 SSE 流式协议（text / thinking / tool_calls 增量；逐行解析，包级到达即渲染）
 - 四种线路协议：openai-completions / anthropic-messages / openai-responses / google-generative-ai
 - 工具：bash、read、write、edit（diff 预览）、grep、ls、find、tool_search；进程树级 kill（abort/timeout 不留孤儿进程）
-- **图片输入**：`read` 读图、ctrl+v 粘贴图片、`@file` 附件——发送前**纯 Zig 实现**的 PNG/JPEG 解码 → 等比缩放到 2000×2000 上限 → 重编码（取 PNG/JPEG 中更小者），并附 `[Image: original WxH, displayed WxH]` 坐标换算注释；`Auto-resize` / `Block images` 设置可控，非视觉模型自动替换为说明文字
+- **图片输入**：`read` 读图、alt+v / ctrl+v 粘贴图片（Windows Terminal 需用 **alt+v**，WT 会拦截 ctrl+v）、`@file` 附件——发送前**纯 Zig 实现**的 PNG/JPEG 解码 → 等比缩放到 2000×2000 上限 → 重编码（取 PNG/JPEG 中更小者），并附 `[Image: original WxH, displayed WxH]` 坐标换算注释；`Auto-resize` / `Block images` 设置可控，非视觉模型自动替换为说明文字
 - 会话持久化（jsonl）+ `-c`/`-r` 继续会话（模型上下文与 TUI 界面双恢复）；**存储加固**：无效 UTF-8 工具输出清理为 U+FFFD（JSONL 不再因二进制字节损坏整行）、原子持久化（tmp + rename，写一半崩溃不截断会话文件）
 - 上下文压缩：手动 `/compact` + 阈值自动压缩，压缩摘要块入转写
 - 成本 / 缓存命中率 / token 统计（footer 实时显示）
 - **运行中可干预**（steering / follow-up）：流式期间 Enter 排入 steering（下个 LLM 请求前注入上下文）、alt+Enter 排入 follow-up（本回合结束后跑新回合），编辑器上方实时显示 `Steering: …` / `Follow-up: …` pending 行；ESC 中断时全部排队消息恢复回编辑器（不丢失）；`steeringMode` / `followUpMode` 设置（all / one-at-a-time）从 settings.json 读取
-- **运行中完整交互**：流式期间编辑器不只是能打字——`/` 补全菜单、`/model` `/thinking` 选择器、Cmd+V 整块粘贴、ctrl+v 剪贴板（图片→临时路径 / 文本直插）、鼠标点击折叠块/拖选复制全部实时响应；会重建回合数据的命令（`/new` `/resume` `/fork` `/clear` `/compact` 等）会提示先按 Esc 而不是悄悄炸掉当前回合。工具卡片的 `Elapsed x.xs` 在回合期间每秒推进（独立于主循环的计时线程，安静命令如 `sleep` 也不会冻住），结束后定格为 `Took`
+- **运行中完整交互**：流式期间编辑器不只是能打字——`/` 补全菜单、`/model` `/thinking` 选择器、Cmd+V 整块粘贴、ctrl+v/alt+v 剪贴板（图片→临时路径 / 文本直插；Windows Terminal 用 alt+v）、鼠标点击折叠块/拖选复制全部实时响应；会重建回合数据的命令（`/new` `/resume` `/fork` `/clear` `/compact` 等）会提示先按 Esc 而不是悄悄炸掉当前回合。工具卡片的 `Elapsed x.xs` 在回合期间每秒推进（独立于主循环的计时线程，安静命令如 `sleep` 也不会冻住），结束后定格为 `Took`
 - **流式韧性**（三层防护：重试 / 溢出恢复 / 截断恢复）：
   - **空闲看门狗**：网络读取是阻塞 `read(2)`，看门狗线程轮询 abort 标志 + 空闲计时（默认 5 min，`/settings` → HTTP idle timeout 可选 30s/1m/2m/5m/disabled，`$YCODE_HTTP_IDLE_TIMEOUT_MS` 环境变量优先，`0` 关闭），超时或对 ESC 时 `shutdown(fd)` 解除阻塞。看门狗从**建连/发送/等待响应头**阶段即启动（响应头到达后绑定 fd），覆盖请求全生命周期——网关静默挂起不再卡死，ESC 即时响应。另有一层 **data-line 超时**：代理以 keep-alive 心跳维持 TCP 但上游已停时，字节级超时看不见，`data:` 行级超时能
   - **空响应自动重试**：网关偶发返回 200 但空/截断 SSE 体时，指数退避重试（默认 3 次，1s/2s/4s），不再静默 `EmptyResponse` 死回合
@@ -256,7 +256,7 @@ apiKey 支持 字面量 / `$ENV_VAR` / `!command` 三种写法；凭据回退顺
 | ctrl+l | 显示模型列表 |
 | ctrl+o | 工具输出 折叠/展开（同时切换启动头形态） |
 | ctrl+x | 复制选区（无选区时复制最后回复） |
-| ctrl+v | 剪贴板粘贴：图片→临时文件路径入编辑器，文本直插（**运行中同样可用**） |
+| ctrl+v / alt+v | 剪贴板粘贴：图片→临时文件路径入编辑器，文本直插（**运行中同样可用**）。Windows 下推荐 **alt+v**：Windows Terminal 默认把 ctrl+v 绑定为自己的粘贴动作（图片不转发、文本走 WT 自带粘贴），alt+v 始终直达 ycode |
 | ctrl+g | 用 $EDITOR 编辑当前输入 |
 | ctrl+↑ / ctrl+↓ | 上一条 / 下一条用户消息 |
 | ctrl+home / ctrl+end | 转写顶部 / 回到最新 |

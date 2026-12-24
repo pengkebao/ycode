@@ -704,6 +704,19 @@ test "ctrl+letter arriving as the letter" {
     try expectSeq(keyRec('C', 'C', LEFT_CTRL_PRESSED), "\x03");
 }
 
+test "ctrl+v is 0x16 (the paste_clipboard binding's byte)" {
+    // Ctrl+V must reach the editor as byte 0x16: keys.zig parseSingleByte
+    // maps 1..26 -> ctrl+letter, which keybindings.zig binds to
+    // paste_clipboard (both ctrl+v and alt+v on Windows). The Windows console
+    // reader does NOT set ENABLE_VIRTUAL_TERMINAL_INPUT, so Ctrl+V arrives
+    // either as UnicodeChar 0x16 or as 'v' with the ctrl flag — both paths
+    // must encode to 0x16.
+    try expectSeq(keyRec(0x16, 0x56, LEFT_CTRL_PRESSED), "\x16");
+    try expectSeq(keyRec('v', 'v', LEFT_CTRL_PRESSED), "\x16");
+    try expectSeq(keyRec('V', 'V', LEFT_CTRL_PRESSED), "\x16");
+    try expectSeq(keyRec('v', 'v', RIGHT_CTRL_PRESSED), "\x16");
+}
+
 test "alt+letter is esc-prefixed" {
     try expectSeq(keyRec('a', 'a', LEFT_ALT_PRESSED), "\x1ba");
     try expectSeq(keyRec('a', 'a', RIGHT_ALT_PRESSED), "\x1ba");

@@ -3,6 +3,12 @@
 所有显著变更都会记录在本文件。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 变更
+
+- **Windows 粘贴键位**：Windows 上 `paste_clipboard` 同时绑定 **ctrl+v 与 alt+v**（`keybindings.zig` 默认表）。实测 Windows Terminal 默认把 ctrl+v 绑定为自身粘贴动作（`Terminal.PasteFromClipboard`）：图片剪贴板时 WT 不转发任何字节，ycode 收不到 ctrl+v（`0x16`）；alt+v 不受拦截、始终直达。已验证：经 ConPTY 注入 `0x16` ycode 粘贴正常（图片→临时路径 / 文本直插均工作），`INJ1` 文本注入输入框可见。README / wiki 键位表已标注 Windows 下推荐 alt+v。
+
 ## [0.5.5] - 2026-12-23
 
 本版三件事：Windows 字符编码与路径的成批修复（终端乱码）；subagent 并行调用的坏 JSON 修复；侧栏项目行交互收尾。

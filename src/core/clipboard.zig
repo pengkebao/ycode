@@ -23,6 +23,11 @@ pub const ImageData = struct {
     mime: []const u8,
 };
 
+/// Forces PowerShell's stdout to UTF-8: Get-Clipboard writes the console
+/// output in the ANSI code page (GBK on Chinese Windows), so CJK clipboard
+/// text arrived as GBK bytes and pasted as 锛... mojibake.
+const UTF8_OUT = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; ";
+
 /// Read raw bytes from a shell command line's stdout (sh -c form: shell.exec
 /// always appends `command`, so wrapping through sh -c avoids an empty tail
 /// argument that osascript/xclip would reject). Returns null on failure.
@@ -209,8 +214,12 @@ fn runWrite(alloc: std.mem.Allocator, io: std.Io, cmd_line: []const u8, text: []
 /// stdin; Set-Clipboard with no argument takes the pipeline input).
 fn runPowerShellStdin(alloc: std.mem.Allocator, io: std.Io, shell_name: []const u8, cmdlet: []const u8, text: []const u8) bool {
     // Feed the payload on stdin (no escaping/length limits) and let the
-    // cmdlet take the pipeline... via a variable read from stdin.
-    const script = std.fmt.allocPrint(alloc, "$t = [Console]::In.ReadToEnd(); {s} -Value $t", .{cmdlet}) catch return false;
+    // cmdlet take the pipeline... via a variable read from stdin. The
+    // payload is UTF-8 (ycode strings are); force the console input code
+    // page to UTF-8 first or a GBK console misdecodes CJK text and the
+    // CLIPBOARD ends up with mojibake (pasting from ycode then round-trips
+    // the corruption).
+    const script = std.fmt.allocPrint(alloc, "[Console]::InputEncoding=[Text.Encoding]::UTF8; $t = [Console]::In.ReadToEnd(); {s} -Value $t", .{cmdlet}) catch return false;
     defer alloc.free(script);
     var child = platform.spawnNoTty(alloc, io, .{
         .argv = &.{ shell_name, "-NoProfile", "-NonInteractive", "-Command", script },
@@ -239,9 +248,9 @@ pub fn readClipboardText(alloc: std.mem.Allocator, io: std.Io, environ: std.proc
     var ok = false;
     switch (@import("builtin").os.tag) {
         .macos => ok = runCapture(alloc, io, "pbpaste", 2, &raw),
-        .windows => ok = runPowerShell(alloc, io, "powershell", "Get-Clipboard", &raw),
+        .windows => ok = runPowerShell(alloc, io, "powershell", UTF8_OUT ++ "Get-Clipboard", &raw),
         .linux => {
-            if (isWsl(environ)) ok = runPowerShell(alloc, io, "powershell.exe", "Get-Clipboard", &raw);
+            if (isWsl(environ)) ok = runPowerShell(alloc, io, "powershell.exe", UTF8_OUT ++ "Get-Clipboard", &raw);
             if (!ok) ok = runCapture(alloc, io, "xclip -selection clipboard -o", 2, &raw);
         },
         else => return null,
@@ -250,10 +259,46 @@ pub fn readClipboardText(alloc: std.mem.Allocator, io: std.Io, environ: std.proc
         raw.deinit();
         return null;
     }
-    const trimmed = std.mem.trim(u8, raw.items, " \t\r\n");
+    // PowerShell writes the console output in the ANSI code page (GBK on
+    // Chinese Windows): clipboard text arrives as GBK bytes and the editor
+    // shows 锛... mojibake. Same repair as bash-tool output: valid UTF-8
+    // passes through, otherwise re-decode from the ANSI code page.
+    if (!shell.isWellFormedUtf8(raw.items)) {
+        if (@import("builtin").os.tag == .windows) {
+            const fixed = shell.ansiToUtf8(alloc, raw.items) catch null;
+            if (fixed) |f| {
+                raw.clearRetainingCapacity();
+                raw.appendSlice(f) catch {};
+                alloc.free(f);
+            }
+        }
+    }
+    // PowerShell writes CRLF line endings; a trailing "\r\n" must not reach
+    // the editor — insertBytes rejects \r outright (a control byte), which
+    // used to silently drop the WHOLE paste (observed: pasting a path in
+    // legacy cmd did nothing). Normalize CRLF → LF and trim the ends.
+    var text: []u8 = raw.items;
+    if (std.mem.indexOfScalar(u8, text, '\r') != null) {
+        var n: usize = 0;
+        for (text) |ch| {
+            if (ch == '\r' and n > 0 and text[n - 1] == '\n') continue; // CR LF → LF
+            text[n] = ch;
+            n += 1;
+        }
+        text = text[0..n];
+    }
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
     if (trimmed.len == 0) {
         raw.deinit();
         return null;
+    }
+    if (trimmed.len != text.len) {
+        // Shift the trimmed window to the front and shrink to the trimmed
+        // length (resize via the list so the caller's single free stays
+        // valid — raw and text share one allocation).
+        std.mem.copyForwards(u8, text, trimmed);
+        raw.shrinkRetainingCapacity(trimmed.len);
+        return raw.toOwnedSlice() catch null;
     }
     return raw.toOwnedSlice() catch null;
 }
@@ -263,7 +308,11 @@ pub fn readClipboardText(alloc: std.mem.Allocator, io: std.Io, environ: std.proc
 /// images), matching pi's "images are attached via temporary files" flow.
 pub fn writeImageTempFile(alloc: std.mem.Allocator, io: std.Io, data: ImageData, ext: []const u8) ?[]u8 {
     const dir: []const u8 = if (@import("builtin").os.tag == .windows) "C:\\Windows\\Temp" else "/tmp";
-    const path = std.fmt.allocPrint(alloc, "{s}/ycode-clipboard-{d}.{s}", .{ dir, @as(u64, @intCast(@divTrunc(std.Io.Timestamp.now(io, .real).nanoseconds, 1_000_000))), ext }) catch return null;
+    // Windows joins with a backslash so the path handed to the model is a
+    // consistent `C:\Windows\Temp\ycode-clipboard-...` (the read tool and
+    // PowerShell both accept either separator, but mixed output looks sloppy).
+    const sep: u8 = if (@import("builtin").os.tag == .windows) '\\' else '/';
+    const path = std.fmt.allocPrint(alloc, "{s}{c}ycode-clipboard-{d}.{s}", .{ dir, sep, @as(u64, @intCast(@divTrunc(std.Io.Timestamp.now(io, .real).nanoseconds, 1_000_000))), ext }) catch return null;
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data.bytes }) catch {
         alloc.free(path);
         return null;

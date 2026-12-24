@@ -335,6 +335,14 @@ pub fn build(b: *std.Build) void {
     const test_connect_step = b.step("test:connect", "Run the connect-phase abort tests");
     test_connect_step.dependOn(&b.addRunArtifact(connect_tests).step);
 
+    // markdown rendering (ANSI rows, wrapping, SGR hygiene): pure Zig.
+    const markdown_tests = b.addTest(.{
+        .name = "markdown",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/ui/markdown.zig"), .target = target, .link_libc = true }),
+    });
+    const test_markdown_step = b.step("test:markdown", "Run the markdown rendering tests");
+    test_markdown_step.dependOn(&b.addRunArtifact(markdown_tests).step);
+
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     const run_step = b.step("run", "Run the app");

@@ -59,3 +59,15 @@ test "load: non-object top level -> load_error" {
     if (lr.load_error == null) return error.ExpectedError;
     defer testing.allocator.free(lr.load_error.?);
 }
+
+test "default: paste_clipboard is bound to ctrl+v (and alt+v on Windows)" {
+    const b = keybindings.Bindings.default();
+    const ctrl_v = keybindings.Key{ .char = .{ .c = 'v', .ctrl = true, .alt = false } };
+    try testing.expect(b.matches(ctrl_v, .paste_clipboard));
+    if (@import("builtin").os.tag == .windows) {
+        // The Windows console reader turns Ctrl+V into byte 0x16, which
+        // keys.zig parses back into ctrl+v — both bindings must be live.
+        const alt_v = keybindings.Key{ .char = .{ .c = 'v', .ctrl = false, .alt = true } };
+        try testing.expect(b.matches(alt_v, .paste_clipboard));
+    }
+}

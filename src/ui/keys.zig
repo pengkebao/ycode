@@ -632,9 +632,15 @@ pub fn seqLenAt(buf: []const u8) ?usize {
         if (buf.len >= 5 and std.mem.eql(u8, buf[0..5], "\x1b[200")) return if (buf.len >= 6) 6 else null;
         if (buf.len >= 5 and std.mem.eql(u8, buf[0..5], "\x1b[201")) return if (buf.len >= 6) 6 else null;
         // CSI: scan for the final byte (0x40..0x7E); params are all < 0x40.
+        // A second ESC mid-sequence means the head is a truncated fragment
+        // (conhost feeds DA replies as individual key events; a burst can
+        // straddle the stall window) and a NEW sequence has started — resync
+        // at the second ESC instead of swallowing it as CSI payload (alt+v
+        // arriving mid-DA-reply used to vanish as "ESC[?31;0 ESC v").
         var i: usize = 2;
         while (i < buf.len) : (i += 1) {
             const c = buf[i];
+            if (c == 27 and i > 2) return i; // resync: garbage head, new seq at i
             if (c >= 0x40 and c <= 0x7E) return i + 1;
         }
         return null;
@@ -776,6 +782,17 @@ pub const KeyReader = struct {
     /// delivered as one `.paste` key once the terminator arrives (or the
     /// stream stalls — a lost terminator must not wedge the input).
     paste_buf: ?std.ArrayListUnmanaged(u8) = null,
+    /// Debug: last bytes pulled out of pending by take() (first 8) + length.
+    /// Read by the TUI's YCODE_KEY_TRACE to diagnose swallowed keys.
+    dbg_last_seq: [8]u8 = undefined,
+    dbg_last_seq_len: usize = 0,
+    dbg_paste_active: bool = false,
+    dbg_pending_head: [16]u8 = undefined,
+    dbg_pending_len: usize = 0,
+    /// Debug: which take() branch consumed the last seq (0=none, 1=kitty
+    /// flags, 2=DA, 3=CPR, 4=release, 5=paste-start, 6=paste-end, 7=in-paste,
+    /// 8=parseSequence). Written in take() BEFORE the branch returns.
+    dbg_hit: u8 = 0,
 
     // 33 ms: poll is also the wakeup for timer-ish work (the scrollbar's
     // hide deadline, throttled wheel-render flushes), so the tail frame of a
@@ -863,36 +880,47 @@ pub const KeyReader = struct {
     /// when the sequence should be silently skipped (release/reply).
     fn take(self: *KeyReader, len: usize) ?Key {
         const data = self.pending[0..len];
+        self.dbg_last_seq_len = @min(len, self.dbg_last_seq.len);
+        @memcpy(self.dbg_last_seq[0..self.dbg_last_seq_len], data[0..self.dbg_last_seq_len]);
+        self.dbg_paste_active = self.paste_buf != null;
         defer {
             const rest = self.pending_len - len;
             std.mem.copyForwards(u8, self.pending[0..rest], self.pending[len..self.pending_len]);
             self.pending_len = rest;
         }
         if (parseKittyFlagsReply(data)) |flags| {
+            self.dbg_hit = 1;
             self.flags_reply = flags;
             self.kitty_active = flags != 0;
             self.consumed_reply = true;
             return null;
         }
         if (isDeviceAttributesReply(data)) {
+            self.dbg_hit = 2;
             self.da_reply = true;
             self.consumed_reply = true;
             return null;
         }
         if (parseCpr(data)) |cpr| {
+            self.dbg_hit = 3;
             self.cpr_reply = cpr;
             self.consumed_reply = true;
             return null;
         }
-        if (isReleaseSeq(data)) return null;
+        if (isReleaseSeq(data)) {
+            self.dbg_hit = 4;
+            return null;
+        }
         // Bracketed paste: collect the body across reads, return the whole
         // chunk as one key.
         if (data.len >= 6 and std.mem.eql(u8, data[0..6], "\x1b[200~")) {
+            self.dbg_hit = 5;
             if (self.paste_buf == null) self.paste_buf = .empty;
             self.appendPaste(data[6..]);
             return null;
         }
         if (std.mem.eql(u8, data, "\x1b[201~")) {
+            self.dbg_hit = 6;
             // Terminator: deliver whatever was collected (empty → skip).
             if (self.paste_buf) |*pb| {
                 const text = pb.toOwnedSlice(self.paste_alloc) catch {
@@ -908,9 +936,11 @@ pub const KeyReader = struct {
         // Inside a paste, EVERYTHING is literal payload (ESC sequences from
         // the clipboard too — the terminal only brackets, never escapes).
         if (self.paste_buf != null) {
+            self.dbg_hit = 7;
             self.appendPaste(data);
             return null;
         }
+        self.dbg_hit = 8;
         return parseSequence(data, self.kitty_active) orelse .unknown;
     }
 
@@ -958,6 +988,10 @@ pub const KeyReader = struct {
                 if (self.pending_len + got_total + got > self.pending.len) break; // overflow guard
                 @memcpy(self.pending[self.pending_len..][got_total..][0..got], buf[0..got]);
                 got_total += got;
+                // Debug: snapshot the head of pending after each fill.
+                self.dbg_pending_len = self.pending_len + got_total;
+                const head = @min(self.dbg_pending_len, self.dbg_pending_head.len);
+                @memcpy(self.dbg_pending_head[0..head], self.pending[0..head]);
             }
             if (got_total == 0) {
                 if (sigwinch_flag.swap(false, .acq_rel)) return .signal;
@@ -1282,6 +1316,18 @@ test "seqLenAt splits batched sequences" {
     try std.testing.expect(seqLenAt("\x1b[13;2") == null); // incomplete CSI
     try std.testing.expect(seqLenAt("\xE4\xB8") == null); // incomplete UTF-8
     try std.testing.expectEqual(@as(?usize, 2), seqLenAt("\x1ba rest"));
+}
+
+test "seqLenAt resyncs at a second ESC inside a truncated CSI" {
+    // conhost feeds the DA1 reply as individual key events; if a stall window
+    // splits it and an alt+letter (ESC + byte) arrives mid-reply, the two
+    // streams used to concatenate into a bogus CSI that swallowed the key.
+    // The parser must resync at the second ESC and hand back the new seq.
+    const da_prefix = "\x1b[?31;0"; // truncated DA1: no final byte yet
+    try std.testing.expectEqual(@as(?usize, da_prefix.len), seqLenAt(da_prefix ++ "\x1bv"));
+    // A complete DA reply followed by alt+v still splits DA-first (final 'c'
+    // terminates the CSI before the second ESC is even considered).
+    try std.testing.expectEqual(@as(?usize, 7), seqLenAt("\x1b[?1;0c\x1bv"));
 }
 
 test "cpr: cursor position report parses and does not swallow keys" {

@@ -116,8 +116,13 @@ pub const Bindings = struct {
         b.set(.model_prev, parseKeyStr("shift+ctrl+p") orelse .{ .char = .{ .c = 'p', .ctrl = true, .alt = false, .shift = true } });
         b.set(.model_select, parseKeyStr("ctrl+l") orelse .{ .char = .{ .c = 'l', .ctrl = true, .alt = false } });
         b.set(.copy_message, parseKeyStr("ctrl+x") orelse .{ .char = .{ .c = 'x', .ctrl = true, .alt = false } });
-    // pi: windowsKeybindings use alt+v (ctrl+v is the terminal's native paste).
+    // Windows binds BOTH ctrl+v and alt+v: ycode's Windows console reader
+    // (keys_windows.zig, no ENABLE_VIRTUAL_TERMINAL_INPUT) turns Ctrl+V into
+    // byte 0x16 (keys.zig parseSingleByte: 1..26 -> ctrl+letter), so ctrl+v
+    // reaches the action — alt+v stays as the second binding for terminals
+    // whose Ctrl+V is swallowed by native paste.
     if (@import("builtin").os.tag == .windows) {
+        b.set(.paste_clipboard, parseKeyStr("ctrl+v") orelse .{ .char = .{ .c = 'v', .ctrl = true, .alt = false } });
         b.set(.paste_clipboard, parseKeyStr("alt+v") orelse Key.escape);
     } else {
         b.set(.paste_clipboard, .{ .char = .{ .c = 'v', .ctrl = true, .alt = false } }); // ctrl+v
