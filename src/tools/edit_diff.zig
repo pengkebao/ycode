@@ -259,20 +259,16 @@ pub fn applyEditsDetailed(
     }
     for (edits, 0..) |e, i| {
         if (detail) |d| d.edit_index = i;
+        // `o`/`n` are owned here; on error the errdefers free them. Once
+        // appended, norm_edits owns them and the errdefers (scoped to this
+        // iteration) lapse — never free them by hand before `return error`:
+        // returning an error runs the errdefers too (double free).
         const o = try normalizeToLF(alloc, e.old);
         errdefer alloc.free(o);
         const n = try normalizeToLF(alloc, e.new);
         errdefer alloc.free(n);
-        if (o.len == 0) {
-            alloc.free(o);
-            alloc.free(n);
-            return error.EmptyOldText;
-        }
-        if (!appendOwnedEdit(&norm_edits, o, n)) {
-            alloc.free(o);
-            alloc.free(n);
-            return error.OutOfMemory;
-        }
+        if (o.len == 0) return error.EmptyOldText;
+        if (!appendOwnedEdit(&norm_edits, o, n)) return error.OutOfMemory;
     }
     // Determine whether any edit needs fuzzy matching.
     var any_fuzzy = false;
@@ -292,6 +288,12 @@ pub fn applyEditsDetailed(
 
     // Match every edit against `base`. Each match owns a copy of new_text so it
     // outlives this function (used by the caller for diff rendering).
+    //
+    // Ownership: while this function runs, the errdefer below owns `matches`
+    // (buffer + every new_text) and an errdefer further down owns `new_content`.
+    // Both are released ONLY by those errdefers, on any `return error`; the
+    // success path transfers both to the caller with toOwnedSlice. Manual
+    // frees before a `return error` are a double free (errdefers still run).
     var matches = std.array_list.Managed(Match).init(alloc);
     errdefer {
         for (matches.items) |m| alloc.free(m.new_text);
@@ -325,27 +327,28 @@ pub fn applyEditsDetailed(
     }
 
     // Apply.
-    var new_content: []u8 = undefined;
-    if (any_fuzzy) {
-        // Overlay changed line-groups from the fuzzy base onto the original.
-        new_content = applyPreservingUnchanged(alloc, normalized_content, base, matches.items) catch |e| {
-            // LineCountMismatch is an internal invariant (normalization is
-            // line-preserving); surface it as a generic failure.
-            return switch (e) {
-                error.LineCountMismatch => error.NoChange,
-                error.OutOfMemory => error.OutOfMemory,
+    //
+    // `new_content` is built first and only then comes under an errdefer
+    // (registering one earlier would free `undefined` if the build failed).
+    // The NoChange check and toOwnedSlice both return an error on failure,
+    // which runs this errdefer AND the `matches` one above: one free each.
+    const new_content: []u8 = blk: {
+        if (any_fuzzy) {
+            // Overlay changed line-groups from the fuzzy base onto the original.
+            break :blk applyPreservingUnchanged(alloc, normalized_content, base, matches.items) catch |e| {
+                // LineCountMismatch is an internal invariant (normalization is
+                // line-preserving); surface it as a generic failure.
+                return switch (e) {
+                    error.LineCountMismatch => error.NoChange,
+                    error.OutOfMemory => error.OutOfMemory,
+                };
             };
-        };
-    } else {
+        }
         // Direct byte replacement in reverse order.
-        new_content = try applyDirect(alloc, base, matches.items);
-    }
-    if (std.mem.eql(u8, normalized_content, new_content)) {
-        alloc.free(new_content);
-        for (matches.items) |m| alloc.free(m.new_text);
-        matches.deinit();
-        return error.NoChange;
-    }
+        break :blk try applyDirect(alloc, base, matches.items);
+    };
+    errdefer alloc.free(new_content);
+    if (std.mem.eql(u8, normalized_content, new_content)) return error.NoChange;
     const matches_owned = try matches.toOwnedSlice();
     return .{ .base_content = normalized_content, .new_content = new_content, .matches = matches_owned };
 }
@@ -819,5 +822,111 @@ test "applyEdits Chinese NFKC fullwidth punctuation, trailing fullwidth space, Z
         try std.testing.expectError(error.Overlap, applyEditsDetailed(alloc, ov_content, &ov_edits, &detail));
         try std.testing.expectEqual(@as(usize, 0), detail.edit_index);
         try std.testing.expectEqual(@as(usize, 1), detail.other_edit_index);
+    }
+}
+
+// ---- ownership on the error paths (regression) -------------------------------
+//
+// These run on `std.testing.allocator`, which checks every free: a double free
+// aborts, a leak fails the test. The older tests above use an arena, whose
+// free is a no-op, so they could not see any of this.
+//
+// Background (v0.5.5 crash): `applyEditsDetailed` cleaned up by hand and then
+// did `return error.X` — but a `return error` also runs every `errdefer`, so
+// the same memory was freed twice. Any `oldText == newText` edit (NoChange)
+// or an empty `oldText` crashed the TUI with
+// "malloc: pointer being freed was not allocated".
+
+/// Free an ApplyResult the way the tool does (registry.executeEdit).
+fn freeResult(alloc: std.mem.Allocator, r: ApplyResult) void {
+    for (r.matches) |m| alloc.free(m.new_text);
+    alloc.free(r.matches);
+    alloc.free(r.new_content);
+}
+
+fn expectErrorClean(alloc: std.mem.Allocator, content: []const u8, edits: []const Edit, expected: Error) !void {
+    var detail: ErrorDetail = .{};
+    try std.testing.expectError(expected, applyEditsDetailed(alloc, content, edits, &detail));
+}
+
+test "ownership: every error path frees exactly once (no double free, no leak)" {
+    const alloc = std.testing.allocator;
+
+    try expectErrorClean(alloc, "abc", &.{}, error.NoEdits);
+
+    // EmptyOldText on the first edit: both normalised strings are released by
+    // their errdefers alone. (This one crashed v0.5.5 as well.)
+    try expectErrorClean(alloc, "abc", &.{ .{ .old = "", .new = "x" } }, error.EmptyOldText);
+    // ...and on a later edit, after earlier strings were appended to norm_edits.
+    try expectErrorClean(alloc, "abc", &.{ .{ .old = "a", .new = "X" }, .{ .old = "", .new = "y" } }, error.EmptyOldText);
+    // A whitespace-only oldText is NOT empty after normalisation ("\r\n" -> "\n"),
+    // so it is a NotFound; it still exercises the release of both strings.
+    try expectErrorClean(alloc, "abc", &.{.{ .old = "\r\n", .new = "x" }}, error.NotFound);
+
+    try expectErrorClean(alloc, "abc", &.{.{ .old = "zzz", .new = "x" }}, error.NotFound);
+    try expectErrorClean(alloc, "aXaXa", &.{.{ .old = "X", .new = "y" }}, error.Duplicate);
+    try expectErrorClean(alloc, "abcdef", &.{ .{ .old = "abcd", .new = "1" }, .{ .old = "cdef", .new = "2" } }, error.Overlap);
+
+    // The reported crash: the result equals the input after a new_text copy was
+    // already appended to `matches` (freed by hand, then again by the errdefer).
+    try expectErrorClean(alloc, "say hello world", &.{.{ .old = "hello", .new = "hello" }}, error.NoChange);
+    // Multi-edit, all no-ops (what a model sends when it "edits" a file back
+    // to the same text).
+    try expectErrorClean(alloc, "package main\n\nfunc main() {}\n", &.{
+        .{ .old = "package main", .new = "package main" },
+        .{ .old = "func main() {}", .new = "func main() {}" },
+    }, error.NoChange);
+
+    // A failure AFTER an earlier edit appended its new_text copy: that copy is
+    // released once, by the matches errdefer.
+    try expectErrorClean(alloc, "abc def", &.{ .{ .old = "abc", .new = "ABC" }, .{ .old = "zzz", .new = "q" } }, error.NotFound);
+    try expectErrorClean(alloc, "abc xxx xxx", &.{ .{ .old = "abc", .new = "ABC" }, .{ .old = "xxx", .new = "q" } }, error.Duplicate);
+    try expectErrorClean(alloc, "aXbXc", &.{ .{ .old = "b", .new = "B" }, .{ .old = "X", .new = "q" } }, error.Duplicate);
+    try expectErrorClean(alloc, "abcdef", &.{ .{ .old = "b", .new = "B" }, .{ .old = "abcd", .new = "1" }, .{ .old = "cdef", .new = "2" } }, error.Overlap);
+
+    // Same, on the fuzzy base: a fullwidth character elsewhere in the file makes
+    // every edit match in normalised space (fullwidth parentheses U+FF08/U+FF09).
+    try expectErrorClean(alloc, "abc \u{FF08}note\u{FF09}\n", &.{ .{ .old = "abc", .new = "ABC" }, .{ .old = "zzz", .new = "q" } }, error.NotFound);
+    try expectErrorClean(alloc, "x \u{FF08}A\u{FF09} y \u{FF08}A\u{FF09}\n", &.{ .{ .old = "x", .new = "X" }, .{ .old = "(A)", .new = "B" } }, error.Duplicate);
+    try expectErrorClean(alloc, "abcdef \u{FF08}cjk\u{FF09}\n", &.{ .{ .old = "b", .new = "B" }, .{ .old = "abcd", .new = "1" }, .{ .old = "cdef", .new = "2" } }, error.Overlap);
+}
+
+test "ownership: success paths transfer everything to the caller" {
+    const alloc = std.testing.allocator;
+
+    // Single, and several edits in one call (one new_text copy each).
+    {
+        const edits = [_]Edit{ .{ .old = "line2", .new = "LINE-TWO" }, .{ .old = "line3", .new = "LINE-THREE" } };
+        const r = try applyEditsDetailed(alloc, "line1\nline2\nline3\n", &edits, null);
+        try std.testing.expectEqual(@as(usize, 2), r.matches.len);
+        try std.testing.expectEqualStrings("line1\nLINE-TWO\nLINE-THREE\n", r.new_content);
+        try std.testing.expectEqualStrings("LINE-TWO", r.matches[0].new_text);
+        try std.testing.expectEqualStrings("LINE-THREE", r.matches[1].new_text);
+        freeResult(alloc, r);
+    }
+    // A no-op next to a real change: the no-op's copy is owned the same way.
+    {
+        const edits = [_]Edit{ .{ .old = "a", .new = "a" }, .{ .old = "c", .new = "C" } };
+        const r = try applyEditsDetailed(alloc, "a b c", &edits, null);
+        defer freeResult(alloc, r);
+        try std.testing.expectEqualStrings("a b C", r.new_content);
+    }
+    // Fuzzy base; untouched lines stay byte-identical.
+    {
+        const edits = [_]Edit{.{ .old = "change me", .new = "changed" }};
+        const r = try applyEditsDetailed(alloc, "keep \u{FF08}as is\u{FF09}\nchange me\n", &edits, null);
+        defer freeResult(alloc, r);
+        try std.testing.expectEqualStrings("keep \u{FF08}as is\u{FF09}\nchanged\n", r.new_content);
+    }
+    // An empty replacement (the surrounding spaces stay), and a replacement
+    // containing CRLF (normalised to LF, like every newText).
+    {
+        const edits = [_]Edit{ .{ .old = "b", .new = "" }, .{ .old = "d", .new = "D\r\nE" } };
+        const r = try applyEditsDetailed(alloc, "a b c d", &edits, null);
+        defer freeResult(alloc, r);
+        try std.testing.expectEqual(@as(usize, 2), r.matches.len);
+        try std.testing.expectEqualStrings("", r.matches[0].new_text);
+        try std.testing.expectEqualStrings("D\nE", r.matches[1].new_text);
+        try std.testing.expectEqualStrings("a  c D\nE", r.new_content);
     }
 }
