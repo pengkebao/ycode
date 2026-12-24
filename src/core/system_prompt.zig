@@ -230,8 +230,22 @@ fn buildRulesSection(alloc: std.mem.Allocator, tools: []const ToolSnippet) ![]u8
     const hasGrep = hasTool(tools, "grep");
     const hasFind = hasTool(tools, "find");
     const hasLs = hasTool(tools, "ls");
+    const hasWrite = hasTool(tools, "write");
+    const hasEdit = hasTool(tools, "edit");
     if (hasBash and !hasGrep and !hasFind and !hasLs) {
         addRuleUnique(alloc, &seen, &rules, "Use bash for file operations like ls, rg, find");
+    }
+    // File-write guidance (pi promptGuidelines parity). Without it the model
+    // tends to emit ONE huge write call for a long file; when the output gets
+    // cut by max_tokens the args JSON is truncated, the call is failed, and the
+    // model has to re-issue — a wasted round-trip that looks like "the file got
+    // written broken, then fixed by writing it in segments". Teach the split
+    // up front: write = new file / complete rewrite, edit = targeted changes.
+    if (hasWrite or hasEdit) {
+        addRuleUnique(alloc, &seen, &rules, "Use write only for new files or complete rewrites; use edit for targeted changes to existing files. For long files, prefer several small edits over one giant write — a single write whose content exceeds the output token limit gets truncated and fails.");
+    }
+    if (hasEdit) {
+        addRuleUnique(alloc, &seen, &rules, "Batch changes to one file in a single edit call; each edits[].oldText must exactly and uniquely match the original file — keep matches short and non-overlapping, and merge nearby changes without including large unchanged regions.");
     }
     addRuleUnique(alloc, &seen, &rules, "Be concise in your responses");
     addRuleUnique(alloc, &seen, &rules, "Show file paths clearly when working with files");
@@ -418,6 +432,28 @@ test "buildFromSnippetsNoContext skips context files (pi --no-context-files)" {
     try std.testing.expect(std.mem.indexOf(u8, sp, "<cwd>\n/tmp/proj\n</cwd>") != null);
     // No project context section without context files.
     try std.testing.expect(std.mem.indexOf(u8, sp, "<project_context>") == null);
+}
+
+test "write/edit file-guidance rules appear only when those tools exist" {
+    const alloc = std.testing.allocator;
+    // With write + edit: both guidance rules present.
+    const both = [_]ToolSnippet{ .{ .name = "write", .snippet = "w" }, .{ .name = "edit", .snippet = "e" } };
+    const sp_both = try buildFromSnippetsNoContext(alloc, &both, "/tmp/proj", null, null, null, null);
+    defer alloc.free(sp_both);
+    try std.testing.expect(std.mem.indexOf(u8, sp_both, "Use write only for new files or complete rewrites") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sp_both, "Batch changes to one file in a single edit call") != null);
+    // Only edit (write switched off): write/edit split rule still present
+    // (hasWrite or hasEdit), edit batching rule present.
+    const only_edit = [_]ToolSnippet{.{ .name = "edit", .snippet = "e" }};
+    const sp_edit = try buildFromSnippetsNoContext(alloc, &only_edit, "/tmp/proj", null, null, null, null);
+    defer alloc.free(sp_edit);
+    try std.testing.expect(std.mem.indexOf(u8, sp_edit, "Use write only for new files or complete rewrites") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sp_edit, "Batch changes to one file in a single edit call") != null);
+    // No write/edit at all: neither rule.
+    const sp_none = try buildFromSnippetsNoContext(alloc, &.{}, "/tmp/proj", null, null, null, null);
+    defer alloc.free(sp_none);
+    try std.testing.expect(std.mem.indexOf(u8, sp_none, "Use write only for new files") == null);
+    try std.testing.expect(std.mem.indexOf(u8, sp_none, "Batch changes to one file") == null);
 }
 
 test "buildSystemPrompt model section (pi 1.9.1 renderModel)" {
