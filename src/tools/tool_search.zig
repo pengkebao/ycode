@@ -30,9 +30,9 @@ pub fn isSearchable(exposure: []const u8) bool {
 }
 
 const STOP_WORDS = [_][]const u8{
-    "a",       "an",  "and", "are", "as",  "at", "be", "by",   "for", "from",
-    "in",      "is",  "it",  "of",  "on",  "or", "that",     "the",  "this",
-    "to",      "with",
+    "a",    "an", "and", "are", "as", "at", "be",   "by",  "for",  "from",
+    "in",   "is", "it",  "of",  "on", "or", "that", "the", "this", "to",
+    "with",
 };
 
 fn isStopWord(word: []const u8) bool {
@@ -64,8 +64,11 @@ fn applyStem(w: []u8) void {
 
 /// Split camelCase and identifier boundaries into words, lowercase, treat
 /// every non-alphanumeric run as a separator, drop stop words, stem ASCII
-/// words (pi `tokenize()`, minus Intl.Segmenter; non-ASCII word runs stay
-/// single terms). Use `normalizeText` to prepare raw text first.
+/// words. Non-ASCII (CJK etc.) word runs are segmented into single characters
+/// plus adjacent bigrams — the dictionary-free equivalent of pi's
+/// `Intl.Segmenter` (pi 1.5.0: a Chinese query matched nothing because the
+/// tokenizer kept only ASCII letters and digits). Use `normalizeText` to
+/// prepare raw text first.
 pub fn tokenize(alloc: std.mem.Allocator, normalized_text: []const u8, owned: *std.array_list.Managed(u8)) Error![][]const u8 {
     return tokenizeImpl(alloc, normalized_text, owned);
 }
@@ -78,8 +81,9 @@ pub fn tokenize(alloc: std.mem.Allocator, normalized_text: []const u8, owned: *s
 /// into it, so the caller must keep `owned` alive and untouched for as long as
 /// it uses the words. Slices are built only after ALL bytes have been appended
 /// (so growth-related reallocs cannot dangle earlier words).
+const Span = struct { start: usize, len: usize };
+
 fn tokenizeImpl(alloc: std.mem.Allocator, prepared: []const u8, owned: *std.array_list.Managed(u8)) Error![][]const u8 {
-    const Span = struct { start: usize, len: usize };
     var spans = std.array_list.Managed(Span).init(alloc);
     defer spans.deinit();
     var start: usize = 0;
@@ -89,24 +93,30 @@ fn tokenizeImpl(alloc: std.mem.Allocator, prepared: []const u8, owned: *std.arra
         const was_word = start < i;
         if (was_word and !is_word) {
             // Split the raw run into lowercase alnum words: lowercase, drop
-            // stop words, stem, remember (start, stemmed length).
+            // stop words, stem, remember (start, stemmed length). A run that
+            // contains a non-ASCII character (normalizeText keeps whole
+            // multi-byte sequences) is segmented CJK-style instead.
             const raw = prepared[start..i];
-            var w_start: ?usize = null;
-            var j: usize = 0;
-            while (j <= raw.len) : (j += 1) {
-                const c: u8 = if (j < raw.len) raw[j] else ' ';
-                const wc: u8 = if (std.ascii.isUpper(c)) std.ascii.toLower(c) else c;
-                const ok = j < raw.len and std.ascii.isAlphanumeric(wc);
-                if (ok and w_start == null) w_start = owned.items.len;
-                if (ok) {
-                    owned.append(wc) catch return error.OutOfMemory;
-                } else if (w_start) |st| {
-                    const w = owned.items[st..];
-                    if (!isStopWord(w)) {
-                        const len = stemLen(w);
-                        try spans.append(.{ .start = st, .len = len });
+            if (hasNonAscii(raw)) {
+                try segmentNonAscii(alloc, raw, owned, &spans);
+            } else {
+                var w_start: ?usize = null;
+                var j: usize = 0;
+                while (j <= raw.len) : (j += 1) {
+                    const c: u8 = if (j < raw.len) raw[j] else ' ';
+                    const wc: u8 = if (std.ascii.isUpper(c)) std.ascii.toLower(c) else c;
+                    const ok = j < raw.len and std.ascii.isAlphanumeric(wc);
+                    if (ok and w_start == null) w_start = owned.items.len;
+                    if (ok) {
+                        owned.append(wc) catch return error.OutOfMemory;
+                    } else if (w_start) |st| {
+                        const w = owned.items[st..];
+                        if (!isStopWord(w)) {
+                            const len = stemLen(w);
+                            try spans.append(.{ .start = st, .len = len });
+                        }
+                        w_start = null;
                     }
-                    w_start = null;
                 }
             }
         }
@@ -125,31 +135,150 @@ fn tokenizeImpl(alloc: std.mem.Allocator, prepared: []const u8, owned: *std.arra
 }
 
 fn isWordChar(c: u8) bool {
-    return std.ascii.isAlphanumeric(c);
+    // ASCII alphanumerics, plus every byte >= 0x80 (the continuation and
+    // lead bytes of a multi-byte UTF-8 sequence — normalizeText only ever
+    // emits complete sequences, so a run of them is one non-ASCII word).
+    return std.ascii.isAlphanumeric(c) or c >= 0x80;
+}
+
+fn hasNonAscii(s: []const u8) bool {
+    for (s) |c| {
+        if (c >= 0x80) return true;
+    }
+    return false;
+}
+
+/// Dictionary-free segmentation of a non-ASCII run (CJK, kana, hangul, …):
+/// every single character plus every adjacent character PAIR (bigram). A
+/// Chinese query like 搜索记录 yields 搜/索/记/录 and 搜索/索记/记录, so it
+/// matches documents containing any of those strings — coarser than pi's
+/// Intl.Segmenter words but recall-first, which is what a tool search needs.
+/// ASCII characters inside the run (e.g. a mixed "工具v2" run) are appended
+/// to the surrounding pair, matching the single-term behavior of the old
+/// tokenizer for such text.
+fn segmentNonAscii(
+    alloc: std.mem.Allocator,
+    raw: []const u8,
+    owned: *std.array_list.Managed(u8),
+    spans: *std.array_list.Managed(Span),
+) Error!void {
+    // Character boundaries: each multi-byte sequence is one character.
+    var char_starts = std.array_list.Managed(usize).init(alloc);
+    defer char_starts.deinit();
+    var i: usize = 0;
+    while (i < raw.len) {
+        try char_starts.append(i);
+        const seq_len = std.unicode.utf8ByteSequenceLength(raw[i]) catch 1;
+        i += @intCast(seq_len);
+    }
+    // Single characters.
+    for (char_starts.items) |cs| {
+        // Character length: up to the next start, or the end.
+        const next = blk: {
+            for (char_starts.items, 0..) |s2, k| {
+                if (s2 == cs and k + 1 < char_starts.items.len) break :blk char_starts.items[k + 1];
+            }
+            break :blk raw.len;
+        };
+        const st = owned.items.len;
+        owned.appendSlice(raw[cs..next]) catch return error.OutOfMemory;
+        try spans.append(.{ .start = st, .len = owned.items.len - st });
+    }
+    // Bigrams (only when there are >= 2 characters).
+    if (char_starts.items.len >= 2) {
+        var k: usize = 0;
+        while (k + 1 < char_starts.items.len) : (k += 1) {
+            const end = if (k + 2 < char_starts.items.len) char_starts.items[k + 2] else raw.len;
+            const st = owned.items.len;
+            owned.appendSlice(raw[char_starts.items[k]..end]) catch return error.OutOfMemory;
+            try spans.append(.{ .start = st, .len = owned.items.len - st });
+        }
+    }
 }
 
 /// Split camelCase boundaries ("fooBar" -> "foo bar", "HTTPServer" ->
 /// "http server"), lowercase, and normalize every non-alphanumeric run to a
 /// single space (pi's normalize+replace chain, ASCII approximation).
+/// Whether the UTF-8 sequence at `s` (a single character) is a letter-like
+/// script — CJK ideographs, kana, hangul, Cyrillic, Greek, Arabic, Thai, and
+/// the Latin extensions. Punctuation, symbols, and full-width forms (，、。
+/// （）) are NOT letter-like: they act as separators, exactly like ASCII
+/// punctuation did before CJK support was added. A small block-range table
+/// keeps this dependency-free (no Unicode database); unknown scripts fall
+/// back to separator, which only lowers recall for exotic scripts, never
+/// correctness for the ones we support.
+fn isLetterLike(s: []const u8) bool {
+    if (s.len == 0) return false;
+    // Decode exactly one character: utf8Decode dispatches on the slice
+    // length, so pass precisely the first sequence's bytes.
+    const seq_len = std.unicode.utf8ByteSequenceLength(s[0]) catch return false;
+    if (seq_len > s.len) return false;
+    const cp = std.unicode.utf8Decode(s[0..seq_len]) catch return false;
+    const ranges = [_][2]u21{
+        .{ 0x00C0, 0x024F }, // Latin Extended-A/B
+        .{ 0x1E00, 0x1EFF }, // Latin Extended Additional
+        .{ 0x0370, 0x03FF }, // Greek
+        .{ 0x0400, 0x052F }, // Cyrillic
+        .{ 0x0530, 0x058F }, // Armenian
+        .{ 0x0590, 0x05FF }, // Hebrew
+        .{ 0x0600, 0x06FF }, // Arabic
+        .{ 0x0E00, 0x0E7F }, // Thai, Lao
+        .{ 0x3040, 0x309F }, // Hiragana
+        .{ 0x30A0, 0x30FF }, // Katakana
+        .{ 0x3100, 0x312F }, // Bopomofo
+        .{ 0x3400, 0x4DBF }, // CJK Extension A
+        .{ 0x4E00, 0x9FFF }, // CJK Unified Ideographs
+        .{ 0xAC00, 0xD7AF }, // Hangul syllables
+        .{ 0xF900, 0xFAFF }, // CJK Compatibility Ideographs
+    };
+    for (ranges) |r| {
+        if (cp >= r[0] and cp <= r[1]) return true;
+    }
+    return false;
+}
+
 pub fn normalizeText(alloc: std.mem.Allocator, text: []const u8) Error![]u8 {
     var out = std.array_list.Managed(u8).init(alloc);
     errdefer out.deinit();
     var i: usize = 0;
     while (i < text.len) {
         const c = text[i];
+        if (c >= 0x80 and isLetterLike(text[i..])) {
+            // A non-ASCII letter (CJK, kana, hangul, Cyrillic, …): copy the
+            // whole UTF-8 sequence, and treat an ASCII<->non-ASCII transition
+            // as a word boundary so the ASCII part of "工具v2" stays
+            // searchable next to it. Full-width punctuation (，、。） is NOT
+            // letter-like and falls through to the separator branch below.
+            const seq_len = std.unicode.utf8ByteSequenceLength(c) catch 1;
+            const end = @min(i + seq_len, text.len);
+            // Leading boundary: previous emitted byte was ASCII alnum.
+            if (out.items.len > 0 and std.ascii.isAlphanumeric(out.items[out.items.len - 1])) {
+                out.append(' ') catch return error.OutOfMemory;
+            }
+            out.appendSlice(text[i..end]) catch return error.OutOfMemory;
+            // Trailing boundary before the next ASCII alnum.
+            if (end < text.len and std.ascii.isAlphanumeric(text[end])) {
+                out.append(' ') catch return error.OutOfMemory;
+            }
+            i = end;
+            continue;
+        }
         const lc = if (std.ascii.isUpper(c)) std.ascii.toLower(c) else c;
         if (std.ascii.isAlphanumeric(lc)) {
             out.append(lc) catch return error.OutOfMemory;
             // lower/digit -> upper boundary: "fooBar" -> "foo bar".
             if ((std.ascii.isLower(lc) or std.ascii.isDigit(lc)) and
-                i + 1 < text.len and std.ascii.isUpper(text[i + 1]))
+                i + 1 < text.len and std.ascii.isUpper(text[i + 1]) and text[i + 1] < 0x80)
             {
                 out.append(' ') catch return error.OutOfMemory;
             }
             i += 1;
         } else {
-            // Collapse a non-alphanumeric run into one space.
-            while (i < text.len and !std.ascii.isAlphanumeric(text[i])) i += 1;
+            // Collapse a non-alphanumeric run into one space. Stops at a
+            // letter-like non-ASCII char (handled by the branch above) and at
+            // any ASCII alnum; a lone letter-like char emits its own space.
+            while (i < text.len and !(text[i] >= 0x80 and isLetterLike(text[i..])) and
+                !(text[i] < 0x80 and std.ascii.isAlphanumeric(text[i]))) i += 1;
             out.append(' ') catch return error.OutOfMemory;
         }
     }
@@ -269,7 +398,11 @@ pub const Bm25Ranker = struct {
     pub fn rank(self: *const Bm25Ranker, alloc: std.mem.Allocator, query: []const u8, documents: []const Document, limit: usize) Error![]Match {
         var owned_words = std.array_list.Managed(u8).init(alloc);
         defer owned_words.deinit();
-        const query_terms_raw = try tokenizeImpl(alloc, query, &owned_words);
+        // Normalize the raw query first (camelCase split, CJK kept), exactly
+        // like the document side — previously the query skipped this step.
+        const prepared_query = try normalizeText(alloc, query);
+        defer alloc.free(prepared_query);
+        const query_terms_raw = try tokenizeImpl(alloc, prepared_query, &owned_words);
         defer alloc.free(query_terms_raw);
         // Deduplicate query terms (pi uses a Set).
         var query_terms = std.array_list.Managed([]const u8).init(alloc);
@@ -745,11 +878,101 @@ test "ranker: limit" {
 }
 
 test "ranker: no query terms, no matches" {
-    const docs = [_]Document{ .{ .name = "x", .text = "y" } };
+    const docs = [_]Document{.{ .name = "x", .text = "y" }};
     const r = Bm25Ranker{};
     const matches = try r.rank(testing.allocator, "the of and", &docs, 8);
     defer testing.allocator.free(matches);
     try testing.expectEqual(@as(usize, 0), matches.len);
+}
+
+// ---------------------------------------------------------------------------
+// CJK segmentation (pi 1.5.0 parity: Intl.Segmenter -> dictionary-free
+// single-char + bigram runs). The pre-fix normalizeText kept only ASCII
+// alphanumerics, so every Chinese query tokenized to zero terms and the
+// ranker returned nothing.
+// ---------------------------------------------------------------------------
+
+test "normalizeText keeps CJK runs, splits ASCII boundaries" {
+    const n = try normalizeText(testing.allocator, "搜索 screenshot 记录");
+    defer testing.allocator.free(n);
+    // Three runs: CJK, ASCII, CJK — separated by single spaces, sequences intact.
+    try testing.expectEqualStrings("搜索 screenshot 记录", n);
+
+    const mixed = try normalizeText(testing.allocator, "工具v2工具");
+    defer testing.allocator.free(mixed);
+    // ASCII<->CJK transitions become boundaries; the sequence survives.
+    try testing.expectEqualStrings("工具 v2 工具", mixed);
+
+    const punct = try normalizeText(testing.allocator, "读取文件，然后写入");
+    defer testing.allocator.free(punct);
+    // A full-width comma is a non-alphanumeric non-ASCII char: it collapses
+    // to a space like an ASCII punctuation run.
+    try testing.expectEqualStrings("读取文件 然后写入", punct);
+}
+
+test "tokenize CJK: single chars plus bigrams" {
+    var owned = std.array_list.Managed(u8).init(testing.allocator);
+    defer owned.deinit();
+    const prepared = try normalizeText(testing.allocator, "搜索记录");
+    defer testing.allocator.free(prepared);
+    const words = try tokenizeImpl(testing.allocator, prepared, &owned);
+    defer testing.allocator.free(words);
+    // 4 single characters + 3 bigrams = 7 terms, in that order.
+    try testing.expectEqual(@as(usize, 7), words.len);
+    try testing.expectEqualStrings("搜", words[0]);
+    try testing.expectEqualStrings("索", words[1]);
+    try testing.expectEqualStrings("记", words[2]);
+    try testing.expectEqualStrings("录", words[3]);
+    try testing.expectEqualStrings("搜索", words[4]);
+    try testing.expectEqualStrings("索记", words[5]);
+    try testing.expectEqualStrings("记录", words[6]);
+
+    // Mixed ASCII/CJK run: the ASCII letters are part of the run and split
+    // out by normalizeText's boundary rule, so each side segments separately.
+    const mixed = try normalizeText(testing.allocator, "截图png");
+    defer testing.allocator.free(mixed);
+    const mwords = try tokenizeImpl(testing.allocator, mixed, &owned);
+    defer testing.allocator.free(mwords);
+    // "截图" -> 截/图/截图 (3), "png" -> png (1).
+    try testing.expectEqual(@as(usize, 4), mwords.len);
+    try testing.expectEqualStrings("截", mwords[0]);
+    try testing.expectEqualStrings("图", mwords[1]);
+    try testing.expectEqualStrings("截图", mwords[2]);
+    try testing.expectEqualStrings("png", mwords[3]);
+}
+
+test "ranker: Chinese query finds Chinese-described tool" {
+    const docs = [_]Document{
+        .{ .name = "browser_screenshot", .text = "Capture a screenshot of the current browser viewport." },
+        .{ .name = "file_reader", .text = "Read a file from disk and return its contents." },
+        .{ .name = "mcp_peekaboo_screenshot", .text = "截取当前屏幕的截图并保存到文件。" },
+    };
+    const r = Bm25Ranker{};
+    // 截图 appears in doc 3's description (and as a bigram of 截取…? no:
+    // 截取 and 屏幕 — but 截图 itself appears verbatim: "屏幕的截图并保存").
+    const matches = try r.rank(testing.allocator, "截图", &docs, 8);
+    defer testing.allocator.free(matches);
+    try testing.expect(matches.len >= 1);
+    try testing.expectEqualStrings("mcp_peekaboo_screenshot", matches[0].name);
+
+    // A single character from a longer word still matches (bigram recall).
+    const m2 = try r.rank(testing.allocator, "搜索", &docs, 8);
+    defer testing.allocator.free(m2);
+    // 搜索 has no exact presence in any doc, but "索" alone does not appear
+    // either — zero matches is correct here (no false positives).
+    try testing.expectEqual(@as(usize, 0), m2.len);
+}
+
+test "ranker: Chinese query against Chinese name and mixed doc" {
+    const docs = [_]Document{
+        .{ .name = "mcp_ycode_读取文件", .text = "读取指定路径的文件内容。" },
+        .{ .name = "shell", .text = "Run a shell command and return stdout." },
+    };
+    const r = Bm25Ranker{};
+    const matches = try r.rank(testing.allocator, "读取文件", &docs, 8);
+    defer testing.allocator.free(matches);
+    try testing.expectEqual(@as(usize, 1), matches.len);
+    try testing.expectEqualStrings("mcp_ycode_读取文件", matches[0].name);
 }
 
 fn noopExecute(_: *const tools.Tool, _: []const u8, _: *tools.ExecutionContext) tools.ToolResult {
