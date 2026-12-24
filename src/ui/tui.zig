@@ -4493,12 +4493,21 @@ pub const TUI = struct {
                 cfg.tool_outputs_expanded = std.mem.eql(u8, next, "true");
                 self.setToolsExpanded(cfg.tool_outputs_expanded);
             },
-            .mermaid => cfg.mermaid = if (std.mem.eql(u8, next, "off"))
-                .off
-            else if (std.mem.eql(u8, next, "final"))
-                .final
-            else
-                .streaming,
+            .mermaid => {
+                cfg.mermaid = if (std.mem.eql(u8, next, "off"))
+                    .off
+                else if (std.mem.eql(u8, next, "final"))
+                    .final
+                else
+                    .streaming;
+                // Live: the renderer reads the global mode.
+                markdown.mermaid_mode = switch (cfg.mermaid) {
+                    .off => .off,
+                    .final => .final,
+                    .streaming => .streaming,
+                };
+                self.transcript_gen +%= 1;
+            },
             .collapse_changelog => cfg.collapse_changelog = std.mem.eql(u8, next, "true"),
             .quiet_startup => cfg.quiet_startup = if (std.mem.eql(u8, next, "true"))
                 .full
@@ -6737,6 +6746,13 @@ pub const TUI = struct {
                 markdown.hyperlinks_enabled = false;
             }
         }
+        // markdown.mermaid (pi): render mermaid code blocks as compact
+        // Unicode diagrams instead of source.
+        if (cfg) |c| markdown.mermaid_mode = switch (c.mermaid) {
+            .off => .off,
+            .final => .final,
+            .streaming => .streaming,
+        };
         // pi names the provider in the footer only when there is a choice.
         var multi_provider = false;
         if (cfg) |c| {

@@ -14,6 +14,7 @@
 const std = @import("std");
 const width_mod = @import("width.zig");
 const latex_mod = @import("latex.zig");
+const mermaid_mod = @import("mermaid.zig");
 
 // ---- pi dark theme (okhsl converted to sRGB with pi-tui's color pipeline) ----
 const C_RESET = "\x1b[0m";
@@ -468,6 +469,14 @@ const Renderer = struct {
         const info = std.mem.trim(u8, open[fence_len..], " ");
         const lang = info[0 .. std.mem.indexOfScalar(u8, info, ' ') orelse info.len];
 
+        // Mermaid blocks render as compact Unicode diagrams when the mode
+        // allows it (pi: markdown.mermaid). `final` waits for the closing
+        // fence; `streaming` renders as soon as the diagram is classifiable.
+        // Anything unrenderable falls through to the source below.
+        if (std.ascii.eqlIgnoreCase(lang, "mermaid") and mermaid_mode != .off) {
+            if (try self.mermaidBlock(lines, start)) |end| return end;
+        }
+
         var buf: std.ArrayListUnmanaged(u8) = .empty;
         defer buf.deinit(self.alloc);
         try buf.appendSlice(self.alloc, C_MUTED ++ "```");
@@ -499,6 +508,38 @@ const Renderer = struct {
             try self.wrapped(buf.items);
         }
         return i;
+    }
+
+    /// Render a `mermaid` code block as a compact Unicode diagram.
+    /// Returns the index after the block when rendered, or null to fall
+    /// through to the plain source rendering (unsupported kind, mode says
+    /// `final` and the block is still open, or no rows could be built).
+    fn mermaidBlock(self: *Renderer, lines: []const []const u8, start: usize) !?usize {
+        const open = std.mem.trimStart(u8, lines[start], " ");
+        const fence_char = open[0];
+        const fence_len = fenceLen(open);
+
+        // Collect the body and find the closing fence, if any.
+        var body: std.ArrayListUnmanaged(u8) = .empty;
+        defer body.deinit(self.alloc);
+        var i = start + 1;
+        var closed = false;
+        while (i < lines.len) : (i += 1) {
+            const trimmed = std.mem.trim(u8, lines[i], " ");
+            if (trimmed.len >= fence_len and fenceLen(trimmed) == trimmed.len and trimmed[0] == fence_char) {
+                closed = true;
+                break;
+            }
+            if (body.items.len > 0) try body.append(self.alloc, '\n');
+            try body.appendSlice(self.alloc, std.mem.trim(u8, lines[i], " \t"));
+        }
+
+        if (mermaid_mode == .final and !closed) return null;
+        const rows = try mermaid_mod.render(self.alloc, body.items) orelse return null;
+        defer mermaid_mod.freeRows(self.alloc, rows);
+
+        for (rows) |row| try self.wrapped(row);
+        return if (closed) i + 1 else i;
     }
 
     /// A pipe table with full borders, a bold header, a separator between all
@@ -813,6 +854,14 @@ fn listMarker(line: []const u8) ?ListMarker {
 /// (tmux without passthrough, dumb terminals) where the raw sequence would
 /// leak into the text.
 pub var hyperlinks_enabled: bool = true;
+
+/// Mermaid code blocks render as compact Unicode diagrams instead of source
+/// (pi: markdown.mermaid, off | final | streaming). `off` keeps the source;
+/// `final` renders only a complete block (closing fence seen); `streaming`
+/// renders as soon as the block is classifiable, so a diagram being streamed
+/// updates live. Unsupported diagram kinds always fall back to the source.
+pub const MermaidMode = enum { off, final, streaming };
+pub var mermaid_mode: MermaidMode = .streaming;
 
 fn osc8(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, url: []const u8, styled_text: []const u8) !void {
     try out.appendSlice(alloc, "\x1b]8;;");
@@ -1493,6 +1542,52 @@ test "code fence: no language is plain code block color; unterminated still show
     // Markdown inside a fence is not interpreted, and a block that is still
     // streaming has no closing fence.
     try expectRows(&.{ "```md", "  # not a heading", "  - not a list" }, "```md\n# not a heading\n- not a list", 80);
+}
+
+test "mermaid: flowchart renders as unicode rows, source hidden" {
+    mermaid_mode = .streaming;
+    defer mermaid_mode = .streaming;
+    const lines = try render(t.allocator,
+        "```mermaid\nflowchart TD\nA((Start)) --> B{Ready?}\nB --> C[Done]\n```", 80);
+    defer freeLines(t.allocator, lines);
+    try expectPlainRows(&.{ "  Start ──▶ Ready?", "  Ready? ──▶ Done" }, lines);
+}
+
+test "mermaid: unsupported kind falls back to the source block" {
+    mermaid_mode = .streaming;
+    defer mermaid_mode = .streaming;
+    const lines = try render(t.allocator, "```mermaid\npie\n  \"A\" : 50\n```", 80);
+    defer freeLines(t.allocator, lines);
+    try expectPlainRows(&.{ "```mermaid", "  pie", "    \"A\" : 50", "```" }, lines);
+}
+
+test "mermaid: off mode keeps the source; final mode waits for the closing fence" {
+    mermaid_mode = .off;
+    {
+        const lines = try render(t.allocator, "```mermaid\nflowchart TD\nA-->B\n```", 80);
+        defer freeLines(t.allocator, lines);
+        try expectPlainRows(&.{ "```mermaid", "  flowchart TD", "  A-->B", "```" }, lines);
+    }
+    // final: an open block renders as source, a closed one as the diagram.
+    mermaid_mode = .final;
+    {
+        const lines = try render(t.allocator, "```mermaid\nflowchart TD\nA-->B", 80);
+        defer freeLines(t.allocator, lines);
+        try t.expect(findLine(lines, "flowchart TD"));
+    }
+    {
+        const lines = try render(t.allocator, "```mermaid\nflowchart TD\nA-->B\n```", 80);
+        defer freeLines(t.allocator, lines);
+        try expectPlainRows(&.{ "  A ──▶ B" }, lines);
+    }
+}
+
+test "mermaid: streaming an open block renders what is there so far" {
+    mermaid_mode = .streaming;
+    defer mermaid_mode = .streaming;
+    const lines = try render(t.allocator, "```mermaid\nflowchart TD\nA-->B", 80);
+    defer freeLines(t.allocator, lines);
+    try expectPlainRows(&.{ "  A ──▶ B" }, lines);
 }
 
 test "lists: bullets, numbers, tasks, nesting" {

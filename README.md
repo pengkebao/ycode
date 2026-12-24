@@ -357,7 +357,7 @@ zig run -lc bench_markdown.zig   # markdown 渲染器微基准
 - [ ] 会话分享（`/share` → Radius / GitHub Gist）
 - [x] 原生工具箱：todo / memory / subagent（前台+并行+后台）/ goal 循环 / 代码检查点（/rewind）/ 权限引擎 / web_search+fetch_content，全部零依赖
 - [x] `/plan` 原生规划模式（TUI + Web 双端，会话持久化）
-- [ ] Mermaid → Unicode 图渲染（设置项已就位；cache 预热已实现：/settings → Cache warming）
+- [x] Mermaid → Unicode 图渲染（flowchart/sequence 紧凑渲染，其余回退源码；/settings → Mermaid diagrams 三档：off / final / streaming）
 
 ## 发布
 

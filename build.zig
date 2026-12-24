@@ -310,6 +310,13 @@ pub fn build(b: *std.Build) void {
     const test_sse_step = b.step("test:sse", "Run the SSE transport + retry-after tests");
     test_sse_step.dependOn(&b.addRunArtifact(sse_tests).step);
 
+    const mermaid_tests = b.addTest(.{
+        .name = "mermaid",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/ui/mermaid.zig"), .target = target, .link_libc = true }),
+    });
+    const test_mermaid_step = b.step("test:mermaid", "Run the mermaid rendering tests");
+    test_mermaid_step.dependOn(&b.addRunArtifact(mermaid_tests).step);
+
     // Web tools (P1): pure parts (SSRF guard, HTML-to-text, search providers'
     // result parsing) as a src/-rooted test module (codemode.zig's ../ imports
     // rule out a tools/-rooted zig test).
