@@ -3784,7 +3784,7 @@ pub const Rpc = struct {
             "quietStartup",           "doubleEscapeAction",     "treeFilterMode",       "httpIdleTimeoutMs",
             "fullscreenCopyOnSelect", "fullscreenExitOutput",   "fullscreenScrollbar",  "fullscreenWheelScrollLines",
             "tuiMode",                "defaultProjectTrust",    "cacheWarming",         "markdown",
-            "collapseChangelog",      "images",                 "showHardwareCursor",   "warnings",
+            "collapseChangelog",      "images",                 "warnings",
             "notices",                "transport",
         };
         const project_keys = [_][]const u8{

@@ -320,7 +320,6 @@ pub const TUI = struct {
         auto_resize_images,
         block_images,
         skill_commands,
-        show_hardware_cursor,
         editor_padding,
         output_padding,
         autocomplete_max,
@@ -4273,7 +4272,6 @@ pub const TUI = struct {
             .auto_resize_images => if (cfg) |c| (if (c.auto_resize_images) "true" else "false") else "true",
             .block_images => if (cfg) |c| (if (c.block_images) "true" else "false") else "false",
             .skill_commands => if (cfg) |c| (if (c.skill_commands) "true" else "false") else "true",
-            .show_hardware_cursor => if (cfg) |c| (if (c.show_hardware_cursor) "true" else "false") else "false",
             .editor_padding => if (cfg) |c| std.fmt.bufPrint(buf, "{d}", .{c.editor_padding_x}) catch "0" else "0",
             .output_padding => if (cfg) |c| std.fmt.bufPrint(buf, "{d}", .{c.output_pad}) catch "1" else "1",
             .autocomplete_max => if (cfg) |c| std.fmt.bufPrint(buf, "{d}", .{c.autocomplete_max_visible}) catch "5" else "5",
@@ -4419,7 +4417,6 @@ pub const TUI = struct {
                 // Re-register (or drop) the /skill:name commands now.
                 self.refreshSlashExtras();
             },
-            .show_hardware_cursor => cfg.show_hardware_cursor = std.mem.eql(u8, next, "true"),
             .editor_padding => cfg.editor_padding_x = std.fmt.parseInt(u8, next, 10) catch 0,
             .output_padding => cfg.output_pad = std.fmt.parseInt(u8, next, 10) catch 1,
             .autocomplete_max => cfg.autocomplete_max_visible = std.fmt.parseInt(u8, next, 10) catch 5,

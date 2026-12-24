@@ -459,9 +459,6 @@ pub const Config = struct {
     /// "images.blockImages" (pi default false): strip image blocks before
     /// they reach the provider (attachments + read results still render).
     block_images: bool = false,
-    /// "showHardwareCursor" (pi default false): move the real terminal
-    /// cursor instead of drawing an inverse-video cursor.
-    show_hardware_cursor: bool = false,
     /// "warnings.anthropicExtraUsage" (pi default true).
     warn_anthropic_extra_usage: bool = true,
     /// "notices.*" (pi default all false).
@@ -874,9 +871,6 @@ pub const Config = struct {
                     if (v == .bool) self.block_images = v.bool;
                 }
             }
-        }
-        if (root.get("showHardwareCursor")) |v| {
-            if (v == .bool) self.show_hardware_cursor = v.bool;
         }
         if (root.get("warnings")) |wv| {
             if (wv == .object) {
@@ -1496,7 +1490,6 @@ pub const Config = struct {
             if (self.block_images) try imgs.put(arena, "blockImages", .{ .bool = true });
             try root.object.put(arena, "images", .{ .object = imgs });
         }
-        if (self.show_hardware_cursor) try root.object.put(arena, "showHardwareCursor", .{ .bool = true });
         if (!self.warn_anthropic_extra_usage) {
             var w = std.json.ObjectMap.empty;
             try w.put(arena, "anthropicExtraUsage", .{ .bool = false });
