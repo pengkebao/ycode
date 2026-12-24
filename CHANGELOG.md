@@ -3,6 +3,20 @@
 所有显著变更都会记录在本文件。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.5.7] - 2026-12-24
+
+### 修复
+
+- **memory 凭据检测误杀中文长句**：两条根因——① `looksLikeSecret` 的关键词规则扫**全文**而非关键词之后；② 值段按**字节**累计，CJK 每字 3 字节且中文无空格 → 6 个汉字（18 字节）即越过阈值。含 token 词 + 中文说明的句子（如「access_token 走查询参数…」）被整条拒写。改为：从关键词位置起只数可打印 ASCII（`0x21..0x7f`），CJK/全角标点断段，阈值 16 → 20。
+
+### 新增
+
+- **凭据豁免双入口**：memory 写入 token/key/password 形状文本默认拒写（防明文密钥进全局记忆后每轮注入所有会话）。豁免：① 单次 `[allow-secret] ` 前缀（剥标记、**原样落盘不打码**）；② 全局开关 `"memory": {"allowSecret": true}`——TUI `/settings` 第 37 项「Memory credentials」（Enter 循环、即时生效）+ Web 设置页常规 section「凭据豁免」开关。`set_setting`/`get_settings` 全链路支持，`persistSettings` 合并写 memory 对象。
+
+### 测试
+
+- memory 单测 10 → 11；RPC 链路（默认拒 → 开 → 写成功 → 关 → 拒）、Playwright（toggle 落盘 + 热生效）、TUI PTY（37 项计数 + 搜索 + 循环落盘）三端验证。
+
 ## [0.5.6] - 2026-12-24
 
 本版三件事：修掉 v0.5.5 的 edit 工具崩溃事故；模型识图能力（input:[text,image]）在 TUI/Web 全面体现；tool_search 支持中文查询。另含 Mermaid 图渲染与 Session share 设置项移除。

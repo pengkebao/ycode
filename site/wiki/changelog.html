@@ -40,6 +40,14 @@
 <p class="lede">每个版本的变更摘要。完整提交历史见 <a href="https://github.com/pengkebao/ycode/commits/main">GitHub</a>；本页由仓库根的 CHANGELOG.md 自动生成。</p>
 <p>所有显著变更都会记录在本文件。格式基于 <a href="https://keepachangelog.com/zh-CN/1.1.0/">Keep a Changelog</a>，</p>
 <p>版本号遵循 <a href="https://semver.org/lang/zh-CN/">语义化版本</a>。</p>
+<h2 id="0.5.7">[0.5.7] - 2026-12-24</h2>
+<p>memory 凭据防误存修复 + 凭据豁免开关（<code>memory.allowSecret</code>）。</p>
+<ul>
+<li><b>修复</b>：memory 写入的凭据检测误杀中文长句——关键词规则扫全文而非关键词之后、值段按字节累计（CJK 每字 3 字节）导致 6 个汉字即触发；改为从关键词位置起只数可打印 ASCII、CJK/全角标点断段、阈值 16→20。含 token 词 + 中文说明的句子不再被拒。</li>
+<li><b>新增</b>：凭据豁免双入口——单次 <code>[allow-secret] </code> 前缀（原样落盘不打码）；全局开关 <code>memory.allowSecret</code>（TUI /settings 第 37 项 + Web 设置页「凭据豁免」，改完热生效）。</li>
+<li><b>测试</b>：memory 单测 10→11；RPC 链路 / Playwright / TUI PTY 三端验证。</li>
+</ul>
+
 <h2 id="0.5.6">[0.5.6] - 2026-12-24</h2>
 <p>修掉 v0.5.5 的 edit 工具崩溃事故 + 模型识图能力全面体现 + tool_search 中文查询支持。另含 Mermaid 图渲染。</p>
 <ul>

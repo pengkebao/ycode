@@ -63,7 +63,7 @@
   <span class="kw">"compaction"</span>: { <span class="kw">"enabled"</span>: true, <span class="kw">"reserveTokens"</span>: 16384, <span class="kw">"keepRecentTokens"</span>: 20000 },
   <span class="kw">"retry"</span>: { <span class="kw">"enabled"</span>: true, <span class="kw">"max_retries"</span>: 3, <span class="kw">"base_delay_ms"</span>: 2000 },
   <span class="kw">"webSearch"</span>: { <span class="kw">"provider"</span>: "auto", <span class="kw">"tavilyKey"</span>: "..." },
-  <span class="kw">"memory"</span>: { <span class="kw">"useProject"</span>: true }    <span class="cm">// 启用项目级记忆库</span>
+  <span class="kw">"memory"</span>: { <span class="kw">"useProject"</span>: true, <span class="kw">"allowSecret"</span>: false }    <span class="cm">// 记忆库 + 凭据豁免</span>
 }</code></pre>
 <p>常用键速查：</p>
 <table>
@@ -76,8 +76,22 @@
 <tr><td><code>steeringMode</code> / <code>followUpMode</code></td><td>运行中排队消息的处理方式（one-at-a-time / all）</td></tr>
 <tr><td><code>defaultProjectTrust</code></td><td>新项目默认信任行为：ask（默认）/ always / never</td></tr>
 <tr><td><code>contextFiles</code></td><td>是否注入 AGENTS.md / CLAUDE.md（默认 true）</td></tr>
+<tr><td><code>memory</code></td><td>记忆库开关：<code>enabled</code>（总开关）/ <code>useGlobal</code>（~/.ycode/memory/）/ <code>useProject</code>（&lt;项目&gt;/.ycode/memory/）任意组合；<code>allowSecret</code> 见下</td></tr>
 <tr><td><code>hideThinkingBlock</code></td><td>隐藏思考块</td></tr>
 </table>
+
+<h2>记忆与凭据豁免（memory.allowSecret）</h2>
+<p><code>memory</code> 工具的写入有一条防误存规则：<strong>token/key/password 形状的文本默认拒写</strong>——
+避免明文密钥进了全局记忆后，被注入之后<strong>每一个</strong>会话的提示词。两个豁免入口：</p>
+<ul>
+<li><strong>单次豁免</strong>：写入文本加前缀 <code>[allow-secret] </code>（如 memory 工具传
+<code>[allow-secret] gitee_token=xxx</code>），只对这一条生效，前缀会被剥掉、内容原样落盘。</li>
+<li><strong>全局开关</strong>：<code>"memory": {"allowSecret": true}</code>——开启后凭据形状文本直接放行，
+不再需要前缀。TUI 在 <code>/settings</code> 第 37 项「Memory credentials」（Enter 循环），
+Web 设置页在「常规」section 的「凭据豁免」开关，改完即热生效。</li>
+</ul>
+<p>豁免的条目<strong>原样落盘、不打码</strong>——memory 是明文 markdown（<code>~/.ycode/memory/MEMORY.md</code>），
+本来就装得下密钥；但注意它会随记忆注入每轮提示词，开全局开关前想清楚。</p>
 
 <h2>models.json — 自定义 provider</h2>
 <pre><code>{
