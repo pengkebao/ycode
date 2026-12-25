@@ -40,6 +40,13 @@
 <p class="lede">每个版本的变更摘要。完整提交历史见 <a href="https://github.com/pengkebao/ycode/commits/main">GitHub</a>；本页由仓库根的 CHANGELOG.md 自动生成。</p>
 <p>所有显著变更都会记录在本文件。格式基于 <a href="https://keepachangelog.com/zh-CN/1.1.0/">Keep a Changelog</a>，</p>
 <p>版本号遵循 <a href="https://semver.org/lang/zh-CN/">语义化版本</a>。</p>
+<h2 id="Unreleased">[Unreleased]</h2>
+<h3>修复</h3>
+<ul>
+<li><strong>GUI「token 只能用一次」</strong>：两个叠加的 bug。① 访问 <code>?token=…</code> 成功后关掉页面，再访问<strong>同一个 URL</strong> 报 <code>net::ERR_INVALID_RESPONSE 404</code>——路由匹配用了含 query 的完整 target（<code>/?token=…</code> ≠ <code>/</code>），9 处路由全 miss；之前没暴露是因为无 cookie 时 auth 先拦下走 303 handoff，从没到路由，有 cookie 时 auth 放行就直接 404。现在 dispatch 剥掉 query 再匹配。② 无 cookie 裸访问干净 URL 时返回裸 <code>{"error":"unauthorized"}</code> JSON，用户不知道去哪拿 token——现在顶层导航返回 HTML 引导页（token 在服务端永不过期，cookie 是 session 级、随浏览器会话销毁；打开终端 banner 里带 <code>?token=</code> 的地址即可重设 cookie），API 路径保持 JSON。</li>
+<li><strong><code>test_rpc_gui_sequence</code> 从 ~7 分钟提速到 ~37 秒</strong>：fixture 模型从 <code>localhost:8080</code> 改指 <code>127.0.0.1:1</code>（立即 ECONNREFUSED）；会真发模型请求的测试里压小 connect 预算 / provider 重试 / agent 层重试——<code>global_single_threaded</code> 的 <code>async_limit = .nothing</code> 让 connect_guard 的 request/poll 赛跑退化成串行（poll 的 30s sleep 挡住 await），默认配置下每个 prompt 测试白等 30 秒+重试退避。顺带修 <code>headerCwd</code> 64KB 缓冲成功路径泄漏（SafeAllocator 抓到）。</li>
+</ul>
+<h2 id="0.5.9">[0.5.9] - 2026-12-25</h2>
 <h2 id="0.5.9">[0.5.9] - 2026-12-25</h2>
 <p>两个 v0.5.8 回归修复（都是用户可感知的 TUI 体验问题）。</p>
 <h3>修复</h3>
