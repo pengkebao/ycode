@@ -40,21 +40,66 @@
 <p class="lede">每个版本的变更摘要。完整提交历史见 <a href="https://github.com/pengkebao/ycode/commits/main">GitHub</a>；本页由仓库根的 CHANGELOG.md 自动生成。</p>
 <p>所有显著变更都会记录在本文件。格式基于 <a href="https://keepachangelog.com/zh-CN/1.1.0/">Keep a Changelog</a>，</p>
 <p>版本号遵循 <a href="https://semver.org/lang/zh-CN/">语义化版本</a>。</p>
-<h2 id="0.5.7">[0.5.7] - 2026-12-24</h2>
-<p>memory 凭据防误存修复 + 凭据豁免开关（<code>memory.allowSecret</code>）。</p>
+<h2 id="0.5.8">[0.5.8] - 2026-12-25</h2>
+<h3>新增</h3>
 <ul>
-<li><b>修复</b>：memory 写入的凭据检测误杀中文长句——关键词规则扫全文而非关键词之后、值段按字节累计（CJK 每字 3 字节）导致 6 个汉字即触发；改为从关键词位置起只数可打印 ASCII、CJK/全角标点断段、阈值 16→20。含 token 词 + 中文说明的句子不再被拒。</li>
-<li><b>新增</b>：凭据豁免双入口——单次 <code>[allow-secret] </code> 前缀（原样落盘不打码）；全局开关 <code>memory.allowSecret</code>（TUI /settings 第 37 项 + Web 设置页「凭据豁免」，改完热生效）。</li>
-<li><b>测试</b>：memory 单测 10→11；RPC 链路 / Playwright / TUI PTY 三端验证。</li>
+<li><strong>TUI <code>/settings</code> → Tools 子菜单</strong>：35 项设置新增「Tools」行（Enter 进子菜单），每个内置工具一行 on/off 开关（默认集 9 个在前、tool_search 等集外内置在后；MCP / commandTools 不受此管）。拨动即三步生效：<code>registry.setActive</code>（三道闸门：toolSchemasJson / system prompt <code>&lt;tools&gt;</code> 段 / execTool）→ <code>patchModelSection</code> 同步提示词 → diff 成 <code>+name</code>/<code>-name</code> 修饰符写回 settings.json <code>defaultTools</code> 并持久化。<strong>diff 基准恒为内置默认集</strong>（与 Web 设置页 <code>saveToolSwitches</code> / rpc <code>builtinDefaultTools</code> 语义完全一致），拨一个工具不丢另一个的修饰符；TUI ↔ Web ↔ settings.json 三方真同步。<code>config.persistSettings</code> 补 <code>defaultTools</code> 数组/null 写入（此前 TUI 路径的持久化缺口）；<code>freeDefaultTools</code> 改 pub 供 TUI 覆盖前释放旧值。PTY 实证：toggle read off → <code>defaultTools: ["-read", "+tool_search"]</code>，toggle 回 on → <code>["+tool_search"]</code>。test_rpc 200/200、test_ui 532/532、test:tool-switch / test:prompt 全过。</li>
 </ul>
-
-<h2 id="0.5.6">[0.5.6] - 2026-12-24</h2>
-<p>修掉 v0.5.5 的 edit 工具崩溃事故 + 模型识图能力全面体现 + tool_search 中文查询支持。另含 Mermaid 图渲染。</p>
+<h3>修复（Windows 成批）</h3>
 <ul>
-<li><b>修复</b>：edit 工具双重释放崩溃（oldText==newText 或空 oldText 时 TUI 崩溃，errdefer 与手动清理重复释放）；tool_search 中文查询 0 token（非 ASCII 字母保留 + CJK 单字/二字分词 + 查询侧补归一化）；Linux test 模块 link_libc。</li>
-<li><b>新增</b>：模型识图能力三处体现（Web 设置页「识图」checkbox、模型下拉 txt·无识图 标记、TUI 识图能力标签与搜索过滤）；Mermaid → Unicode 图渲染（flowchart/sequence 紧凑渲染，设置页三档切换）。</li>
-<li><b>移除</b>：Session share destination 设置项（/share 从未实现）。</li>
-<li><b>测试</b>：tool_search_cjk / edit_nochange / mermaid e2e；识图 Playwright 验证。</li>
+<li><strong>Windows 粘贴 CRLF 毒杀（单行粘贴完全无效）</strong>：PowerShell <code>Get-Clipboard</code> 输出带尾部 <code>\r\n</code>，<code>readClipboardText</code> 只 trim 判空却返回原文，<code>editor.insertBytes</code> 见 <code>\r</code> 整体静默拒绝 → 粘贴路径等单行文本毫无反应。clipboard.zig 归一 CRLF→LF 并真正裁剪返回；<code>editor.pasteText</code> 再兜底剥离尾部 <code>\r\n</code>。</li>
+<li><strong>中文剪贴板 GBK 乱码</strong>：<code>Get-Clipboard</code> 按 ANSI 代码页（GBK）输出，中文文本粘进输入框变「锛…」乱码。读路强制 <code>[Console]::OutputEncoding=UTF8</code>（Windows/WSL 两处），写路 <code>Set-Clipboard</code> 前置 <code>InputEncoding=UTF8</code>（坏编码会污染剪贴板本身）；对非 UTF-8 字节再走 <code>shell.ansiToUtf8</code> 兜底。</li>
+<li><strong>粘贴图片堆崩溃（0xC0000374）</strong>：加 YCODE_PASTE_LOG 调试时误插了第二行 <code>defer alloc.free(img.bytes)</code>（双重释放）→ 粘贴图片必崩、进程直接退出。删除重复 free；另增 YCODE_PASTE_LOG/YCODE_KEY_TRACE 环境变量门控的粘贴/按键 trace（默认关闭）。真 conhost + Clipboard::SetImage 剪贴板放图 harness 验证存活 + 路径插入 + PNG 文件正常。</li>
+<li><strong>DA1 回复吞键（老 CMD 粘贴无响应的时序性根因）</strong>：conhost 把 DA1 回复（<code>ESC[?1;0c</code>）拆成逐字符 KEY_EVENT 注入输入队列，若用户按键（alt+v = ESC+v）撞在 DA 字节流中间，<code>seqLenAt</code> 把两串拼成假 CSI 整体吞掉。CSI 扫描遇第二个 ESC 时 resync（丢弃头部垃圾）+ 单元测试。</li>
+<li><strong>markdown 全文细下划线泄漏</strong>：H1 下划线用 C_RESET 收尾但 SGR 4 不被 C_RESET 清除 → 后续全文都带细下划线。markdown.zig 改用显式 C_UNDER/C_UNDER_OFF；五处 base 空串 appendSlice 守卫；<code>wrapStyled</code> 收尾关闭残留 SGR/OSC 8；<code>tui.paintRow</code> 每行 CLEAR_EOL 后补 <code>ESC[0m</code>。build.zig 新增 <code>test:markdown</code> 步骤（此前只能手跑）。</li>
+<li><strong>Windows Terminal 多行粘贴逐行提交</strong>：WT 1.25 在 ConPTY 控制台会话里粘贴<strong>不包括号</strong>（实测 <code>ESC[200~ present: False</code>，每个粘贴行尾是一个裸 <code>\r</code> KEY_EVENT），ycode 发的 <code>?2004h</code> 形同虚设，到达输入层就是「文本…Enter 文本…Enter」→ 第一行直接被发出。输入层加粘贴聚合兜底（<code>KeyReader.nextKey</code> + watcher 两处）：裸 <code>\r</code> 到达时，若缓冲里已有后续字节直接判定粘贴（ConPTY 一次性交付的常态——dev.2 栽在这里：全在缓冲里却去等新数据、探测超时误判 Enter）；否则开 50ms 静默窗口探测，静默才是真 Enter。判定粘贴后 <code>\r</code> 全部改写 <code>\n</code> 收进 paste 收集器，静默后整块多行插入编辑器。单测 + 真 conhost 冒烟 + WT 真机验证通过。</li>
+<li><strong>Windows 会话存活时 --update 必败 DestBusy</strong>：move-aside 用 <code>Dir.rename</code>，其 Windows 实现打开源文件要 GENERIC_WRITE|DELETE，内核拒绝对已映射映像的 WRITE 共享打开 → 「close running ycode sessions and retry」永远出现。新 <code>renameAsideLiveImage</code>：NtCreateFile 以 DELETE-only 打开运行中 exe + NtSetInformationFile(FileRenameInformation, ReplaceIfExists) 按句柄改名（映像锁只锁 WRITE，不锁改名）；NT 相对路径不带 \\\\?\\\\ 前缀。3 会话存活真机验证全路径成功。</li>
+</ul>
+<h3>变更</h3>
+<ul>
+<li><strong>Windows 粘贴键位</strong>：Windows 上 <code>paste_clipboard</code> 同时绑定 <strong>ctrl+v 与 alt+v</strong>（<code>keybindings.zig</code> 默认表）。实测 Windows Terminal 默认把 ctrl+v 绑定为自身粘贴动作（<code>Terminal.PasteFromClipboard</code>）：图片剪贴板时 WT 不转发任何字节，ycode 收不到 ctrl+v（<code>0x16</code>）；alt+v 不受拦截、始终直达。已验证：经 ConPTY 注入 <code>0x16</code> ycode 粘贴正常（图片→临时路径 / 文本直插均工作），<code>INJ1</code> 文本注入输入框可见。README / wiki 键位表已标注 Windows 下推荐 alt+v。</li>
+</ul>
+<h3>测试</h3>
+<ul>
+<li>真 conhost 注入验证 harness（CREATE_NEW_CONSOLE + AttachConsole + WriteConsoleInputW 注入合成 INPUT_RECORD + ReadConsoleOutputCharacterW 读屏 diff）、selfupdate Windows e2e、ConPTY 自动化脚本；<code>test:markdown</code> 进 build 步骤。test_rpc 200/200、test_ui 532/532、test:tool-switch 172/172。</li>
+</ul>
+<h2 id="0.5.7">[0.5.7] - 2026-12-24</h2>
+<h3>修复</h3>
+<ul>
+<li><strong>memory 凭据检测误杀中文长句</strong>：两条根因——① <code>looksLikeSecret</code> 的关键词规则扫<strong>全文</strong>而非关键词之后；② 值段按<strong>字节</strong>累计，CJK 每字 3 字节且中文无空格 → 6 个汉字（18 字节）即越过阈值。含 token 词 + 中文说明的句子（如「access_token 走查询参数…」）被整条拒写。改为：从关键词位置起只数可打印 ASCII（<code>0x21..0x7f</code>），CJK/全角标点断段，阈值 16 → 20。</li>
+</ul>
+<h3>新增</h3>
+<ul>
+<li><strong>凭据豁免双入口</strong>：memory 写入 token/key/password 形状文本默认拒写（防明文密钥进全局记忆后每轮注入所有会话）。豁免：① 单次 <code>[allow-secret] </code> 前缀（剥标记、<strong>原样落盘不打码</strong>）；② 全局开关 <code>"memory": {"allowSecret": true}</code>——TUI <code>/settings</code> 第 37 项「Memory credentials」（Enter 循环、即时生效）+ Web 设置页常规 section「凭据豁免」开关。<code>set_setting</code>/<code>get_settings</code> 全链路支持，<code>persistSettings</code> 合并写 memory 对象。</li>
+</ul>
+<h3>测试</h3>
+<ul>
+<li>memory 单测 10 → 11；RPC 链路（默认拒 → 开 → 写成功 → 关 → 拒）、Playwright（toggle 落盘 + 热生效）、TUI PTY（37 项计数 + 搜索 + 循环落盘）三端验证。</li>
+</ul>
+<h2 id="0.5.6">[0.5.6] - 2026-12-24</h2>
+<p>本版三件事：修掉 v0.5.5 的 edit 工具崩溃事故；模型识图能力（input:[text,image]）在 TUI/Web 全面体现；tool_search 支持中文查询。另含 Mermaid 图渲染与 Session share 设置项移除。</p>
+<h3>修复</h3>
+<ul>
+<li><strong>edit 工具双重释放崩溃（v0.5.5 线上事故）</strong>：<code>applyEditsDetailed</code> 在 3 处「手动清理 + <code>return error</code>」——Zig 的 <code>return error</code> 会执行所有 <code>errdefer</code>，同一内存被 free 两次（<code>malloc: pointer being freed was not allocated</code>，TUI 直接崩溃）。触发条件：某次 edit 的 <code>oldText</code> 与 <code>newText</code> 相同（NoChange 路径）或 <code>oldText</code> 为空。修法：每个资源只保留一个释放点，全部交给 <code>errdefer</code>；回归测试改用 <code>std.testing.allocator</code>（旧测试全用 ArenaAllocator，free 是空操作，永远测不出来），并把修复前的函数体拼回去反向验证会 <code>panic: double free</code>。</li>
+<li><strong>tool_search 中文查询完全失效</strong>：<code>normalizeText</code> 只保留 ASCII 字母数字，中文查询（如「截图」）分词后为 0 个 token，BM25 ranker 直接返回空——中文用户永远无法通过名称或中文描述发现 deferred/codemode MCP 工具。修复：非 ASCII 字母保留为完整 UTF-8 序列（全角标点仍作分隔符）；CJK 词段按「单字 + 相邻二字组合」分词（无词典近似 Intl.Segmenter，召回优先）；查询侧补过归一化（顺带修复 camelCase 查询不拆词的既有 bug）。</li>
+<li><strong>Linux 构建</strong>：全部 test 模块显式 <code>link_libc</code>（"dependency on libc must be explicitly specified"）。</li>
+</ul>
+<h3>新增</h3>
+<ul>
+<li><strong>模型识图能力（<code>input:["text","image"]</code>）三处体现</strong>：Web 设置页模型行新增「识图」checkbox 列（取消勾选保存后 <code>models.json</code> 的 <code>input</code> 落盘为 <code>["text"]</code>）；<code>availableModels</code> 响应带 <code>supportsImages</code> 字段，模型下拉显示 <code>txt · 无识图</code> 标记 + title 提示；TUI 模型行显示 <code>识图 262K</code> 能力标签，text-only 模型加 <code>[text]</code> 标记，模型搜索支持按 image/text 过滤。</li>
+<li><strong>Mermaid → Unicode 图渲染</strong>：新模块 <code>src/ui/mermaid.zig</code>，flowchart/sequence 图紧凑渲染为终端字符图，其余类型回退源码显示；<code>MermaidMode</code> 设置项 off/final/streaming 三档；TUI 设置页可切换；<code>test:mermaid</code> 10 项 + PTY e2e 3/3。</li>
+<li><strong>发布流程</strong>：CI 移除（免费 runner 15 分钟硬墙 + linux libc 差异，发布本就全走本地 <code>tools/release.sh</code>）。</li>
+</ul>
+<h3>移除</h3>
+<ul>
+<li><strong>Session share destination 设置项</strong>：<code>/share</code> 从未实现，国内网络用不上——config/TUI/RPC 整链路删除，设置页保持 36 项。</li>
+</ul>
+<h3>测试</h3>
+<ul>
+<li><code>tools/tool_search_cjk_e2e.py</code>：PTY + mock MCP（中文描述的 deferred 工具）+ 中文查询 e2e；反向验证旧代码 FAIL。</li>
+<li><code>tools/edit_nochange_e2e.py</code>：真实 TUI + mock 模型复现 v0.5.5 崩溃路径。</li>
+<li><code>tools/mermaid_e2e.py</code>：PTY e2e 3/3。</li>
+<li>识图能力 Playwright 无头浏览器验证（下拉 title、设置页 checkbox、保存落盘）。</li>
 </ul>
 <h2 id="0.5.5">[0.5.5] - 2026-12-23</h2>
 <p>本版三件事：Windows 字符编码与路径的成批修复（终端乱码）；subagent 并行调用的坏 JSON 修复；侧栏项目行交互收尾。</p>

@@ -4,21 +4,35 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
-## [Unreleased]
+## [0.5.8] - 2026-12-25
 
 ### 新增
 
 - **TUI `/settings` → Tools 子菜单**：35 项设置新增「Tools」行（Enter 进子菜单），每个内置工具一行 on/off 开关（默认集 9 个在前、tool_search 等集外内置在后；MCP / commandTools 不受此管）。拨动即三步生效：`registry.setActive`（三道闸门：toolSchemasJson / system prompt `<tools>` 段 / execTool）→ `patchModelSection` 同步提示词 → diff 成 `+name`/`-name` 修饰符写回 settings.json `defaultTools` 并持久化。**diff 基准恒为内置默认集**（与 Web 设置页 `saveToolSwitches` / rpc `builtinDefaultTools` 语义完全一致），拨一个工具不丢另一个的修饰符；TUI ↔ Web ↔ settings.json 三方真同步。`config.persistSettings` 补 `defaultTools` 数组/null 写入（此前 TUI 路径的持久化缺口）；`freeDefaultTools` 改 pub 供 TUI 覆盖前释放旧值。PTY 实证：toggle read off → `defaultTools: ["-read", "+tool_search"]`，toggle 回 on → `["+tool_search"]`。test_rpc 200/200、test_ui 532/532、test:tool-switch / test:prompt 全过。
 
-### 修复
+### 修复（Windows 成批）
+
+- **Windows 粘贴 CRLF 毒杀（单行粘贴完全无效）**：PowerShell `Get-Clipboard` 输出带尾部 `\r\n`，`readClipboardText` 只 trim 判空却返回原文，`editor.insertBytes` 见 `\r` 整体静默拒绝 → 粘贴路径等单行文本毫无反应。clipboard.zig 归一 CRLF→LF 并真正裁剪返回；`editor.pasteText` 再兜底剥离尾部 `\r\n`。
+
+- **中文剪贴板 GBK 乱码**：`Get-Clipboard` 按 ANSI 代码页（GBK）输出，中文文本粘进输入框变「锛…」乱码。读路强制 `[Console]::OutputEncoding=UTF8`（Windows/WSL 两处），写路 `Set-Clipboard` 前置 `InputEncoding=UTF8`（坏编码会污染剪贴板本身）；对非 UTF-8 字节再走 `shell.ansiToUtf8` 兜底。
+
+- **粘贴图片堆崩溃（0xC0000374）**：加 YCODE_PASTE_LOG 调试时误插了第二行 `defer alloc.free(img.bytes)`（双重释放）→ 粘贴图片必崩、进程直接退出。删除重复 free；另增 YCODE_PASTE_LOG/YCODE_KEY_TRACE 环境变量门控的粘贴/按键 trace（默认关闭）。真 conhost + Clipboard::SetImage 剪贴板放图 harness 验证存活 + 路径插入 + PNG 文件正常。
+
+- **DA1 回复吞键（老 CMD 粘贴无响应的时序性根因）**：conhost 把 DA1 回复（`ESC[?1;0c`）拆成逐字符 KEY_EVENT 注入输入队列，若用户按键（alt+v = ESC+v）撞在 DA 字节流中间，`seqLenAt` 把两串拼成假 CSI 整体吞掉。CSI 扫描遇第二个 ESC 时 resync（丢弃头部垃圾）+ 单元测试。
+
+- **markdown 全文细下划线泄漏**：H1 下划线用 C_RESET 收尾但 SGR 4 不被 C_RESET 清除 → 后续全文都带细下划线。markdown.zig 改用显式 C_UNDER/C_UNDER_OFF；五处 base 空串 appendSlice 守卫；`wrapStyled` 收尾关闭残留 SGR/OSC 8；`tui.paintRow` 每行 CLEAR_EOL 后补 `ESC[0m`。build.zig 新增 `test:markdown` 步骤（此前只能手跑）。
 
 - **Windows Terminal 多行粘贴逐行提交**：WT 1.25 在 ConPTY 控制台会话里粘贴**不包括号**（实测 `ESC[200~ present: False`，每个粘贴行尾是一个裸 `\r` KEY_EVENT），ycode 发的 `?2004h` 形同虚设，到达输入层就是「文本…Enter 文本…Enter」→ 第一行直接被发出。输入层加粘贴聚合兜底（`KeyReader.nextKey` + watcher 两处）：裸 `\r` 到达时，若缓冲里已有后续字节直接判定粘贴（ConPTY 一次性交付的常态——dev.2 栽在这里：全在缓冲里却去等新数据、探测超时误判 Enter）；否则开 50ms 静默窗口探测，静默才是真 Enter。判定粘贴后 `\r` 全部改写 `\n` 收进 paste 收集器，静默后整块多行插入编辑器。单测 + 真 conhost 冒烟 + WT 真机验证通过。
 
-- **Windows 会话存活时 --update 必败 DestBusy**：move-aside 用 \Dir.rename\，其 Windows 实现打开源文件要 GENERIC_WRITE|DELETE，内核拒绝对已映射映像的 WRITE 共享打开 → 「close running ycode sessions and retry」永远出现。新 enameAsideLiveImage\：NtCreateFile 以 DELETE-only 打开运行中 exe + NtSetInformationFile(FileRenameInformation, ReplaceIfExists) 按句柄改名（映像锁只锁 WRITE，不锁改名）；NT 相对路径不带 \\\\?\\\\ 前缀。3 会话存活真机验证全路径成功。
+- **Windows 会话存活时 --update 必败 DestBusy**：move-aside 用 `Dir.rename`，其 Windows 实现打开源文件要 GENERIC_WRITE|DELETE，内核拒绝对已映射映像的 WRITE 共享打开 → 「close running ycode sessions and retry」永远出现。新 `renameAsideLiveImage`：NtCreateFile 以 DELETE-only 打开运行中 exe + NtSetInformationFile(FileRenameInformation, ReplaceIfExists) 按句柄改名（映像锁只锁 WRITE，不锁改名）；NT 相对路径不带 \\\\?\\\\ 前缀。3 会话存活真机验证全路径成功。
 
 ### 变更
 
 - **Windows 粘贴键位**：Windows 上 `paste_clipboard` 同时绑定 **ctrl+v 与 alt+v**（`keybindings.zig` 默认表）。实测 Windows Terminal 默认把 ctrl+v 绑定为自身粘贴动作（`Terminal.PasteFromClipboard`）：图片剪贴板时 WT 不转发任何字节，ycode 收不到 ctrl+v（`0x16`）；alt+v 不受拦截、始终直达。已验证：经 ConPTY 注入 `0x16` ycode 粘贴正常（图片→临时路径 / 文本直插均工作），`INJ1` 文本注入输入框可见。README / wiki 键位表已标注 Windows 下推荐 alt+v。
+
+### 测试
+
+- 真 conhost 注入验证 harness（CREATE_NEW_CONSOLE + AttachConsole + WriteConsoleInputW 注入合成 INPUT_RECORD + ReadConsoleOutputCharacterW 读屏 diff）、selfupdate Windows e2e、ConPTY 自动化脚本；`test:markdown` 进 build 步骤。test_rpc 200/200、test_ui 532/532、test:tool-switch 172/172。
 
 ## [0.5.7] - 2026-12-24
 

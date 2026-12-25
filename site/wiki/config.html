@@ -63,7 +63,7 @@
   <span class="kw">"compaction"</span>: { <span class="kw">"enabled"</span>: true, <span class="kw">"reserveTokens"</span>: 16384, <span class="kw">"keepRecentTokens"</span>: 20000 },
   <span class="kw">"retry"</span>: { <span class="kw">"enabled"</span>: true, <span class="kw">"max_retries"</span>: 3, <span class="kw">"base_delay_ms"</span>: 2000 },
   <span class="kw">"webSearch"</span>: { <span class="kw">"provider"</span>: "auto", <span class="kw">"tavilyKey"</span>: "..." },
-  <span class="kw">"memory"</span>: { <span class="kw">"useProject"</span>: true, <span class="kw">"allowSecret"</span>: false }    <span class="cm">// 记忆库 + 凭据豁免</span>
+  <span class="kw">"memory"</span>: { <span class="kw">"useProject"</span>: true }    <span class="cm">// 启用项目级记忆库</span>
 }</code></pre>
 <p>常用键速查：</p>
 <table>
@@ -76,8 +76,8 @@
 <tr><td><code>steeringMode</code> / <code>followUpMode</code></td><td>运行中排队消息的处理方式（one-at-a-time / all）</td></tr>
 <tr><td><code>defaultProjectTrust</code></td><td>新项目默认信任行为：ask（默认）/ always / never</td></tr>
 <tr><td><code>contextFiles</code></td><td>是否注入 AGENTS.md / CLAUDE.md（默认 true）</td></tr>
-<tr><td><code>memory</code></td><td>记忆库开关：<code>enabled</code>（总开关）/ <code>useGlobal</code>（~/.ycode/memory/）/ <code>useProject</code>（&lt;项目&gt;/.ycode/memory/）任意组合；<code>allowSecret</code> 见下</td></tr>
 <tr><td><code>hideThinkingBlock</code></td><td>隐藏思考块</td></tr>
+<tr><td><code>memory</code></td><td>记忆库开关：<code>enabled</code>（总开关）/ <code>useGlobal</code>（~/.ycode/memory/）/ <code>useProject</code>（&lt;项目&gt;/.ycode/memory/）任意组合；<code>allowSecret</code> 见下</td></tr>
 </table>
 
 <h2>记忆与凭据豁免（memory.allowSecret）</h2>

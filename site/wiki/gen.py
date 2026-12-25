@@ -185,7 +185,7 @@ PAGES["commands.html"] = page(
 <h3>界面与信息</h3>
 <table>
 <tr><th>命令</th><th>说明</th></tr>
-<tr><td><code>/settings</code></td><td>35 项设置菜单（外观 / 模型 / 上下文 / 图片 / 行为），每项即时生效并持久化</td></tr>
+<tr><td><code>/settings</code></td><td>35 项设置菜单（外观 / 模型 / 上下文 / 图片 / 行为 / 工具 / 记忆），每项即时生效并持久化</td></tr>
 <tr><td><code>/project-settings</code></td><td>打开项目级 <code>&lt;cwd&gt;/.ycode/settings.json</code></td></tr>
 <tr><td><code>/themes</code></td><td>选主题（内置 dark/light + 自定义）</td></tr>
 <tr><td><code>/hotkeys</code></td><td>全部快捷键</td></tr>
@@ -199,11 +199,12 @@ PAGES["commands.html"] = page(
 <h3>/settings 里的 35 项（按组）</h3>
 <ul>
   <li><strong>外观</strong>：Theme、TUI mode（regular/fullscreen 热切换）、Fullscreen scrollbar / copy-on-select / wheel scrolling / exit output、Editor padding、Output padding</li>
-  <li><strong>模型</strong>：Steering mode、Follow-up mode、每模型默认思考档位（子菜单）、HTTP idle timeout、Transport</li>
+  <li><strong>模型</strong>：Steering mode、Follow-up mode、每模型默认思考档位（子菜单）、HTTP idle timeout</li>
   <li><strong>上下文</strong>：Auto-compact、Quiet startup、Hide thinking</li>
   <li><strong>图片</strong>：Show images、Image width、Auto-resize、Block images</li>
-  <li><strong>行为</strong>：Double-escape action、Tree filter mode、Default project trust、Skill commands、Autocomplete max items、Clear on shrink、Terminal progress</li>
-  <li><strong>子菜单</strong>：Warnings（Anthropic 附加用量）、Notices（缓存未命中 / 预热 / 压缩成本）</li>
+  <li><strong>行为</strong>：Double-escape action、Tree filter mode、Default project trust、Skill commands、Autocomplete max items、Clear on shrink、Terminal progress、Web search、Permissions</li>
+  <li><strong>工具</strong>：Tools（子菜单，每个内置工具一行 on/off 开关；拨动即 diff 成 <code>+name</code>/<code>-name</code> 修饰符写回 settings.json <code>defaultTools</code> 并热生效，与 Web 设置页语义一致；MCP / commandTools 不受此管）</li>
+  <li><strong>记忆</strong>：Memory credentials（凭据豁免开关——开启后 memory 可直接存 token/密钥，默认拒绝需 <code>[allow-secret]</code> 前缀）</li>
 </ul>
 
 <h2>快捷键</h2>
@@ -283,7 +284,21 @@ PAGES["config.html"] = page(
 <tr><td><code>defaultProjectTrust</code></td><td>新项目默认信任行为：ask（默认）/ always / never</td></tr>
 <tr><td><code>contextFiles</code></td><td>是否注入 AGENTS.md / CLAUDE.md（默认 true）</td></tr>
 <tr><td><code>hideThinkingBlock</code></td><td>隐藏思考块</td></tr>
+<tr><td><code>memory</code></td><td>记忆库开关：<code>enabled</code>（总开关）/ <code>useGlobal</code>（~/.ycode/memory/）/ <code>useProject</code>（&lt;项目&gt;/.ycode/memory/）任意组合；<code>allowSecret</code> 见下</td></tr>
 </table>
+
+<h2>记忆与凭据豁免（memory.allowSecret）</h2>
+<p><code>memory</code> 工具的写入有一条防误存规则：<strong>token/key/password 形状的文本默认拒写</strong>——
+避免明文密钥进了全局记忆后，被注入之后<strong>每一个</strong>会话的提示词。两个豁免入口：</p>
+<ul>
+<li><strong>单次豁免</strong>：写入文本加前缀 <code>[allow-secret] </code>（如 memory 工具传
+<code>[allow-secret] gitee_token=xxx</code>），只对这一条生效，前缀会被剥掉、内容原样落盘。</li>
+<li><strong>全局开关</strong>：<code>"memory": {"allowSecret": true}</code>——开启后凭据形状文本直接放行，
+不再需要前缀。TUI 在 <code>/settings</code> 第 23 项「Memory credentials」（Enter 循环），
+Web 设置页在「常规」section 的「凭据豁免」开关，改完即热生效。</li>
+</ul>
+<p>豁免的条目<strong>原样落盘、不打码</strong>——memory 是明文 markdown（<code>~/.ycode/memory/MEMORY.md</code>），
+本来就装得下密钥；但注意它会随记忆注入每轮提示词，开全局开关前想清楚。</p>
 
 <h2>models.json — 自定义 provider</h2>
 <pre><code>{
