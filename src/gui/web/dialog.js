@@ -47,3 +47,58 @@ export function confirmDialog(opts) {
     ok.focus();
   });
 }
+// promptDialog(opts) resolves the entered string, or null when cancelled.
+// Same styled modal as confirmDialog, with an <input> between message and
+// actions (Enter confirms, Esc cancels — native <dialog> handles both).
+//   { title, message, value (initial), placeholder, okText, icon,
+//     select (select the initial value: rename wants the stem edited whole) }
+export function promptDialog(opts) {
+  const dlg = document.getElementById('confirm-dialog');
+  const icon = document.getElementById('confirm-icon');
+  const title = document.getElementById('confirm-title');
+  const body = document.getElementById('confirm-body');
+  const meta = document.getElementById('confirm-meta');
+  const ok = document.getElementById('confirm-ok');
+  const cancel = document.getElementById('confirm-cancel');
+  const actions = ok.parentElement;
+  dlg.classList.remove('danger');
+  icon.textContent = opts.icon || '✎';
+  title.textContent = opts.title || '输入';
+  body.innerHTML = opts.message || '';
+  ok.textContent = opts.okText || '确定';
+  ok.classList.remove('solid');
+  meta.hidden = true;
+  // The input: created per call, removed on close (the dialog element is
+  // shared with confirmDialog, which must not see it).
+  const input = document.createElement('input');
+  input.className = 'modal-input';
+  input.value = opts.value || '';
+  if (opts.placeholder) input.placeholder = opts.placeholder;
+  body.after(input);
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (val) => {
+      if (done) return;
+      done = true;
+      input.remove();
+      dlg.close();
+      resolve(val);
+    };
+    ok.onclick = () => finish(input.value.trim() || null);
+    cancel.onclick = () => finish(null);
+    dlg.oncancel = (e) => { e.preventDefault(); finish(null); };   // Esc
+    dlg.onclick = (e) => { if (e.target === dlg) finish(null); };  // backdrop
+    input.onkeydown = (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); finish(input.value.trim() || null); }
+    };
+    dlg.showModal();
+    input.focus();
+    if (opts.select !== false && opts.value) {
+      // Rename UX: select the stem (before the last dot) so typing replaces
+      // the name but the extension stays — the common edit.
+      const v = opts.value;
+      const dot = v.lastIndexOf('.');
+      input.setSelectionRange(0, dot > 0 ? dot : v.length);
+    }
+  });
+}

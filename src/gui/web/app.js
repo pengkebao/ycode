@@ -8,7 +8,7 @@
 import { initialState, reduce, appendUser, appendSystem, appendError } from './state.js';
 import { Renderer } from './render.js';
 import { initSettings, settingsOpen, settingsOnSessionChanged } from './settings.js';
-import { escapeHtml, confirmDialog } from './dialog.js';
+import { escapeHtml, confirmDialog, promptDialog } from './dialog.js';
 import { humanSize } from './render.js';
 
 const state = initialState();
@@ -1378,8 +1378,15 @@ r.onDownload = (path) => {
   a.remove();
 };
 r.onRename = async (path, isDir) => {
-  const newName = prompt(isDir ? '新的目录名' : '新的文件名', path.split('/').pop());
-  if (!newName || newName === path.split('/').pop()) return;
+  const oldName = path.split('/').pop();
+  const newName = await promptDialog({
+    title: isDir ? '重命名目录' : '重命名文件',
+    message: `将 <b>${escapeHtml(oldName)}</b> 改名为：`,
+    value: oldName,
+    placeholder: isDir ? '新的目录名' : '新的文件名',
+    okText: '改名',
+  });
+  if (!newName || newName === oldName) return;
   const dir = path.includes('/') ? path.slice(0, path.lastIndexOf('/') + 1) : '';
   const target = dir + newName;
   const r2 = await rpc('rename_file', { name: path, mode: target });

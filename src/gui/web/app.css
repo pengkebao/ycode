@@ -802,6 +802,13 @@ body.resizing iframe, body.resizing textarea { pointer-events: none; }
 .modal-body b { color: var(--ink); font-weight: 600; word-break: break-all; }
 .modal-meta { font-family: var(--mono); font-size: 11px; color: var(--ink-dim); padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg-side); }
 .modal-meta div + div { margin-top: 3px; }
+.modal-input {
+  width: 100%; box-sizing: border-box;
+  background: var(--bg-canvas); border: 1px solid var(--line);
+  border-radius: 6px; color: var(--ink); font-family: var(--mono); font-size: 13px;
+  padding: 8px 10px; margin-top: 2px;
+}
+.modal-input:focus { outline: none; border-color: var(--accent); }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
 .modal-actions .btn { min-width: 84px; justify-content: center; }
 .btn.danger.solid { background: var(--error); color: var(--on-accent); border-color: var(--error); font-weight: 600; }

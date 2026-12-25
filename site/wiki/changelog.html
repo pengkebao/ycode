@@ -43,6 +43,7 @@
 <h2 id="Unreleased">[Unreleased]</h2>
 <h3>修复</h3>
 <ul>
+<li><strong>改名弹窗换成美化的对话框</strong>：原来用原生 <code>prompt()</code>（系统样式，与 UI 割裂）。新增通用 <code>promptDialog</code>（复用确认弹窗的 modal 样式 + 输入框），预填原名并<strong>自动选中词干</strong>（「报告.txt」选中「报告」——直接打字替换名字、保留后缀）；Enter 确认 / Esc 或点遮罩取消。</li>
 <li><strong>移动端右栏（文件/变更）改成抽屉</strong>：窄屏（≤900px）原来只是把三栏 grid 压成单栏，右栏叠在对话<strong>下方</strong>占掉 250px 高度、transcript 只剩 400px。现在与左栏一致：固定覆盖抽屉（min(340px, 92vw) 全高、滑入滑出、右上角 ✕ 关闭），对话保持全屏高度；桌面行为不变（三栏并列、✕ 隐藏）。文件行加高触达、操作按钮加大。</li>
 </ul>
 <h3>新增</h3>
