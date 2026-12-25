@@ -87,7 +87,7 @@
 <li><strong>单次豁免</strong>：写入文本加前缀 <code>[allow-secret] </code>（如 memory 工具传
 <code>[allow-secret] gitee_token=xxx</code>），只对这一条生效，前缀会被剥掉、内容原样落盘。</li>
 <li><strong>全局开关</strong>：<code>"memory": {"allowSecret": true}</code>——开启后凭据形状文本直接放行，
-不再需要前缀。TUI 在 <code>/settings</code> 第 37 项「Memory credentials」（Enter 循环），
+不再需要前缀。TUI 在 <code>/settings</code> 第 23 项「Memory credentials」（Enter 循环），
 Web 设置页在「常规」section 的「凭据豁免」开关，改完即热生效。</li>
 </ul>
 <p>豁免的条目<strong>原样落盘、不打码</strong>——memory 是明文 markdown（<code>~/.ycode/memory/MEMORY.md</code>），

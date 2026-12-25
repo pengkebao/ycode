@@ -16,6 +16,7 @@ const ss = @import("../core/session_store.zig");
 const stream_guard = @import("../ai/stream_guard.zig");
 const shell = @import("../tools/shell.zig");
 const tools = @import("../tools/registry.zig");
+const tool_selection = @import("../tools/selection.zig");
 const command_tools = @import("../tools/command_tools.zig");
 const memory_tool = @import("../tools/memory_tool.zig");
 const memory_mod = @import("../core/memory.zig");
@@ -57,6 +58,11 @@ const terminal = @import("terminal.zig");
 const terminal_probe = @import("terminal_probe.zig");
 const keys_windows = if (builtin.os.tag == .windows) @import("keys_windows.zig") else struct {
     pub fn dbgClose() void {}
+    pub fn timedRead(buf: []u8, timeout_ms: u32) usize {
+        _ = buf;
+        _ = timeout_ms;
+        return 0;
+    }
 };
 const sanitize = @import("sanitize.zig");
 
@@ -347,6 +353,7 @@ pub const TUI = struct {
         fs_wheel_lines,
         web_search,
         permission_mode,
+        default_tools,
         theme,
     };
     const SettingDef = struct {
@@ -373,6 +380,7 @@ pub const TUI = struct {
         .{ .kind = .retry_attempts, .label = "Auto retry", .desc = "Retries of a turn that failed with a transient provider error (overload, 429, 5xx, stream drop), exponential backoff 2s/4s/8s. Quota and billing errors never retry.", .values = &.{ "off", "1", "2", "3", "5" } },
         .{ .kind = .web_search, .label = "Web search", .desc = "web_search tool switch and provider. 'off' disables the tool; a pinned provider uses only its key (set via webSearch.apiKey in settings.json or the provider's env: TAVILY_API_KEY / BRAVE_API_KEY / BOCHA_API_KEY). 'bing'/'so' are key-free engines (cn.bing.com / 360 Search) — pin one, or leave 'auto' to try the key'd providers first and fall back to the free ones. fetch_content needs no key and stays available.", .values = &.{ "off", "auto", "tavily", "brave", "bocha", "bing", "so" } },
         .{ .kind = .permission_mode, .label = "Permissions", .desc = "off = everything allowed (default). strict = tool calls need approval and 'ask' rules deny without an interactive channel. custom = follow permission rules in settings.json (permission.tools / permission.bash: allow/ask/deny + * wildcards; rules written by hand or by asking the model).", .values = &.{ "off", "strict", "custom" } },
+        .{ .kind = .default_tools, .label = "Tools", .desc = "Per-tool on/off switches for the builtin tool set (defaultTools). Enter opens the list; toggling a tool re-resolves the modifier list and applies it live — same semantics as the web settings page. MCP tools and command tools are not governed here.", .values = &.{"configure"} },
         .{ .kind = .cache_warming, .label = "Cache warming", .desc = "off; streaming while the agent runs; idle also between runs while continuation stays profitable", .values = &.{ "off", "streaming", "idle" } },
         .{ .kind = .hide_thinking, .label = "Hide thinking", .desc = "Hide thinking blocks in assistant responses", .values = &.{ "true", "false" } },
         .{ .kind = .tool_outputs_expanded, .label = "Tool output expanded", .desc = "Tool panels start expanded (Ctrl+O toggles and re-saves; pi display.tool_outputs_expanded)", .values = &.{ "true", "false" } },
@@ -984,6 +992,12 @@ pub const TUI = struct {
     settings_filtered: [SETTING_DEFS.len]usize = undefined,
     /// Open sub-menu inside the settings list (null = top level).
     settings_sub: ?SettingKind = null,
+    /// "Tools" sub-menu snapshot: the builtin tool NAMES in display order
+    /// (default set first, then the rest), captured when the sub-menu opens.
+    /// Active state is read live from the registry per row, so a toggle
+    /// reflects immediately; the snapshot keeps the row order stable while
+    /// the user is in the list.
+    tool_switch_names: std.ArrayListUnmanaged([]const u8) = .empty,
     /// Wall-clock ms of the last idle-Escape (pi lastEscapeTime; 0 = none).
     last_escape_ms: i64 = 0,
     /// Wall-clock ms of the last OSC 9;4 keepalive write (spinner thread).
@@ -4044,6 +4058,39 @@ pub const TUI = struct {
         self.note("\x1b[90mproject settings saved (<cwd>/.ycode/settings.json)\x1b[0m", .{});
     }
 
+    /// Snapshot the builtin tool names for the "Tools" sub-menu, in display
+    /// order: the resolved default set first (DEFAULT_TOOL_NAMES order),
+    /// then every other registered builtin (e.g. tool_search). MCP tools and
+    /// command tools are excluded — they are not governed by defaultTools
+    /// (mirrors applyDefaultToolsTo's restore logic). Caller holds no lock;
+    /// the registry is only read.
+    fn snapshotToolSwitchNames(self: *TUI) void {
+        for (self.tool_switch_names.items) |n| self.alloc.free(n);
+        self.tool_switch_names.clearRetainingCapacity();
+        // Default set first, in order.
+        for (tool_selection.DEFAULT_TOOL_NAMES) |name| {
+            if (self.session.registry.find(name) != null) {
+                const dup = self.alloc.dupe(u8, name) catch continue;
+                self.tool_switch_names.append(self.alloc, dup) catch self.alloc.free(dup);
+            }
+        }
+        // Then everything else that is a builtin (not MCP, not a command tool).
+        for (self.session.registry.tools.items) |t| {
+            if (mcp.isMcpToolName(t.name)) continue;
+            if (t.execute == command_tools.execute) continue;
+            var seen = false;
+            for (tool_selection.DEFAULT_TOOL_NAMES) |name| {
+                if (std.mem.eql(u8, name, t.name)) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen) continue;
+            const dup = self.alloc.dupe(u8, t.name) catch continue;
+            self.tool_switch_names.append(self.alloc, dup) catch self.alloc.free(dup);
+        }
+    }
+
     /// Rows of the currently shown settings list: the top-level items, or
     /// the open sub-menu's toggle rows (pi ToggleSettingsSubmenu items).
     fn settingsRowCount(self: *const TUI) usize {
@@ -4054,6 +4101,7 @@ pub const TUI = struct {
                 const cfg = self.cfg orelse break :blk 0;
                 break :blk cfg.models.items.len;
             },
+            .default_tools => self.tool_switch_names.items.len,
             else => 0,
         };
     }
@@ -4065,6 +4113,10 @@ pub const TUI = struct {
                     const cfg = self.cfg orelse return "";
                     const m = cfg.models.items[row];
                     return m.id;
+                },
+                .default_tools => {
+                    if (row < self.tool_switch_names.items.len) return self.tool_switch_names.items[row];
+                    return "";
                 },
                 else => return "",
             }
@@ -4083,6 +4135,12 @@ pub const TUI = struct {
                         return m.provider;
                     }
                     return "Revert to global default";
+                },
+                .default_tools => {
+                    if (row >= self.tool_switch_names.items.len) return "";
+                    const name = self.tool_switch_names.items[row];
+                    const t = self.session.registry.find(name) orelse return "";
+                    return t.description;
                 },
                 else => return "",
             }
@@ -4103,6 +4161,12 @@ pub const TUI = struct {
                     }
                     return "";
                 },
+                .default_tools => {
+                    if (row >= self.tool_switch_names.items.len) return "";
+                    const name = self.tool_switch_names.items[row];
+                    const t = self.session.registry.find(name) orelse return "";
+                    return if (t.active) "on" else "off";
+                },
                 else => false,
             };
             return if (b) "true" else "false";
@@ -4116,8 +4180,12 @@ pub const TUI = struct {
     fn openSettingsSubmenu(self: *TUI, kind: SettingKind) void {
         self.settings_sub = switch (kind) {
             .model_thinking => .model_thinking,
+            .default_tools => .default_tools,
             else => return,
         };
+        // The Tools sub-menu lists the builtin tool names; snapshot them so
+        // the row order stays stable while the list is open.
+        if (kind == .default_tools) self.snapshotToolSwitchNames();
         // Sub-menus carry no search box (pi ToggleSettingsSubmenu): reset
         // the query and lay the rows out 0..n so settings_filtered is
         // valid for the new source (the previous list's tail is stale).
@@ -4178,6 +4246,66 @@ pub const TUI = struct {
                 }
                 // Live: if this is the active model, switch its level now.
                 self.applyModelThinkingIfActive(m);
+            },
+            .default_tools => {
+                if (row >= self.tool_switch_names.items.len) return false;
+                const name = self.tool_switch_names.items[row];
+                const t = self.session.registry.find(name) orelse return false;
+                // Toggle the live active flag (three gates: toolSchemasJson,
+                // the system prompt's <tools> section, execTool)...
+                _ = self.session.registry.setActive(name, !t.active);
+                self.patchModelSection();
+                // ...then persist the modifier list (web saveToolSwitches
+                // semantics): diff against the BUILT-IN default set — a tool
+                // not in the default set that is now on is "+name", one in
+                // the default set that is now off is "-name". An empty diff
+                // clears defaultTools back to null. The diff base is ALWAYS
+                // DEFAULT_TOOL_NAMES (never the current defaultTools): the web
+                // page does the same (rpc get_settings builtinDefaultTools) so
+                // toggling one tool never drops another tool's modifier.
+                const base: []const []const u8 = &tool_selection.DEFAULT_TOOL_NAMES;
+                var mods: std.ArrayListUnmanaged([]const u8) = .empty;
+                for (self.tool_switch_names.items) |n| {
+                    const tt = self.session.registry.find(n) orelse continue;
+                    var in_base = false;
+                    for (base) |bn| {
+                        if (std.mem.eql(u8, bn, n)) {
+                            in_base = true;
+                            break;
+                        }
+                    }
+                    if (tt.active and !in_base) {
+                        var m: [32]u8 = undefined;
+                        const s = std.fmt.bufPrint(&m, "+{s}", .{n}) catch continue;
+                        mods.append(self.alloc, self.alloc.dupe(u8, s) catch continue) catch {};
+                    } else if (!tt.active and in_base) {
+                        var m: [32]u8 = undefined;
+                        const s = std.fmt.bufPrint(&m, "-{s}", .{n}) catch continue;
+                        mods.append(self.alloc, self.alloc.dupe(u8, s) catch continue) catch {};
+                    }
+                }
+                // Free the previous modifier list (owned by the config) before
+                // overwriting — otherwise every toggle leaks the old strings.
+                if (cfg.default_tools) |old| config.freeDefaultTools(self.alloc, old);
+                if (mods.items.len == 0) {
+                    // No diff: back to the built-in default set. Free the
+                    // (empty) mods list; nothing was dup'd.
+                    mods.deinit(self.alloc);
+                    cfg.default_tools = null;
+                } else {
+                    // Transfer ownership of the dup'd modifier strings AND the
+                    // slice into cfg.default_tools (freeDefaultTools frees both
+                    // the strings and the slice). Do NOT free mods.items here —
+                    // they are now owned by the config.
+                    const owned = self.alloc.alloc([]const u8, mods.items.len) catch {
+                        for (mods.items) |m| self.alloc.free(m);
+                        mods.deinit(self.alloc);
+                        return false;
+                    };
+                    for (mods.items, 0..) |m, i| owned[i] = m;
+                    mods.deinit(self.alloc);
+                    cfg.default_tools = owned;
+                }
             },
             else => return false,
         }
@@ -4315,6 +4443,7 @@ pub const TUI = struct {
                 }
                 break :blk_wl "auto";
             },
+            .default_tools => "configure",
             .theme => theme.active_name,
         };
     }
@@ -4554,6 +4683,11 @@ pub const TUI = struct {
                 // Activate the builtin (custom themes are chosen via /themes,
                 // which the cycle cannot enumerate). Persist below.
                 if (!self.setThemeActive(next)) return false;
+            },
+            .default_tools => {
+                // Top-level Enter opens the sub-menu (key handler), never
+                // cycles through the single "configure" value; this arm only
+                // satisfies exhaustiveness.
             },
         }
         cfg.persistSettings(self.alloc, self.io) catch {};
@@ -6954,6 +7088,8 @@ pub const TUI = struct {
             self.alloc.free(e.desc);
         }
         self.slash_extras.deinit(self.alloc);
+        for (self.tool_switch_names.items) |n| self.alloc.free(n);
+        self.tool_switch_names.deinit(self.alloc);
         if (self.menu_text_cache) |c| self.alloc.free(c);
         self.editor.deinit();
         self.stream_text.deinit();
@@ -15659,7 +15795,7 @@ pub const TUI = struct {
                         } else {
                             const def = SETTING_DEFS[idx];
                             switch (def.kind) {
-                                .model_thinking => self.openSettingsSubmenu(def.kind),
+                                .model_thinking, .default_tools => self.openSettingsSubmenu(def.kind),
                                 else => {
                                     if (!self.settingsApplyNext(def)) {
                                         self.note("{s}: not implemented yet", .{def.label});

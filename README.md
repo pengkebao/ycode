@@ -47,7 +47,7 @@ YCODE 提供完整的终端智能体体验 —— 流式 Markdown、差分渲染
 - **MCP 工具按需加载**（上下文优化）：服务器默认 `exposure: codemode`/`deferred` 时工具**不进请求**，`tool_search`（BM25，自动激活）按需搜出并加载——实测 40 个 MCP 工具的 schema 从每请求 ~11.6K token 降到 ~0.9K；加载后的声明用 **summary 模式**（描述只留首句、参数注释截到 120 字符，结构原样），每个工具再省 ~40%；`toolExposure` 支持按工具名/`*` 模式单独覆盖（常用工具设 `direct` 走完整声明，其余走搜索）
 - **跨会话记忆**（`memory` 工具）：`MEMORY.md`（长期事实，每会话自动注入上下文）+ `SCRATCHPAD.md`（待办清单）+ `daily/`（日志），全部是 `~/.ycode/memory/` 下可手改的纯 markdown。对模型说"记住：我们公司是 XX"即可写入；`forget` 删除并回显被删行。长记忆写入后系统提示块原地刷新（KV-cache 单次边界）。两个独立开关任意组合：`"memory": {"useGlobal": true, "useProject": true}`（全局+项目双库：A 项目只要全局就只留 useGlobal，B 项目只要项目就 useGlobal=false + useProject=true，C 两个都要全 true，D `"enabled": false` 全关）；`<项目>/.ycode/settings.json` 里设这些键只影响该项目（继承语义：不写的键跟全局走）；旧 `"scope"` 键仍兼容。**凭据防误存**：token/key/password 形状的文本默认拒写
 （避免明文密钥进全局记忆后每轮注入所有会话）；两个豁免入口——单次用 `[allow-secret] `
-前缀，或全局开关 `"memory": {"allowSecret": true}`（TUI `/settings` 第 37 项
+前缀，或全局开关 `"memory": {"allowSecret": true}`（TUI `/settings` 第 23 项
 "Memory credentials"，Web 设置页常规 section「凭据豁免」）。豁免的条目**原样落盘**
 （memory 是明文 markdown，本来就装得下密钥，但会随记忆注入每轮提示词，开开关前想清楚）
 - **子代理**（`subagent` 工具）：在 `~/.ycode/agents/<名字>.md` 定义（frontmatter：name / description / tools 白名单 / model / thinking，正文 = 系统提示词），然后对模型说"用 reviewer 审这个 diff"。三种模式：前台单个；**parallel** 最多 4 个子代理线程并发（各自独立 provider/registry/上下文）；**background** 立即返回 job id、`bg_wait` 收报告。子代理的报告回传为主工具结果，不污染主会话上下文；禁止嵌套
@@ -171,7 +171,7 @@ Windows：`ycode.exe` 在 conhost（需 VT 模式，程序自动开启）和 Win
 }
 ```
 
-`/settings` 里的 33 项设置（见下文）每一项都会写回这个文件；**只写非默认值的键**，文件保持精简；未识别的键原样保留。
+`/settings` 里的 35 项设置（见下文）每一项都会写回这个文件；**只写非默认值的键**，文件保持精简；未识别的键原样保留。
 
 `theme` 取值 `dark` / `light` / 自定义主题名（`~/.ycode/themes/<name>.json` 的文件名，不含 `.json`）；缺省为 `dark`，也可在运行时用 `/themes` 切换（自动写回该字段）。
 
@@ -276,13 +276,13 @@ apiKey 支持 字面量 / `$ENV_VAR` / `!command` 三种写法；凭据回退顺
 
 亮点：
 
-- **`/settings`**：**37 项**设置，每一项都真实生效并持久化（边框内渲染 + type-to-search + Enter/Space 循环值）：
+- **`/settings`**：**35 项**设置，每一项都真实生效并持久化（边框内渲染 + type-to-search + Enter/Space 循环值）：
   - 外观：Theme、TUI mode（regular/fullscreen 可热切换）、Fullscreen scrollbar / copy-on-select / wheel scrolling / exit output、Editor padding、Output padding
-  - 模型：Steering mode、Follow-up mode、Default thinking level per model（子菜单，每模型一行）、HTTP idle timeout、Transport
+  - 模型：Steering mode、Follow-up mode、Default thinking level per model（子菜单，每模型一行）、HTTP idle timeout
   - 上下文：Auto-compact、Quiet startup、Hide thinking
   - 图片：Show images、Image width、Auto-resize、Block images
-  - 行为：Double-escape action、Tree filter mode（default / no-tools / user-only / labeled-only / all）、Default project trust、Skill commands、Autocomplete max items、Clear on shrink、Terminal progress
-  - 子菜单：Warnings（Anthropic extra usage）、Notices（cache misses / cache warming / compaction costs / reasoning drops）
+  - 行为：Double-escape action、Tree filter mode（default / no-tools / user-only / labeled-only / all）、Default project trust、Skill commands、Autocomplete max items、Clear on shrink、Terminal progress、Web search、Permissions
+  - 工具：Tools（子菜单，每个内置工具一行 on/off 开关；拨动即 diff 成 `+name`/`-name` 修饰符写回 settings.json `defaultTools` 并热生效，与 Web 设置页语义完全一致；MCP / commandTools 不受此管）
   - 仅持久化项（值写入 settings.json 供外部工具读取）：Cache warming、Mermaid、Collapse changelog
 - **`/mcp`**：MCP 服务器管理器（状态/工具浏览、重连、全局/项目配置），`ycode mcp add|remove|list|login|logout` 命令行全套
 - **`/model`** `/scoped-models`：模型选择器与 Ctrl+P 循环范围管理
@@ -347,7 +347,7 @@ zig run -lc bench_markdown.zig   # markdown 渲染器微基准
 | 会话 | jsonl 持久化，`ycode -c` 继续、`-r` 选择历史会话 |
 | 技能/模板 | SKILL.md 与提示模板，`skills/` `prompts/`，user + project 两级 |
 | MCP | `~/.ycode/mcp.json`（项目可用 `"mcp": {"useGlobal": false}` 关闭全局、只用 `<项目>/.ycode/mcp.json`），工具命名 `mcp__server__tool` |
-| 设置 | `/settings` 37 项（含 Web search / Permissions），读写 settings.json |
+| 设置 | `/settings` 35 项（含 Web search / Permissions / Tools 开关），读写 settings.json |
 | 交互 | 统一键位、斜杠命令、启动头、工具卡片（Elapsed/Took 格式） |
 
 ## Roadmap
@@ -357,7 +357,7 @@ zig run -lc bench_markdown.zig   # markdown 渲染器微基准
 - [x] 主题体系（多主题选择器，`/themes` + `~/.ycode/themes/`）
 - [x] Windows 终端支持（conhost + Windows Terminal，`ycode.exe` 交叉编译）
 - [x] skills 校验诊断（`[Skill warnings]` 启动节）
-- [x] `/settings` 37 项全部接线 + 持久化
+- [x] `/settings` 35 项全部接线 + 持久化
 - [x] 原生工具箱：todo / memory / subagent（前台+并行+后台）/ goal 循环 / 代码检查点（/rewind）/ 权限引擎 / web_search+fetch_content，全部零依赖
 - [x] `/plan` 原生规划模式（TUI + Web 双端，会话持久化）
 - [x] Mermaid → Unicode 图渲染（flowchart/sequence 紧凑渲染，其余回退源码；/settings → Mermaid diagrams 三档：off / final / streaming）

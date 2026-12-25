@@ -1320,6 +1320,14 @@ pub const Config = struct {
             for (pats) |pat| arr.append(.{ .string = pat }) catch {};
             try root.object.put(arena, "enabledModels", .{ .array = arr });
         }
+        // defaultTools: the modifier list (["+tool_search", "-memory", ...])
+        // written by the TUI/web tool switches. null = unset (drop the key so
+        // a reload falls back to the built-in default set).
+        if (self.default_tools) |dts| {
+            var arr = std.json.Array.init(arena);
+            for (dts) |dt| arr.append(.{ .string = dt }) catch {};
+            try root.object.put(arena, "defaultTools", .{ .array = arr });
+        } else _ = root.object.orderedRemove("defaultTools");
         try root.object.put(arena, "tuiMode", .{ .string = switch (self.tui_mode) {
             .auto => "auto",
             .regular => "regular",
@@ -2535,7 +2543,7 @@ pub fn addProviderModels(alloc: std.mem.Allocator, cfg: *Config, provider_id: []
     return n;
 }
 
-fn freeDefaultTools(alloc: std.mem.Allocator, tools_list: []const []const u8) void {
+pub fn freeDefaultTools(alloc: std.mem.Allocator, tools_list: []const []const u8) void {
     for (tools_list) |t| alloc.free(t);
     alloc.free(tools_list);
 }
