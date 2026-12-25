@@ -39,6 +39,10 @@ const max_sums_bytes: usize = 4 << 10;
 /// GitHub attempt.
 const update_deadline_ns: u64 = 90 * std.time.ns_per_s;
 
+/// std.Io.Threaded's private kernel-bug retry cap (SHARING_VIOLATION is
+/// spuriously returned for a while even after an exe image is released).
+const max_windows_kernel_bug_retries: u5 = 13;
+
 fn startWatchdog(io: std.Io) void {
     const t = std.Thread.spawn(.{}, watchdog, .{io}) catch return; // best effort
     t.detach();
@@ -387,13 +391,14 @@ fn installBinary(
     // OVER it fails with a sharing violation (FileBusy). When the running
     // binary IS the destination (`ycode --update` from inside an installed
     // ycode, the common case), rename the OLD file aside first: Windows
-    // allows renaming an open exe (the lock is on the image, not the dir
-    // entry); the old image keeps running from the .old inode until exit.
+    // allows renaming an open exe (the lock is on WRITE access to the image,
+    // not on the dir entry); the old image keeps running from the .old inode
+    // until exit.
     var old_moved: ?[]const u8 = null;
     if (platform.is_windows and isSelfUpdate(alloc, dest_path)) {
         if (std.fmt.allocPrint(alloc, "{s}.old", .{sibling})) |oname| {
             dest_dir.?.deleteFile(io, oname) catch {}; // stale .old from a past run
-            if (dest_dir.?.rename(sibling, dest_dir.?, oname, io)) {
+            if (renameAsideLiveImage(io, dest_dir.?, sibling, oname)) {
                 old_moved = oname;
             } else |e| {
                 alloc.free(oname);
@@ -445,6 +450,123 @@ fn installBinary(
             alloc.free(res.stdout);
             alloc.free(res.stderr);
         } else |_| {}
+    }
+}
+
+/// Move `sibling` (the running ycode image) to `new_name` within the same
+/// directory. `Dir.rename` cannot do this: its Windows implementation opens
+/// the SOURCE with GENERIC_WRITE|DELETE, and the kernel refuses WRITE access
+/// to a file currently mapped as an executable image (SHARING_VIOLATION ->
+/// we'd report DestBusy on every self-update). But the image lock does NOT
+/// cover delete/rename access: opening the live exe with DELETE-only access
+/// via NtCreateFile succeeds, and NtSetInformationFile(FileRenameInformation,
+/// ReplaceIfExists) then renames it while the running process keeps
+/// executing from the renamed (still-open) image. Verified live: two ycode
+/// sessions running from the install dir, rename aside + rename back both
+/// STATUS_SUCCESS, sessions unaffected.
+fn renameAsideLiveImage(
+    io: std.Io,
+    dir: std.Io.Dir,
+    sibling: []const u8,
+    new_name: []const u8,
+) !void {
+    if (builtin.os.tag != .windows) return error.Unsupported;
+    const w = std.os.windows;
+
+    // NT paths relative to a RootDirectory handle must NOT carry the DOS
+    // device prefix (\\?\) — that prefix is only meaningful for win32 path
+    // based APIs, and the kernel rejects it inside an ObjectName that already
+    // has a RootDirectory (OBJECT_NAME_INVALID).
+    const old_w = try std.unicode.utf8ToUtf16LeAllocZ(std.heap.page_allocator, sibling);
+    defer std.heap.page_allocator.free(old_w);
+    const new_w = try std.unicode.utf8ToUtf16LeAllocZ(std.heap.page_allocator, new_name);
+    defer std.heap.page_allocator.free(new_w);
+
+    // DELETE-only open of the live image. SYNCHRONIZE + SYNCHRONOUS_NONALERT
+    // so the call behaves like every other synchronous Io operation; share
+    // mode VALID_FLAGS (R|W|D) so the open succeeds while every ycode process
+    // holds the image mapped.
+    var file_handle: w.HANDLE = undefined;
+    {
+        var iosb: w.IO_STATUS_BLOCK = undefined;
+        var object_name = w.UNICODE_STRING.init(old_w);
+        const obj_attr = w.OBJECT.ATTRIBUTES{
+            .RootDirectory = dir.handle,
+            .ObjectName = &object_name,
+        };
+        var attempt: u5 = 0;
+        while (true) {
+            const rc = w.ntdll.NtCreateFile(
+                &file_handle,
+                .{ .STANDARD = .{ .RIGHTS = .{ .DELETE = true }, .SYNCHRONIZE = true } },
+                &obj_attr,
+                &iosb,
+                null,
+                .{ .NORMAL = true },
+                .VALID_FLAGS,
+                .OPEN,
+                .{ .IO = .SYNCHRONOUS_NONALERT, .NON_DIRECTORY_FILE = true },
+                null,
+                0,
+            );
+            switch (rc) {
+                .SUCCESS => break,
+                // dirRenameWindowsInner works around a kernel bug where
+                // SHARING_VIOLATION is returned for a while even AFTER an exe
+                // image is released; retry the same way.
+                .SHARING_VIOLATION => {
+                    if (max_windows_kernel_bug_retries - attempt == 0) return error.FileBusy;
+                    const backoff_ms: i64 = @as(i64, 1) << @intCast(attempt);
+                    io.sleep(.fromMilliseconds(backoff_ms), .awake) catch {};
+                    attempt += 1;
+                },
+                .ACCESS_DENIED => return error.AccessDenied,
+                .OBJECT_NAME_NOT_FOUND, .OBJECT_PATH_NOT_FOUND => return error.FileNotFound,
+                else => return w.unexpectedStatus(rc),
+            }
+        }
+    }
+    defer w.CloseHandle(file_handle);
+
+    // Rename by handle: FileRenameInformation (class 10, the legacy form —
+    // proved sufficient on Win10/11) with ReplaceIfExists=TRUE. Flags must be
+    // 0 on the legacy class; POSIX_SEMANTICS etc. are FileRenameInformationEx
+    // flags. Relative to the same RootDirectory handle.
+    const rename_info = try std.heap.page_allocator.alignedAlloc(
+        u8,
+        std.mem.Alignment.fromByteUnits(@alignOf(w.FILE.RENAME_INFORMATION)),
+        @sizeOf(w.FILE.RENAME_INFORMATION),
+    );
+    defer std.heap.page_allocator.free(rename_info);
+    const ri: *w.FILE.RENAME_INFORMATION = @ptrCast(@alignCast(rename_info.ptr));
+    ri.* = .init(.{
+        .RootDirectory = dir.handle,
+        .FileName = new_w[0 .. new_w.len - 1], // exclude the NUL terminator
+    });
+
+    var iosb: w.IO_STATUS_BLOCK = undefined;
+    var attempt: u5 = 0;
+    while (true) {
+        const rc = w.ntdll.NtSetInformationFile(
+            file_handle,
+            &iosb,
+            rename_info.ptr,
+            @intCast(@sizeOf(w.FILE.RENAME_INFORMATION)),
+            .Rename,
+        );
+        switch (rc) {
+            .SUCCESS => return,
+            .ACCESS_DENIED => {
+                // Same kernel-bug retry policy as the std rename path.
+                if (max_windows_kernel_bug_retries - attempt == 0) return error.AccessDenied;
+                const backoff_ms: i64 = @as(i64, 1) << @intCast(attempt);
+                io.sleep(.fromMilliseconds(backoff_ms), .awake) catch {};
+                attempt += 1;
+            },
+            .OBJECT_NAME_COLLISION => return error.PathAlreadyExists,
+            .OBJECT_NAME_NOT_FOUND, .OBJECT_PATH_NOT_FOUND => return error.FileNotFound,
+            else => return w.unexpectedStatus(rc),
+        }
     }
 }
 
