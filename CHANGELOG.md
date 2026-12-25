@@ -4,6 +4,12 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
+## [Unreleased]
+
+### 修复
+
+- **全屏退出时对话内容闪一下往上滚就没了**（v0.5.8 回归）：`fullscreen_exit_output` 的 transcript 打印位置错了——写在 `run()` 尾部，此时还在备用屏（alt-screen）里，`restoreTerminal` 紧接着发 `?1049l` 切回主屏，备用屏连同刚写的 transcript 一起丢弃；用户看到的就是备用屏被灌入纯文本、快速滚屏的那一瞬间。对齐 pi `TuiAltScreen.afterTerminalStop`（`preserveScreen=false`）：① 挪到 `?1049l` **之后**（落在主屏、进真正的 scrollback）；② 只输出**视口**（最后 `height` 行）而不是整个 scrollback，行内容经 `padMargin` 与帧渲染一致；③ **保留 ANSI 颜色**（旧代码 `stripSequences` 剥光）；④ 整块包在 `?2026h…?2026l` **同步输出**里原子呈现，行间 `?7l` 关自动换行防止超宽行折叠错位；⑤ `restoreTerminal` 在 watcher join 后持 `render_mutex` 刷一次 `doc_lines` 缓存，避免退出时读到过时文档。PTY 实证（`tools/tui_exit_output_pty.py`）：`?1049l` 在 transcript 前、同步块完整、15 行 ≤ 24 高、颜色保留、resume-hint 同样在 `?1049l` 后。
+
 ## [0.5.8] - 2026-12-25
 
 ### 新增

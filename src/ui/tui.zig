@@ -7343,6 +7343,15 @@ pub const TUI = struct {
         // reply then landed on the shell as literal ^[[37;1R. deinit() is
         // too late: main's `defer t.deinit()` runs after this function.
         self.stopWatch();
+        // Make sure the document cache reflects the final transcript before
+        // the screen goes away: printExitOutput (below) reads doc_lines. The
+        // watcher has just been joined; take the render lock for the refresh
+        // so a late spinner write cannot race the cache rebuild. On a lock
+        // failure fall through with the cache as-is — never skip teardown.
+        if (self.render_mutex.lock(self.io)) |_| {
+            self.refreshDocCache() catch {};
+            self.render_mutex.unlock(self.io);
+        } else |_| {}
         self.stopSpinner();
         // Close the opt-in input log (YCODE_INPUT_LOG) if one is open.
         keys_windows.dbgClose();
@@ -7398,6 +7407,16 @@ pub const TUI = struct {
         stdout.writeStreamingAll(self.io, "\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l") catch {}; // disable mouse
         if (builtin.os.tag != .windows) stdout.writeStreamingAll(self.io, "\x1b[<u") catch {}; // disable Kitty keyboard protocol
         if (!self.regular) stdout.writeStreamingAll(self.io, "\x1b[?1049l") catch {}; // exit alt-screen
+        // Settings "Fullscreen exit output" (pi fullscreenExitOutput): what
+        // lands on the terminal when the TUI leaves the alt screen. Only
+        // fullscreen mode has something to leave — regular mode's content is
+        // already in the native scrollback. Must run AFTER the ?1049l (so the
+        // text lands on the MAIN screen and enters the real scrollback) and
+        // BEFORE cooked mode (so no terminal reply can interleave). Printing
+        // while still inside the alt screen (the original placement at the
+        // end of run()) poured the transcript into the alternate buffer, which
+        // ?1049l then discarded — the user saw it flash and scroll away.
+        if (!self.regular) self.printExitOutput();
         stdout.writeStreamingAll(self.io, "\r\n") catch {};
         self.regular_setup_done = false;
         // Post-screen-teardown replies (the ?1049l/\x1b[<u window can ack
@@ -16221,38 +16240,59 @@ pub const TUI = struct {
                 self.redraw();
             }
         }
-
-        // Settings "Fullscreen exit output" (pi fullscreenExitOutput): what
-        // lands on the terminal when the TUI leaves the alt screen. Only
-        // fullscreen mode has something to leave — regular mode's content is
-        // already in the native scrollback. `transcript` (pi default) prints
-        // the session text so it survives in the scrollback; `resume-hint`
-        // prints just the resume command.
-        if (!self.regular) self.printExitOutput();
     }
 
-    /// Print the exit output per the "Fullscreen exit output" setting.
+    /// Print the exit output per the "Fullscreen exit output" setting
+    /// (pi TuiAltScreen.afterTerminalStop, preserveScreen = false). Writes
+    /// the viewport as it last rendered — WITH its ANSI colours, each row
+    /// prefixed by CR + erase-line, autowrap off so an over-wide row cannot
+    /// fold and shift the layout — inside ONE synchronized-output block so
+    /// the terminal presents it atomically (no visible scroll/flash). Caller
+    /// has already sent ?1049l, so this lands on the MAIN screen and becomes
+    /// real scrollback. `resume-hint` prints just the resume command.
     fn printExitOutput(self: *TUI) void {
         const mode = if (self.cfg) |c| c.fullscreen_exit_output else .transcript;
         const stdout = std.Io.File.stdout();
+        const W = "\x1b[?2026h"; // begin synchronized output
+        const E = "\x1b[?2026l"; // end synchronized output
         switch (mode) {
             .resume_hint => {
                 const hint = if (self.session.store) |st|
-                    std.fmt.allocPrint(self.alloc, "Resume this session: ycode --resume {s}\n", .{st.id}) catch null
+                    std.fmt.allocPrint(self.alloc, "Resume this session: ycode --resume {s}\r\n", .{st.id}) catch null
                 else
                     null;
                 defer if (hint) |h| self.alloc.free(h);
-                stdout.writeStreamingAll(self.io, hint orelse "Resume this session: ycode --resume\n") catch {};
+                stdout.writeStreamingAll(self.io, W) catch {};
+                stdout.writeStreamingAll(self.io, hint orelse "Resume this session: ycode --resume\r\n") catch {};
+                stdout.writeStreamingAll(self.io, E) catch {};
             },
             .transcript => {
-                // Every scrollback block, ANSI-stripped, one block per line
-                // group (blocks are already line-joined strings).
-                for (self.scrollback.items) |block| {
-                    const plain = overlay.stripSequences(self.alloc, block) catch continue;
-                    defer self.alloc.free(plain);
-                    stdout.writeStreamingAll(self.io, plain) catch {};
-                    stdout.writeStreamingAll(self.io, "\n") catch {};
+                // The viewport = the last `height` document rows (the frame's
+                // visible slice; buildTranscript takes the same tail).
+                const total = self.doc_lines.items.len;
+                const h: usize = if (self.height > 0) self.height else 1;
+                const start = if (total > h) total - h else 0;
+                var out: std.ArrayListUnmanaged(u8) = .empty;
+                defer out.deinit(self.alloc);
+                // Exit alt-screen already happened; mirror pi's buffer:
+                // SYNC-BEGIN, autowrap OFF, rows, RESET, autowrap ON, SYNC-END.
+                out.appendSlice(self.alloc, W) catch return;
+                out.appendSlice(self.alloc, "\x1b[?7l") catch return; // disable autowrap
+                // Same per-row width treatment as the live frame (padMargin:
+                // output_pad left margin + ANSI-safe truncation to width).
+                const out_pad: usize = if (self.cfg) |c| c.output_pad else 1;
+                var row: usize = 0;
+                for (self.doc_lines.items[start..]) |raw| {
+                    const line = padMargin(self.alloc, raw, self.width, out_pad) catch continue;
+                    defer self.alloc.free(line);
+                    if (row > 0) out.appendSlice(self.alloc, "\r\n") catch return;
+                    out.appendSlice(self.alloc, "\r\x1b[2K") catch return;
+                    out.appendSlice(self.alloc, line) catch return;
+                    row += 1;
                 }
+                out.appendSlice(self.alloc, "\x1b[0m\x1b[?7h\r\n") catch return;
+                out.appendSlice(self.alloc, E) catch return;
+                stdout.writeStreamingAll(self.io, out.items) catch {};
             },
         }
     }
