@@ -2819,7 +2819,10 @@ pub fn headerCwd(alloc: std.mem.Allocator, io: std.Io, path: []const u8) ?[]u8 {
     const rbuf = alloc.alloc(u8, 65536) catch return null;
     defer alloc.free(rbuf);
     var out = alloc.alloc(u8, 65536) catch return null;
-    errdefer alloc.free(out);
+    // Free on EVERY exit: errdefer only fires on error returns, and the
+    // success path returns below — without this the 64 KB buffer leaked on
+    // the success path too (SafeAllocator caught it in test_rpc_gui_sequence).
+    defer alloc.free(out);
     var reader = file.reader(io, rbuf);
     const n = std.Io.Reader.readSliceShort(&reader.interface, out) catch return null;
     if (n == 0) return null;

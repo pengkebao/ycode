@@ -63,6 +63,14 @@ test "GuiServer: static assets, health, 404, 405, favicon" {
     // --- auth surface (no token yet) ---
     var r0 = try fetch(io, "GET", "/", null, &buf);
     try std.testing.expectEqual(std.http.Status.unauthorized, r0.status);
+    // A top-level navigation gets the HTML guidance page (not the JSON blob):
+    // the browser just lacks a cookie — point the user back at the banner.
+    try std.testing.expect(std.mem.startsWith(u8, buf[0..r0.len], "<!doctype html>"));
+    // The API path keeps the JSON error (the front-end handles failures itself).
+    var api_buf: [256]u8 = undefined;
+    const r_api = try fetch(io, "POST", "/api/rpc", "{}", &api_buf);
+    try std.testing.expectEqual(std.http.Status.unauthorized, r_api.status);
+    try std.testing.expect(std.mem.indexOf(u8, api_buf[0..r_api.len], "\"error\":\"unauthorized\"") != null);
     // health is exempt from the token but not from the Host check
     r0 = try fetch(io, "GET", "/api/health", null, &buf);
     try std.testing.expectEqual(std.http.Status.ok, r0.status);

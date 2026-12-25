@@ -16,6 +16,8 @@ const ss = @import("src/core/session_store.zig");
 const sl = @import("src/core/session_lock.zig");
 const tools = @import("src/tools/registry.zig");
 const aiprovider = @import("src/ai/provider.zig");
+const connect_guard = @import("src/ai/connect_guard.zig");
+const sse = @import("src/ai/sse.zig");
 const platform = @import("src/platform.zig");
 
 fn myPid() i64 {
@@ -93,11 +95,16 @@ fn initFixture(alloc: std.mem.Allocator) !*Fixture {
     // B is held by another live process (pid 1): the "TUI has it open" case.
     f.foreign = sl.acquireWithPid(alloc, io, f.lock_b, .tui, "mac", 1).acquired;
 
+    // Port 1 is reserved (RFC 6890) and nothing listens on loopback:1 →
+    // connect() fails with ECONNREFUSED IMMEDIATELY. The fixture must not
+    // point at a real host: steer/follow_up go through cmdQueue →
+    // runPrompt → streamChat, and with the default 30 s connect budget the
+    // test would sit in the connect-guard poll for 30 s per prompt.
     f.model = .{
         .provider = try alloc.dupe(u8, "test"),
         .id = try alloc.dupe(u8, "test-id"),
         .name = try alloc.dupe(u8, "test-model"),
-        .base_url = try alloc.dupe(u8, "http://localhost:8080/v1"),
+        .base_url = try alloc.dupe(u8, "http://127.0.0.1:1/v1"),
         .api_key = try alloc.dupe(u8, ""),
         .api = try alloc.dupe(u8, "openai-completions"),
     };
@@ -346,6 +353,17 @@ test "abort bypasses the job queue: the flag is set before the queued prompt wou
         f.deinit();
         alloc.destroy(f);
     }
+    // The connect-guard budget is process-global: keep it tiny so a steer
+    // that does reach runPrompt fails fast instead of polling for 30 s.
+    // provider_max_retries likewise: a ConnectionRefused would otherwise
+    // burn the 1s/2s/4s exponential backoff (~7 s) before giving up.
+    connect_guard.connect_budget_ms = 200;
+    sse.provider_max_retries = 1;
+    f.session.retry_cfg.enabled = false; // agent-layer retry: 2s/4s/8s backoff
+    defer {
+        connect_guard.connect_budget_ms = 30_000;
+        sse.provider_max_retries = 3;
+    }
     agent.clearAbort();
     // Since dev.46 steer/follow_up execute INLINE (queue ops only take the
     // queue mutex — never the context), the steer never enters the queue.
@@ -363,7 +381,7 @@ fn makeModel(alloc: std.mem.Allocator) !config.Config.Model {
         .provider = try alloc.dupe(u8, "test"),
         .id = try alloc.dupe(u8, "test-id"),
         .name = try alloc.dupe(u8, "test-model"),
-        .base_url = try alloc.dupe(u8, "http://localhost:8080/v1"),
+        .base_url = try alloc.dupe(u8, "http://127.0.0.1:1/v1"),
         .api_key = try alloc.dupe(u8, ""),
         .api = try alloc.dupe(u8, "openai-completions"),
     };
@@ -419,6 +437,17 @@ test "image-only prompt: empty message + images is legal" {
     defer {
         f.deinit();
         alloc.destroy(f);
+    }
+    // Same connect-guard story as the abort test: the prompt reaches
+    // streamChat → connect_guard, and with the default 30 s budget the
+    // single-threaded test Io serialises poll ahead of await. Retry +
+    // backoff are capped too (ConnectionRefused would burn 1s/2s/4s).
+    connect_guard.connect_budget_ms = 200;
+    sse.provider_max_retries = 1;
+    f.session.retry_cfg.enabled = false; // agent-layer retry: 2s/4s/8s backoff
+    defer {
+        connect_guard.connect_budget_ms = 30_000;
+        sse.provider_max_retries = 3;
     }
     // 纯图片提问（message 为空串）曾被 strField 的空串=absent 规则拒绝：
     // missing "message"。图片随 prompt 落盘，必须放行。

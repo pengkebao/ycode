@@ -384,10 +384,31 @@ pub const GuiServer = struct {
             switch (auth.decide(self.auth_cfg, parseAuthRequest(req), needs_auth)) {
                 .allow => {},
                 .unauthorized => {
-                    try req.respond("{\"error\":\"unauthorized\"}", .{
-                        .status = .unauthorized,
-                        .extra_headers = &common_headers,
-                    });
+                    // Top-level navigations get a small HTML page explaining
+                    // where the token lives instead of a bare 401 JSON blob:
+                    // with a session cookie the token died with the browser
+                    // (fixed by Max-Age), but the user can also arrive at the
+                    // clean URL in a fresh browser/profile — the page points
+                    // them back to the terminal banner. API calls keep the
+                    // JSON body (the front-end handles failures itself).
+                    const ar = parseAuthRequest(req);
+                    const is_navigation = ar.method.len > 0 and ar.method[0] == 'G' and
+                        !std.mem.eql(u8, ar.path, "/api/rpc") and
+                        !std.mem.eql(u8, ar.path, "/api/approve");
+                    if (is_navigation) {
+                        try req.respond(@embedFile("web/unauthorized.html"), .{
+                            .status = .unauthorized,
+                            .extra_headers = &.{
+                                .{ .name = "cache-control", .value = "no-store" },
+                                .{ .name = "content-type", .value = "text/html; charset=utf-8" },
+                            },
+                        });
+                    } else {
+                        try req.respond("{\"error\":\"unauthorized\"}", .{
+                            .status = .unauthorized,
+                            .extra_headers = &common_headers,
+                        });
+                    }
                     return true;
                 },
                 .forbidden => |why| {

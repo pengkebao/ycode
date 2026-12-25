@@ -86,10 +86,21 @@ pub fn generateToken(io: std.Io, buf: *[32]u8) []const u8 {
 /// Cookie header value for the `?token=` handoff. `tls` = the request
 /// arrived over HTTPS (per X-Forwarded-Proto or the config fallback) → the
 /// cookie carries `Secure` so the browser never sends it over plain HTTP.
+///
+/// The cookie is PERSISTENT (Max-Age one year, not a session cookie): with
+/// a session cookie the token died with the browser session, so closing the
+/// browser and reopening meant a 401 and a trip back to the terminal for the
+/// `?token=` URL — the "token only works once" report. Loopback threat model
+/// is unaffected (the token still can't be read cross-origin: HttpOnly +
+/// SameSite=Strict); remote mode users who want session-only cookies can
+/// clear browser data on quit.
+pub const COOKIE_MAX_AGE: u32 = 365 * 24 * 60 * 60; // 1 year
+
 pub fn cookieHeader(cfg: Config, tls: bool, buf: []u8) []const u8 {
-    return std.fmt.bufPrint(buf, "{s}={s}; Path=/; HttpOnly; SameSite=Strict{s}", .{
+    return std.fmt.bufPrint(buf, "{s}={s}; Path=/; HttpOnly; SameSite=Strict; Max-Age={d}{s}", .{
         COOKIE_NAME,
         cfg.token,
+        COOKIE_MAX_AGE,
         if (tls or cfg.tls) "; Secure" else "",
     }) catch "";
 }
@@ -293,10 +304,10 @@ test "local mode ignores Origin" {
     try std.testing.expect(decide(T.cfg, r, true) == .allow);
 }
 
-test "cookie header: HttpOnly + SameSite=Strict; Secure only on TLS" {
+test "cookie header: HttpOnly + SameSite=Strict + Max-Age; Secure only on TLS" {
     var buf: [256]u8 = undefined;
     const local = cookieHeader(T.cfg, false, &buf);
-    try std.testing.expectEqualStrings("zpi_token=0123456789abcdef0123456789abcdef; Path=/; HttpOnly; SameSite=Strict", local);
+    try std.testing.expectEqualStrings("zpi_token=0123456789abcdef0123456789abcdef; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000", local);
     var tls_cfg = T.cfg;
     tls_cfg.tls = true;
     const secure = cookieHeader(tls_cfg, false, &buf);
