@@ -940,16 +940,23 @@ export class Renderer {
         row.appendChild(icon);
         row.appendChild(nm);
         row.appendChild(size);
-        const dl = this.doc.createElement('button');
-        dl.className = 'act';
-        dl.textContent = '下载';
-        dl.addEventListener('click', () => this.onDownload && this.onDownload(f.path));
-        row.appendChild(dl);
       }
+      // Actions as compact icon buttons (⬇ 下载 / ✎ 改名): the labelled
+      // buttons stole a third of the row and shouted on every line — icons
+      // appear dim and light up on row hover, like the sidebar's 删除 ×.
+      const dl = this.doc.createElement('button');
+      dl.className = 'ficon';
+      dl.title = '下载';
+      dl.setAttribute('aria-label', '下载 ' + name);
+      dl.textContent = '⬇';
+      dl.addEventListener('click', (e) => { e.stopPropagation(); this.onDownload && this.onDownload(f.path); });
+      row.appendChild(dl);
       const rn = this.doc.createElement('button');
-      rn.className = 'act';
-      rn.textContent = '改名';
-      rn.addEventListener('click', () => this.onRename && this.onRename(f.path, f.dir));
+      rn.className = 'ficon';
+      rn.title = '改名';
+      rn.setAttribute('aria-label', '改名 ' + name);
+      rn.textContent = '✎';
+      rn.addEventListener('click', (e) => { e.stopPropagation(); this.onRename && this.onRename(f.path, f.dir); });
       row.appendChild(rn);
       host.appendChild(row);
     }
