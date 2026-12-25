@@ -8,6 +8,8 @@
 
 ### 修复
 
+- **Windows Terminal 多行粘贴逐行提交**：WT 1.25 在 ConPTY 控制台会话里粘贴**不包括号**（实测 `ESC[200~ present: False`，每个粘贴行尾是一个裸 `\r` KEY_EVENT），ycode 发的 `?2004h` 形同虚设，到达输入层就是「文本…Enter 文本…Enter」→ 第一行直接被发出。输入层加粘贴聚合兜底（`KeyReader.nextKey` + watcher 两处）：裸 `\r` 到达时，若缓冲里已有后续字节直接判定粘贴（ConPTY 一次性交付的常态——dev.2 栽在这里：全在缓冲里却去等新数据、探测超时误判 Enter）；否则开 50ms 静默窗口探测，静默才是真 Enter。判定粘贴后 `\r` 全部改写 `\n` 收进 paste 收集器，静默后整块多行插入编辑器。单测 + 真 conhost 冒烟 + WT 真机验证通过。
+
 - **Windows 会话存活时 --update 必败 DestBusy**：move-aside 用 \Dir.rename\，其 Windows 实现打开源文件要 GENERIC_WRITE|DELETE，内核拒绝对已映射映像的 WRITE 共享打开 → 「close running ycode sessions and retry」永远出现。新 enameAsideLiveImage\：NtCreateFile 以 DELETE-only 打开运行中 exe + NtSetInformationFile(FileRenameInformation, ReplaceIfExists) 按句柄改名（映像锁只锁 WRITE，不锁改名）；NT 相对路径不带 \\\\?\\\\ 前缀。3 会话存活真机验证全路径成功。
 
 ### 变更
