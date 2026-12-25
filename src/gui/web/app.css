@@ -451,12 +451,18 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 4p
 .tool-head .thead .mut { color: var(--ink-dim); font-size: 11px; }
 .tool-head .thead .rng { color: var(--warning); font-size: 11px; }
 .tool-head .thead .pat { color: var(--accent); }
-.tool-head .dur { color: var(--ink-dim); font-size: 11px; flex: none; }
 .tool-head .st { font-size: 11px; flex: none; }
 .tool.running .st { color: var(--accent); }
 .tool.pending .st { color: var(--warning); }
 .tool.failed .st { color: var(--error); }
 .tool.done .st { color: var(--success); }
+/* Took X.Xs: a footer row UNDER the block content (right-aligned dim
+   small text) instead of squeezing the head line — on phones the head
+   already wraps, and the duration stole width from the command text. */
+.tool .tfoot { display: flex; justify-content: flex-end; padding: 0 10px 4px; }
+.tool .tfoot .dur { color: var(--ink-dim); font-size: 11px; }
+.tool .tfoot:empty { display: none; }
+.tool .tfoot .dur:empty { display: none; }
 .spin { display: inline-block; animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spin { animation: none; } }

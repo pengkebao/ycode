@@ -206,9 +206,10 @@ export class Renderer {
         el.innerHTML =
           '<button class="tool-head" aria-expanded="false">' +
           '<span class="mark">▸</span><span class="thead"></span>' +
-          '<span class="st"></span><span class="dur"></span></button>' +
+          '<span class="st"></span></button>' +
           '<div class="tprev"></div>' +
-          '<div class="tool-body" hidden></div>';
+          '<div class="tool-body" hidden></div>' +
+          '<div class="tfoot"><span class="dur"></span></div>';
         // Programmatic identity (e2e selectors, styling hooks); visually the
         // TUI-style thead carries the whole line.
         const nm = d.createElement('span');
