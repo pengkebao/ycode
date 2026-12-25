@@ -865,7 +865,7 @@ pub const Rpc = struct {
             all.deinit();
         }
         // 1. Tracked files.
-        const ls = self.runGit(cwd, &.{ "ls-files" });
+        const ls = self.runGit(cwd, &.{"ls-files"});
         if (ls.out) |out| {
             var it = std.mem.splitScalar(u8, out, '\n');
             while (it.next()) |line| {
@@ -1202,7 +1202,7 @@ pub const Rpc = struct {
         var one: [1]u8 = undefined;
         while (!rpc.quit.load(.acquire)) {
             const n = stdin.readStreaming(rpc.io, &.{&one}) catch {
-                    break;
+                break;
             };
             if (n == 0) break;
             const c = one[0];
@@ -1446,71 +1446,61 @@ pub const Rpc = struct {
 
     /// Command name → enum (Zig has no string switch).
     pub fn cmdEnum(t: []const u8) enum {
-        prompt, steer, follow_up, abort, clear_queue, unqueue, unqueue_one, new_session, get_state,
-        set_model, cycle_model, get_available_models, set_thinking_level,
-        cycle_thinking_level, get_available_thinking_levels, set_steering_mode,
-        set_follow_up_mode, compact, set_auto_compaction, bash,
-        get_session_stats, export_html, switch_session, clone, get_entries,
-        get_tree, get_last_assistant_text, set_session_name, get_messages,
-        list_sessions, list_projects,
-        get_commands, takeover_session, delete_session, delete_project, list_trash, restore_trash, purge_trash,
-        get_changes, revert_file, search_files,
-        peek_messages, list_themes, set_theme, get_settings, set_setting,
-        set_provider, set_mcp, set_memory, set_agent, fetch_models, catalog_json, unknown,
+        prompt,
+        steer,
+        follow_up,
+        abort,
+        clear_queue,
+        unqueue,
+        unqueue_one,
+        new_session,
+        get_state,
+        set_model,
+        cycle_model,
+        get_available_models,
+        set_thinking_level,
+        cycle_thinking_level,
+        get_available_thinking_levels,
+        set_steering_mode,
+        set_follow_up_mode,
+        compact,
+        set_auto_compaction,
+        bash,
+        get_session_stats,
+        export_html,
+        switch_session,
+        clone,
+        get_entries,
+        get_tree,
+        get_last_assistant_text,
+        set_session_name,
+        get_messages,
+        list_sessions,
+        list_projects,
+        get_commands,
+        takeover_session,
+        delete_session,
+        delete_project,
+        list_trash,
+        restore_trash,
+        purge_trash,
+        get_changes,
+        revert_file,
+        search_files,
+        peek_messages,
+        list_themes,
+        set_theme,
+        get_settings,
+        set_setting,
+        set_provider,
+        set_mcp,
+        set_memory,
+        set_agent,
+        fetch_models,
+        catalog_json,
+        unknown,
     } {
-        return if (std.mem.eql(u8, t, "prompt")) .prompt
-        else if (std.mem.eql(u8, t, "steer")) .steer
-        else if (std.mem.eql(u8, t, "follow_up")) .follow_up
-        else if (std.mem.eql(u8, t, "abort")) .abort
-        else if (std.mem.eql(u8, t, "clear_queue")) .clear_queue
-        else if (std.mem.eql(u8, t, "unqueue")) .unqueue
-        else if (std.mem.eql(u8, t, "unqueue_one")) .unqueue_one
-        else if (std.mem.eql(u8, t, "new_session")) .new_session
-        else if (std.mem.eql(u8, t, "get_state")) .get_state
-        else if (std.mem.eql(u8, t, "set_model")) .set_model
-        else if (std.mem.eql(u8, t, "cycle_model")) .cycle_model
-        else if (std.mem.eql(u8, t, "get_available_models")) .get_available_models
-        else if (std.mem.eql(u8, t, "set_thinking_level")) .set_thinking_level
-        else if (std.mem.eql(u8, t, "cycle_thinking_level")) .cycle_thinking_level
-        else if (std.mem.eql(u8, t, "get_available_thinking_levels")) .get_available_thinking_levels
-        else if (std.mem.eql(u8, t, "set_steering_mode")) .set_steering_mode
-        else if (std.mem.eql(u8, t, "set_follow_up_mode")) .set_follow_up_mode
-        else if (std.mem.eql(u8, t, "compact")) .compact
-        else if (std.mem.eql(u8, t, "set_auto_compaction")) .set_auto_compaction
-        else if (std.mem.eql(u8, t, "bash")) .bash
-        else if (std.mem.eql(u8, t, "get_session_stats")) .get_session_stats
-        else if (std.mem.eql(u8, t, "export_html")) .export_html
-        else if (std.mem.eql(u8, t, "switch_session")) .switch_session
-        else if (std.mem.eql(u8, t, "clone")) .clone
-        else if (std.mem.eql(u8, t, "get_entries")) .get_entries
-        else if (std.mem.eql(u8, t, "peek_messages")) .peek_messages
-        else if (std.mem.eql(u8, t, "get_tree")) .get_tree
-        else if (std.mem.eql(u8, t, "get_last_assistant_text")) .get_last_assistant_text
-        else if (std.mem.eql(u8, t, "set_session_name")) .set_session_name
-        else if (std.mem.eql(u8, t, "get_messages")) .get_messages
-        else if (std.mem.eql(u8, t, "get_commands")) .get_commands
-        else if (std.mem.eql(u8, t, "delete_session")) .delete_session
-        else if (std.mem.eql(u8, t, "delete_project")) .delete_project
-        else if (std.mem.eql(u8, t, "list_trash")) .list_trash
-        else if (std.mem.eql(u8, t, "restore_trash")) .restore_trash
-        else if (std.mem.eql(u8, t, "purge_trash")) .purge_trash
-        else if (std.mem.eql(u8, t, "list_sessions")) .list_sessions
-        else if (std.mem.eql(u8, t, "list_projects")) .list_projects
-        else if (std.mem.eql(u8, t, "takeover_session")) .takeover_session
-        else if (std.mem.eql(u8, t, "get_changes")) .get_changes
-        else if (std.mem.eql(u8, t, "revert_file")) .revert_file
-        else if (std.mem.eql(u8, t, "search_files")) .search_files
-        else if (std.mem.eql(u8, t, "list_themes")) .list_themes
-        else if (std.mem.eql(u8, t, "set_theme")) .set_theme
-        else if (std.mem.eql(u8, t, "get_settings")) .get_settings
-        else if (std.mem.eql(u8, t, "set_setting")) .set_setting
-        else if (std.mem.eql(u8, t, "set_provider")) .set_provider
-        else if (std.mem.eql(u8, t, "set_mcp")) .set_mcp
-        else if (std.mem.eql(u8, t, "set_memory")) .set_memory
-        else if (std.mem.eql(u8, t, "set_agent")) .set_agent
-        else if (std.mem.eql(u8, t, "fetch_models")) .fetch_models
-        else if (std.mem.eql(u8, t, "catalog_json")) .catalog_json
-        else .unknown;
+        return if (std.mem.eql(u8, t, "prompt")) .prompt else if (std.mem.eql(u8, t, "steer")) .steer else if (std.mem.eql(u8, t, "follow_up")) .follow_up else if (std.mem.eql(u8, t, "abort")) .abort else if (std.mem.eql(u8, t, "clear_queue")) .clear_queue else if (std.mem.eql(u8, t, "unqueue")) .unqueue else if (std.mem.eql(u8, t, "unqueue_one")) .unqueue_one else if (std.mem.eql(u8, t, "new_session")) .new_session else if (std.mem.eql(u8, t, "get_state")) .get_state else if (std.mem.eql(u8, t, "set_model")) .set_model else if (std.mem.eql(u8, t, "cycle_model")) .cycle_model else if (std.mem.eql(u8, t, "get_available_models")) .get_available_models else if (std.mem.eql(u8, t, "set_thinking_level")) .set_thinking_level else if (std.mem.eql(u8, t, "cycle_thinking_level")) .cycle_thinking_level else if (std.mem.eql(u8, t, "get_available_thinking_levels")) .get_available_thinking_levels else if (std.mem.eql(u8, t, "set_steering_mode")) .set_steering_mode else if (std.mem.eql(u8, t, "set_follow_up_mode")) .set_follow_up_mode else if (std.mem.eql(u8, t, "compact")) .compact else if (std.mem.eql(u8, t, "set_auto_compaction")) .set_auto_compaction else if (std.mem.eql(u8, t, "bash")) .bash else if (std.mem.eql(u8, t, "get_session_stats")) .get_session_stats else if (std.mem.eql(u8, t, "export_html")) .export_html else if (std.mem.eql(u8, t, "switch_session")) .switch_session else if (std.mem.eql(u8, t, "clone")) .clone else if (std.mem.eql(u8, t, "get_entries")) .get_entries else if (std.mem.eql(u8, t, "peek_messages")) .peek_messages else if (std.mem.eql(u8, t, "get_tree")) .get_tree else if (std.mem.eql(u8, t, "get_last_assistant_text")) .get_last_assistant_text else if (std.mem.eql(u8, t, "set_session_name")) .set_session_name else if (std.mem.eql(u8, t, "get_messages")) .get_messages else if (std.mem.eql(u8, t, "get_commands")) .get_commands else if (std.mem.eql(u8, t, "delete_session")) .delete_session else if (std.mem.eql(u8, t, "delete_project")) .delete_project else if (std.mem.eql(u8, t, "list_trash")) .list_trash else if (std.mem.eql(u8, t, "restore_trash")) .restore_trash else if (std.mem.eql(u8, t, "purge_trash")) .purge_trash else if (std.mem.eql(u8, t, "list_sessions")) .list_sessions else if (std.mem.eql(u8, t, "list_projects")) .list_projects else if (std.mem.eql(u8, t, "takeover_session")) .takeover_session else if (std.mem.eql(u8, t, "get_changes")) .get_changes else if (std.mem.eql(u8, t, "revert_file")) .revert_file else if (std.mem.eql(u8, t, "search_files")) .search_files else if (std.mem.eql(u8, t, "list_themes")) .list_themes else if (std.mem.eql(u8, t, "set_theme")) .set_theme else if (std.mem.eql(u8, t, "get_settings")) .get_settings else if (std.mem.eql(u8, t, "set_setting")) .set_setting else if (std.mem.eql(u8, t, "set_provider")) .set_provider else if (std.mem.eql(u8, t, "set_mcp")) .set_mcp else if (std.mem.eql(u8, t, "set_memory")) .set_memory else if (std.mem.eql(u8, t, "set_agent")) .set_agent else if (std.mem.eql(u8, t, "fetch_models")) .fetch_models else if (std.mem.eql(u8, t, "catalog_json")) .catalog_json else .unknown;
     }
 
     /// The full command dispatch, shared by the queued path (execJob) and the
@@ -1600,214 +1590,130 @@ pub const Rpc = struct {
                 self.cmdNewSession(job) catch {};
             },
             .get_state => {
-
                 self.cmdGetState(job) catch {};
-
             },
             .set_model => {
-
                 self.cmdSetModel(job) catch {};
-
             },
             .cycle_model => {
-
                 self.cmdCycleModel(job) catch {};
-
             },
             .get_available_models => {
-
                 self.cmdAvailableModels(job) catch {};
-
             },
             .set_thinking_level => {
-
                 self.cmdSetThinking(job) catch {};
-
             },
             .cycle_thinking_level => {
-
                 self.cmdCycleThinking(job) catch {};
-
             },
             .get_available_thinking_levels => {
-
                 self.cmdAvailableThinking(job) catch {};
-
             },
             .set_steering_mode => {
-
                 self.cmdSetSteeringMode(job) catch {};
-
             },
             .set_follow_up_mode => {
-
                 self.cmdSetFollowUpMode(job) catch {};
-
             },
             .compact => {
-
                 self.cmdCompact(job) catch {};
-
             },
             .set_auto_compaction => {
-
                 self.cmdSetAutoCompaction(job) catch {};
-
             },
             .bash => {
-
                 self.cmdBash(job) catch {};
-
             },
             .get_session_stats => {
-
                 self.cmdSessionStats(job) catch {};
-
             },
             .export_html => {
-
                 self.cmdExportHtml(job) catch {};
-
             },
             .switch_session => {
-
                 self.cmdSwitchSession(job) catch {};
-
             },
             .clone => {
-
                 self.cmdClone(job) catch {};
-
             },
             .get_entries => {
-
                 self.cmdGetEntries(job) catch {};
-
             },
             .peek_messages => {
-
                 self.cmdPeekMessages(job) catch {};
-
             },
             .get_tree => {
-
                 self.cmdGetTree(job) catch {};
-
             },
             .get_last_assistant_text => {
-
                 self.cmdLastAssistantText(job) catch {};
-
             },
             .set_session_name => {
-
                 self.cmdSetSessionName(job) catch {};
-
             },
             .get_messages => {
-
                 self.cmdGetMessages(job) catch {};
-
             },
             .delete_session => {
-
                 self.cmdDeleteSession(job) catch {};
-
             },
             .delete_project => {
-
                 self.cmdDeleteProject(job) catch {};
-
             },
             .list_trash => {
-
                 self.cmdListTrash(job) catch {};
-
             },
             .restore_trash => {
-
                 self.cmdRestoreTrash(job) catch {};
-
             },
             .purge_trash => {
-
                 self.cmdPurgeTrash(job) catch {};
-
             },
             .get_commands => {
-
                 self.cmdGetCommands(job) catch {};
-
             },
             .list_sessions => {
-
                 self.cmdListSessions(job) catch {};
-
             },
             .list_projects => {
-
                 self.cmdListProjects(job) catch {};
-
             },
             .takeover_session => {
-
                 self.cmdTakeoverSession(job) catch {};
-
             },
             .get_changes => {
-
                 self.cmdGetChanges(job) catch {};
-
             },
             .revert_file => {
-
                 self.cmdRevertFile(job) catch {};
-
             },
             .search_files => {
-
                 self.cmdSearchFiles(job) catch {};
-
             },
             .list_themes => {
-
                 self.cmdListThemes(job) catch {};
-
             },
             .set_theme => {
-
                 self.cmdSetTheme(job) catch {};
-
             },
             .get_settings => {
-
                 self.cmdGetSettings(job) catch |err| self.fail(job.id, "get_settings", @errorName(err)) catch {};
-
             },
             .set_setting => {
-
                 self.cmdSetSetting(job) catch {};
-
             },
             .set_provider => {
-
                 self.cmdSetProvider(job) catch |err| self.fail(job.id, "set_provider", @errorName(err)) catch {};
-
             },
             .set_mcp => {
-
                 self.cmdSetMcp(job) catch |err| self.fail(job.id, "set_mcp", @errorName(err)) catch {};
-
             },
             .set_agent => {
-
                 self.cmdSetAgent(job) catch |err| self.fail(job.id, "set_agent", @errorName(err)) catch {};
-
             },
             .set_memory => {
-
                 self.cmdSetMemory(job) catch |err| self.fail(job.id, "set_memory", @errorName(err)) catch {};
-
             },
             .fetch_models => {
                 self.cmdFetchModels(job) catch |err| self.fail(job.id, "fetch_models", @errorName(err)) catch {};
@@ -2351,12 +2257,13 @@ pub const Rpc = struct {
             c.compaction.reserve_tokens,
             c.compaction.keep_recent_tokens,
         });
-        try o.print(",\"showImages\":{s},\"contextFiles\":{s},\"memoryEnabled\":{s},\"memoryUseGlobal\":{s},\"memoryUseProject\":{s}", .{
+        try o.print(",\"showImages\":{s},\"contextFiles\":{s},\"memoryEnabled\":{s},\"memoryUseGlobal\":{s},\"memoryUseProject\":{s},\"memoryAllowSecret\":{s}", .{
             if (c.show_images) "true" else "false",
             if (c.context_files_enabled) "true" else "false",
             if (c.memory_enabled) "true" else "false",
             if (c.memory_use_global) "true" else "false",
             if (c.memory_use_project) "true" else "false",
+            if (c.memory_allow_secret) "true" else "false",
         });
         try o.print(",\"mcpUseGlobal\":{s},\"permissionMode\":\"{s}\",\"webSearchEnabled\":{s},\"webSearchProvider\":\"{s}\",\"enableSkillCommands\":{s}", .{
             if (c.mcp_use_global) "true" else "false",
@@ -2808,16 +2715,16 @@ pub const Rpc = struct {
         }
     }
 
-/// JSON string field of a provider/model object (or "" when absent).
-fn jsonStrOrEmpty(o: *std.array_list.Managed(u8), obj: std.json.ObjectMap, key: []const u8) !void {
+    /// JSON string field of a provider/model object (or "" when absent).
+    fn jsonStrOrEmpty(o: *std.array_list.Managed(u8), obj: std.json.ObjectMap, key: []const u8) !void {
         if (obj.get(key)) |v| {
             if (v == .string) return escape(o, v.string);
         }
         try o.appendSlice("\"\"");
     }
 
-/// JSON integer field (or a fallback).
-fn jsonIntOr(o: *std.array_list.Managed(u8), obj: std.json.ObjectMap, key: []const u8, fallback: u64) !void {
+    /// JSON integer field (or a fallback).
+    fn jsonIntOr(o: *std.array_list.Managed(u8), obj: std.json.ObjectMap, key: []const u8, fallback: u64) !void {
         if (obj.get(key)) |v| {
             if (v == .integer) return o.print("{d}", .{v.integer});
         }
@@ -2827,7 +2734,7 @@ fn jsonIntOr(o: *std.array_list.Managed(u8), obj: std.json.ObjectMap, key: []con
     /// The apiKey field, masked: only "••••" + last 4 (enough to tell two
     /// keys apart, useless to an attacker). The full key never crosses the
     /// wire — the settings page edits it via a typed-in replacement.
-fn jsonApiKeyTail(o: *std.array_list.Managed(u8), prov: std.json.ObjectMap) !void {
+    fn jsonApiKeyTail(o: *std.array_list.Managed(u8), prov: std.json.ObjectMap) !void {
         const k = (prov.get("apiKey")) orelse {
             try o.appendSlice("\"\"");
             return;
@@ -2842,7 +2749,7 @@ fn jsonApiKeyTail(o: *std.array_list.Managed(u8), prov: std.json.ObjectMap) !voi
         }
     }
 
-pub fn jsonMcpServer(o: *std.array_list.Managed(u8), s: mcp.ServerConfig) !void {
+    pub fn jsonMcpServer(o: *std.array_list.Managed(u8), s: mcp.ServerConfig) !void {
         try o.append('{');
         try o.appendSlice("\"name\":");
         try escape(o, s.name);
@@ -2897,7 +2804,7 @@ pub fn jsonMcpServer(o: *std.array_list.Managed(u8), s: mcp.ServerConfig) !void 
         try o.append('}');
     }
 
-fn jsonSkill(o: *std.array_list.Managed(u8), sk: skills.Skill) !void {
+    fn jsonSkill(o: *std.array_list.Managed(u8), sk: skills.Skill) !void {
         try o.append('{');
         try o.appendSlice("\"name\":");
         try escape(o, sk.name);
@@ -3059,7 +2966,8 @@ fn jsonSkill(o: *std.array_list.Managed(u8), sk: skills.Skill) !void {
         // page reads the merged live cfg, so the save looked like it was
         // ignored). Strip the project entry so the global value wins.
         if (!project and (std.mem.eql(u8, key, "permissionMode") or
-            std.mem.eql(u8, key, "memory") or std.mem.eql(u8, key, "webSearch"))) {
+            std.mem.eql(u8, key, "memory") or std.mem.eql(u8, key, "webSearch")))
+        {
             self.stripProjectKey(key);
         }
         // defaultTools: re-resolve against the built-in set and flip the
@@ -3805,7 +3713,7 @@ fn jsonSkill(o: *std.array_list.Managed(u8), sk: skills.Skill) !void {
         memory.ensureDirs(self.io, &paths);
 
         if (std.ascii.eqlIgnoreCase(action_s, "write")) {
-            const text = switch (root.get("text") orelse return self.fail(job.id, "set_memory", "write needs text")) {
+            const raw_text = switch (root.get("text") orelse return self.fail(job.id, "set_memory", "write needs text")) {
                 .string => |s| s,
                 else => return self.fail(job.id, "set_memory", "text must be a string"),
             };
@@ -3819,9 +3727,17 @@ fn jsonSkill(o: *std.array_list.Managed(u8), sk: skills.Skill) !void {
             const d = es.getDaySeconds();
             const stamp = try std.fmt.allocPrint(self.alloc, "{s} {d:0>2}:{d:0>2}:{d:0>2}", .{ day, d.getHoursIntoDay(), d.getMinutesIntoHour(), d.getSecondsIntoMinute() });
             defer self.alloc.free(stamp);
-            memory.writeEntry(self.io, &paths, target, text, stamp) catch |e| {
+            // Credential exemption, two ways in (either suffices): the
+            // settings memory.allowSecret switch (global opt-in) or the
+            // "[allow-secret] " text prefix (per-write intent, marker
+            // stripped). See memory_tool.zig for the same path.
+            const marker = "[allow-secret]";
+            const prefixed = std.mem.startsWith(u8, std.mem.trim(u8, raw_text, " \t\r\n"), marker);
+            const text = if (prefixed) std.mem.trim(u8, raw_text[marker.len..], " \t\r\n") else raw_text;
+            const allow = prefixed or self.cfg.memory_allow_secret;
+            memory.writeEntryEx(self.io, &paths, target, text, stamp, allow) catch |e| {
                 if (e == error.LooksLikeSecret) {
-                    self.fail(job.id, "set_memory", "write refused: the text looks like a live credential (token/key/password pattern). NEVER store secret values in memory — memory is injected into every future prompt. Store the credential's ROLE instead (e.g. \"the deploy token lives in the macOS keychain\"), then retry.") catch {};
+                    self.fail(job.id, "set_memory", "write refused: the text looks like a live credential (token/key/password pattern). Memory is injected into every future prompt — a stored secret is sent to the model vendor on every turn. If the user explicitly asked to store it, retry with the text prefixed by \"[allow-secret] \" (the value is then stored verbatim), or ask them to enable memory.allowSecret in settings; otherwise store the credential's ROLE instead (e.g. \"the deploy token lives in the macOS keychain\").") catch {};
                     return;
                 }
                 return self.fail(job.id, "set_memory", @errorName(e)) catch {};
@@ -3858,21 +3774,20 @@ fn jsonSkill(o: *std.array_list.Managed(u8), sk: skills.Skill) !void {
     /// overlay understands (loadProjectSettings).
     fn settingKeyAllowed(key: []const u8, project: bool) bool {
         const global_keys = [_][]const u8{
-            "defaultProvider", "defaultModel", "defaultThinkingLevel", "theme",
-            "compaction", "retry", "steeringMode", "followUpMode", "showImages",
-            "imageWidthCells", "contextFiles", "memory", "mcp", "permission",
-            "permissionMode", "webSearch", "defaultTools", "enabledModels",
-            "commandTools", "env", "hideThinkingBlock", "toolOutputsExpanded",
-            "enableSkillCommands", "editorPaddingX", "outputPad",
-            "autocompleteMaxVisible", "clearOnShrink", "showTerminalProgress",
-            "quietStartup", "doubleEscapeAction", "treeFilterMode",
-            "httpIdleTimeoutMs", "fullscreenCopyOnSelect", "fullscreenExitOutput",
-            "fullscreenScrollbar", "fullscreenWheelScrollLines", "tuiMode",
-            "defaultProjectTrust", "cacheWarming", "markdown", "collapseChangelog",
-            "images", "showHardwareCursor", "warnings", "notices", "transport",
+            "defaultProvider",        "defaultModel",           "defaultThinkingLevel", "theme",
+            "compaction",             "retry",                  "steeringMode",         "followUpMode",
+            "showImages",             "imageWidthCells",        "contextFiles",         "memory",
+            "mcp",                    "permission",             "permissionMode",       "webSearch",
+            "defaultTools",           "enabledModels",          "commandTools",         "env",
+            "hideThinkingBlock",      "toolOutputsExpanded",    "enableSkillCommands",  "editorPaddingX",
+            "outputPad",              "autocompleteMaxVisible", "clearOnShrink",        "showTerminalProgress",
+            "quietStartup",           "doubleEscapeAction",     "treeFilterMode",       "httpIdleTimeoutMs",
+            "fullscreenCopyOnSelect", "fullscreenExitOutput",   "fullscreenScrollbar",  "fullscreenWheelScrollLines",
+            "tuiMode",                "defaultProjectTrust",    "cacheWarming",         "markdown",
+            "collapseChangelog",      "images",
         };
         const project_keys = [_][]const u8{
-            "memory", "mcp", "contextFiles", "permission", "permissionMode",
+            "memory",       "mcp", "contextFiles",    "permission",   "permissionMode",
             "commandTools", "env", "defaultProvider", "defaultModel",
         };
         const keys: []const []const u8 = if (project) &project_keys else &global_keys;
@@ -3882,17 +3797,17 @@ fn jsonSkill(o: *std.array_list.Managed(u8), sk: skills.Skill) !void {
         return false;
     }
 
-/// Write a config file under the agent dir, creating the dir if missing.
-fn writeAgentFile(io: std.Io, base_dir: []const u8, name: []const u8, data: []const u8) !void {
-    std.Io.Dir.cwd().createDirPath(io, base_dir) catch {};
-    const path = std.fmt.allocPrint(std.heap.page_allocator, "{s}/{s}", .{ base_dir, name }) catch return error.OutOfMemory;
-    defer std.heap.page_allocator.free(path);
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data }) catch return error.WriteFailed;
-}
+    /// Write a config file under the agent dir, creating the dir if missing.
+    fn writeAgentFile(io: std.Io, base_dir: []const u8, name: []const u8, data: []const u8) !void {
+        std.Io.Dir.cwd().createDirPath(io, base_dir) catch {};
+        const path = std.fmt.allocPrint(std.heap.page_allocator, "{s}/{s}", .{ base_dir, name }) catch return error.OutOfMemory;
+        defer std.heap.page_allocator.free(path);
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data }) catch return error.WriteFailed;
+    }
 
-/// Read a small file from the agent dir (models.json etc.). Caller owns
-/// the returned slice.
-fn readAgentFile(alloc: std.mem.Allocator, io: std.Io, base_dir: []const u8, name: []const u8) ?[]const u8 {
+    /// Read a small file from the agent dir (models.json etc.). Caller owns
+    /// the returned slice.
+    fn readAgentFile(alloc: std.mem.Allocator, io: std.Io, base_dir: []const u8, name: []const u8) ?[]const u8 {
         const path = std.fmt.allocPrint(alloc, "{s}/{s}", .{ base_dir, name }) catch return null;
         defer alloc.free(path);
         return std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 20)) catch null;
@@ -4202,6 +4117,11 @@ fn readAgentFile(alloc: std.mem.Allocator, io: std.Io, base_dir: []const u8, nam
             try escape(&o, m.id);
             try o.appendSlice(",\"name\":");
             try escape(&o, m.name);
+            // Vision capability (models.json "input" — absent = permissive
+            // true). Lets the chat page tag the model dropdown so a text-only
+            // model is recognisable before an image paste errors out.
+            try o.appendSlice(",\"supportsImages\":");
+            try o.print("{s}", .{if (m.supports_images) "true" else "false"});
             try o.append('}');
         }
         try o.appendSlice("]}");
@@ -4345,7 +4265,7 @@ fn readAgentFile(alloc: std.mem.Allocator, io: std.Io, base_dir: []const u8, nam
             // made the footer sit at e.g. 223% forever.
             if (!s.context_unknown) {
                 try o.print(",\"contextTokens\":{d},\"contextWindow\":{d},\"autoCompaction\":{s}}}", .{
-                    ctx_tokens, window,
+                    ctx_tokens,                                    window,
                     if (s.compaction.enabled) "true" else "false",
                 });
             } else {
@@ -5246,7 +5166,10 @@ fn readAgentFile(alloc: std.mem.Allocator, io: std.Io, base_dir: []const u8, nam
             const ms_part = e.name[0..dash2];
             {
                 var all_digit = ms_part.len > 0;
-                for (ms_part) |ch| if (!std.ascii.isDigit(ch)) { all_digit = false; break; };
+                for (ms_part) |ch| if (!std.ascii.isDigit(ch)) {
+                    all_digit = false;
+                    break;
+                };
                 if (!all_digit) continue;
             }
             const ms = std.fmt.parseInt(i64, ms_part, 10) catch continue;

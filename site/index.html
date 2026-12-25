@@ -42,7 +42,7 @@
   <div class="term" id="demo" aria-label="YCODE 会话演示">
     <div class="term-bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="term-title">YCODE — ~/Projects/rpi-zig</span></div>
     <pre class="term-body" id="demo-body"></pre>
-    <noscript><pre class="term-body">YCODE  v0.5.5
+    <noscript><pre class="term-body">YCODE  v0.5.7
 Press ctrl+o to show full startup help and loaded resources.
 
   看看这个项目有几个 .zig 文件，一句话总结
@@ -104,7 +104,7 @@ Press ctrl+o to show full startup help and loaded resources.
     </div>
     <div class="feat">
       <h3>记忆与子代理</h3>
-      <p><code>memory</code> 跨会话记忆（纯 markdown，说"记住 XX"即可）；<code>subagent</code> 子代理——定义一个 agent md，即可前台委派、<strong>最多 4 个并行</strong>或后台挂起稍后收报告。</p>
+      <p><code>memory</code> 跨会话记忆（纯 markdown，说"记住 XX"即可；token/密钥形状默认拒写，可 <code>[allow-secret]</code> 前缀或设置里开凭据豁免）；<code>subagent</code> 子代理——定义一个 agent md，即可前台委派、<strong>最多 4 个并行</strong>或后台挂起稍后收报告。</p>
     </div>
     <div class="feat">
       <h3>目标循环与回滚</h3>
@@ -212,7 +212,7 @@ Press ctrl+o to show full startup help and loaded resources.
       <tr><td>Windows arm64</td><td><a href="dl/latest/ycode-windows-arm64.exe">ycode-windows-arm64.exe</a></td><td class="num">4.9 MB</td><td><a href="dl/latest/ycode-windows-arm64.exe">下载</a></td></tr>
     </tbody>
   </table>
-  <p class="dl-note">校验和：<a href="dl/latest/SHA256SUMS">SHA256SUMS</a>　·　当前版本 <span id="ver">—</span>　·　镜像：<a href="https://github.com/pengkebao/ycode/releases">GitHub Releases</a> · <a href="https://gitee.com/pkb/ycode/releases/tag/v0.5.5">Gitee</a></p>
+  <p class="dl-note">校验和：<a href="dl/latest/SHA256SUMS">SHA256SUMS</a>　·　当前版本 <span id="ver">—</span>　·　镜像：<a href="https://github.com/pengkebao/ycode/releases">GitHub Releases</a> · <a href="https://gitee.com/pkb/ycode/releases/tag/v0.5.7">Gitee</a></p>
 
   <h3>从源码构建</h3>
   <div class="install-cmd wide"><code>git clone https://github.com/pengkebao/ycode &amp;&amp; cd ycode &amp;&amp; zig build &amp;&amp; ./zig-out/bin/ycode</code><button class="copy" data-copy="git clone https://github.com/pengkebao/ycode &amp;&amp; cd ycode &amp;&amp; zig build &amp;&amp; ./zig-out/bin/ycode">复制</button></div>

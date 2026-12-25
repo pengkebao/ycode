@@ -403,6 +403,14 @@ pub const Config = struct {
     memory_use_project: bool = false,
     /// Kept for the installSettings call shape; true when use_project.
     memory_scope_all: bool = false,
+    /// settings "memory": {"allowSecret": bool} — credential exemption.
+    /// Default false: credential-shaped text (tokens/keys/passwords) is
+    /// refused by memory writes unless prefixed with "[allow-secret] ".
+    /// True: the user has opted in globally — credential-shaped text is
+    /// stored verbatim without the prefix (the [allow-secret] prefix keeps
+    /// working in both modes). Memory is injected into every future prompt,
+    /// so this is a deliberate trade-off the user makes in settings.
+    memory_allow_secret: bool = false,
 
     // ---- Settings-menu values (pi settings-manager, persisted so pi and
     // ycode agree on settings.json). Defaults are pi's SETTINGS_DEFAULTS. ----
@@ -436,9 +444,6 @@ pub const Config = struct {
     fullscreen_copy_on_select: bool = true,
     /// "fullscreenExitOutput": "transcript" (pi default) | "resume-hint".
     fullscreen_exit_output: enum { transcript, resume_hint } = .transcript,
-    /// "transport": "sse" | "websocket" | "websocket-cached" | "auto"
-    /// (pi default "auto"). ycode only speaks SSE; stored for pi.
-    transport: enum { sse, websocket, websocket_cached, auto } = .auto,
     /// "cacheWarming": "off" | "streaming" | "idle" (pi default "idle").
     cache_warming: enum { off, streaming, idle } = .idle,
     /// "markdown.mermaid": "off" | "final" | "streaming" (pi default streaming).
@@ -451,16 +456,6 @@ pub const Config = struct {
     /// "images.blockImages" (pi default false): strip image blocks before
     /// they reach the provider (attachments + read results still render).
     block_images: bool = false,
-    /// "showHardwareCursor" (pi default false): move the real terminal
-    /// cursor instead of drawing an inverse-video cursor.
-    show_hardware_cursor: bool = false,
-    /// "warnings.anthropicExtraUsage" (pi default true).
-    warn_anthropic_extra_usage: bool = true,
-    /// "notices.*" (pi default all false).
-    notice_cache_misses: bool = false,
-    notice_cache_warming: bool = false,
-    notice_compaction_costs: bool = false,
-    notice_reasoning_drops: bool = false,
 
     pub fn deinitCommandTools(self: *Config, alloc: std.mem.Allocator) void {
         command_tools.freeAll(alloc, self.command_tools);
@@ -834,12 +829,6 @@ pub const Config = struct {
             if (std.mem.eql(u8, m, "resume-hint")) self.fullscreen_exit_output = .resume_hint;
             if (std.mem.eql(u8, m, "transcript")) self.fullscreen_exit_output = .transcript;
         }
-        if (strIn(root, "transport")) |m| {
-            if (std.mem.eql(u8, m, "sse")) self.transport = .sse;
-            if (std.mem.eql(u8, m, "websocket")) self.transport = .websocket;
-            if (std.mem.eql(u8, m, "websocket-cached")) self.transport = .websocket_cached;
-            if (std.mem.eql(u8, m, "auto")) self.transport = .auto;
-        }
         if (strIn(root, "cacheWarming")) |m| {
             if (std.mem.eql(u8, m, "off")) self.cache_warming = .off;
             if (std.mem.eql(u8, m, "streaming")) self.cache_warming = .streaming;
@@ -864,32 +853,6 @@ pub const Config = struct {
                 }
                 if (iv.object.get("blockImages")) |v| {
                     if (v == .bool) self.block_images = v.bool;
-                }
-            }
-        }
-        if (root.get("showHardwareCursor")) |v| {
-            if (v == .bool) self.show_hardware_cursor = v.bool;
-        }
-        if (root.get("warnings")) |wv| {
-            if (wv == .object) {
-                if (wv.object.get("anthropicExtraUsage")) |v| {
-                    if (v == .bool) self.warn_anthropic_extra_usage = v.bool;
-                }
-            }
-        }
-        if (root.get("notices")) |nv| {
-            if (nv == .object) {
-                if (nv.object.get("cacheMisses")) |v| {
-                    if (v == .bool) self.notice_cache_misses = v.bool;
-                }
-                if (nv.object.get("cacheWarming")) |v| {
-                    if (v == .bool) self.notice_cache_warming = v.bool;
-                }
-                if (nv.object.get("compactionCosts")) |v| {
-                    if (v == .bool) self.notice_compaction_costs = v.bool;
-                }
-                if (nv.object.get("reasoningDrops")) |v| {
-                    if (v == .bool) self.notice_reasoning_drops = v.bool;
                 }
             }
         }
@@ -1052,6 +1015,9 @@ pub const Config = struct {
                 }
                 if (mo.get("useProject")) |pv| {
                     if (pv == .bool) self.memory_use_project = pv.bool;
+                }
+                if (mo.get("allowSecret")) |av| {
+                    if (av == .bool) self.memory_allow_secret = av.bool;
                 }
                 // Legacy "scope" (single-value) maps onto the pair.
                 if (strIn(mo, "scope")) |sv| {
@@ -1325,6 +1291,24 @@ pub const Config = struct {
             }
         }
         try root.object.put(arena, "compaction", .{ .object = comp });
+        // memory.allowSecret (the /settings "Memory credentials" row): merge
+        // into the existing memory object so enabled/useGlobal/useProject
+        // (written by the Web settings page or /project-settings) survive.
+        // Absent = default false, so nothing is written when it's off and
+        // no memory object exists yet.
+        if (self.memory_allow_secret or (root.object.get("memory") != null)) {
+            var mem = std.json.ObjectMap.empty;
+            if (root.object.get("memory")) |om| {
+                if (om == .object) {
+                    var mit = om.object.iterator();
+                    while (mit.next()) |e| {
+                        mem.put(arena, e.key_ptr.*, e.value_ptr.*) catch {};
+                    }
+                }
+            }
+            try mem.put(arena, "allowSecret", .{ .bool = self.memory_allow_secret });
+            try root.object.put(arena, "memory", .{ .object = mem });
+        }
         if (self.default_provider) |dp| try root.object.put(arena, "defaultProvider", .{ .string = dp });
         if (self.default_model) |dm| try root.object.put(arena, "defaultModel", .{ .string = dm });
         if (self.default_thinking_level) |dtl| try root.object.put(arena, "defaultThinkingLevel", .{ .string = dtl.name() });
@@ -1431,12 +1415,6 @@ pub const Config = struct {
         }
         if (!self.fullscreen_copy_on_select) try root.object.put(arena, "fullscreenCopyOnSelect", .{ .bool = false });
         if (self.fullscreen_exit_output == .resume_hint) try root.object.put(arena, "fullscreenExitOutput", .{ .string = "resume-hint" });
-        if (self.transport != .auto) try root.object.put(arena, "transport", .{ .string = switch (self.transport) {
-            .sse => "sse",
-            .websocket => "websocket",
-            .websocket_cached => "websocket-cached",
-            .auto => "auto",
-        } });
         if (self.cache_warming != .idle) try root.object.put(arena, "cacheWarming", .{ .string = switch (self.cache_warming) {
             .off => "off",
             .streaming => "streaming",
@@ -1466,20 +1444,6 @@ pub const Config = struct {
             if (!self.auto_resize_images) try imgs.put(arena, "autoResize", .{ .bool = false });
             if (self.block_images) try imgs.put(arena, "blockImages", .{ .bool = true });
             try root.object.put(arena, "images", .{ .object = imgs });
-        }
-        if (self.show_hardware_cursor) try root.object.put(arena, "showHardwareCursor", .{ .bool = true });
-        if (!self.warn_anthropic_extra_usage) {
-            var w = std.json.ObjectMap.empty;
-            try w.put(arena, "anthropicExtraUsage", .{ .bool = false });
-            try root.object.put(arena, "warnings", .{ .object = w });
-        }
-        if (self.notice_cache_misses or self.notice_cache_warming or self.notice_compaction_costs or self.notice_reasoning_drops) {
-            var n = std.json.ObjectMap.empty;
-            if (self.notice_cache_misses) try n.put(arena, "cacheMisses", .{ .bool = true });
-            if (self.notice_cache_warming) try n.put(arena, "cacheWarming", .{ .bool = true });
-            if (self.notice_compaction_costs) try n.put(arena, "compactionCosts", .{ .bool = true });
-            if (self.notice_reasoning_drops) try n.put(arena, "reasoningDrops", .{ .bool = true });
-            try root.object.put(arena, "notices", .{ .object = n });
         }
 
         const json_text = try std.json.Stringify.valueAlloc(arena, root, .{});
@@ -1512,287 +1476,285 @@ pub const Config = struct {
             }
             if (auth.len > 0) alloc.free(auth);
         }
-    // Catalog handle for env-var fallbacks in models.json providers.
-    var cat_for_env_holder: ?Catalog = parseCatalog(alloc);
-    defer if (cat_for_env_holder) |*c| c.parsed.deinit();
-    const cat_for_env: *const Catalog = &(cat_for_env_holder.?);
+        // Catalog handle for env-var fallbacks in models.json providers.
+        var cat_for_env_holder: ?Catalog = parseCatalog(alloc);
+        defer if (cat_for_env_holder) |*c| c.parsed.deinit();
+        const cat_for_env: *const Catalog = &(cat_for_env_holder.?);
 
-    // 4. models.json — custom providers
-    var provider_infos = std.array_list.Managed(ProviderInfo).init(alloc);
-    defer {
-        for (provider_infos.items) |pi| {
-            alloc.free(pi.id);
-            alloc.free(pi.base_url);
-            alloc.free(pi.api_key);
+        // 4. models.json — custom providers
+        var provider_infos = std.array_list.Managed(ProviderInfo).init(alloc);
+        defer {
+            for (provider_infos.items) |pi| {
+                alloc.free(pi.id);
+                alloc.free(pi.base_url);
+                alloc.free(pi.api_key);
+            }
+            provider_infos.deinit();
         }
-        provider_infos.deinit();
-    }
 
-    if (readAgentFile(alloc, io, cfg.base_dir, "models.json", &buf)) |data| blk: {
-        const parsed = std.json.parseFromSlice(std.json.Value, alloc, data, .{}) catch {
-            std.debug.print("warning: invalid JSON in {s}/models.json\n", .{cfg.base_dir});
-            break :blk;
-        };
-        defer parsed.deinit();
-        const root = switch (parsed.value) {
-            .object => |o| o,
-            else => break :blk,
-        };
-        const providers = switch (root.get("providers") orelse break :blk) {
-            .object => |o| o,
-            else => break :blk,
-        };
-
-        var it = providers.iterator();
-        while (it.next()) |e| {
-            const pid = e.key_ptr.*;
-            const p = switch (e.value_ptr.*) {
+        if (readAgentFile(alloc, io, cfg.base_dir, "models.json", &buf)) |data| blk: {
+            const parsed = std.json.parseFromSlice(std.json.Value, alloc, data, .{}) catch {
+                std.debug.print("warning: invalid JSON in {s}/models.json\n", .{cfg.base_dir});
+                break :blk;
+            };
+            defer parsed.deinit();
+            const root = switch (parsed.value) {
                 .object => |o| o,
-                else => continue,
+                else => break :blk,
+            };
+            const providers = switch (root.get("providers") orelse break :blk) {
+                .object => |o| o,
+                else => break :blk,
             };
 
-            const p_base = strIn(p, "baseUrl") orelse "";
-            const p_auth_header = boolIn(p, "authHeader", false);
+            var it = providers.iterator();
+            while (it.next()) |e| {
+                const pid = e.key_ptr.*;
+                const p = switch (e.value_ptr.*) {
+                    .object => |o| o,
+                    else => continue,
+                };
 
-            // Resolve provider API key: apiKey → auth.json → built-in env
-            var key: []u8 = "";
-            if (strIn(p, "apiKey")) |raw| {
-                key = resolveValue(alloc, io, raw, environ) catch "";
+                const p_base = strIn(p, "baseUrl") orelse "";
+                const p_auth_header = boolIn(p, "authHeader", false);
+
+                // Resolve provider API key: apiKey → auth.json → built-in env
+                var key: []u8 = "";
+                if (strIn(p, "apiKey")) |raw| {
+                    key = resolveValue(alloc, io, raw, environ) catch "";
+                }
+                if (key.len == 0) {
+                    for (auth) |a| {
+                        if (std.mem.eql(u8, a.provider, pid)) {
+                            key = try alloc.dupe(u8, a.key);
+                            break;
+                        }
+                    }
+                }
+                if (key.len == 0) {
+                    if (cat_for_env.envVar(pid)) |env_name| {
+                        if (platform.envGet(environ, env_name)) |v| {
+                            key = try alloc.dupe(u8, std.mem.sliceTo(v, 0));
+                        }
+                    }
+                }
+
+                // Remember provider info for default-model synthesis
+                provider_infos.append(.{
+                    .id = try alloc.dupe(u8, pid),
+                    .base_url = try alloc.dupe(u8, p_base),
+                    .api_key = try alloc.dupe(u8, key),
+                    .auth_header = p_auth_header,
+                }) catch {};
+
+                const models_v = p.get("models") orelse {
+                    if (key.len > 0) alloc.free(key);
+                    continue;
+                };
+                const arr = switch (models_v) {
+                    .array => |a| a,
+                    else => {
+                        if (key.len > 0) alloc.free(key);
+                        continue;
+                    },
+                };
+
+                for (arr.items) |item| {
+                    const mo = switch (item) {
+                        .object => |o| o,
+                        else => continue,
+                    };
+                    const mid = strIn(mo, "id") orelse continue;
+                    const m_base = strIn(mo, "baseUrl") orelse p_base;
+                    if (m_base.len == 0) continue; // no endpoint → unusable
+                    // pi models.json `input: ["text","image"]` gates image
+                    // content blocks. The field was never read here, so every
+                    // custom model defaulted to supports_images=true — a
+                    // text-only model (input:["text"]) then received image_url
+                    // parts and GLM answered 400 1210 "messages.content.type
+                    // 参数非法，取值范围 ['text']". Absent field = unknown →
+                    // keep the permissive default (pi behavior).
+                    const m_supports_images = blk_msi: {
+                        const iv = mo.get("input") orelse break :blk_msi true;
+                        switch (iv) {
+                            .array => |inputs| {
+                                for (inputs.items) |v| {
+                                    switch (v) {
+                                        .string => |s| if (std.mem.eql(u8, s, "image")) break :blk_msi true,
+                                        else => {},
+                                    }
+                                }
+                                break :blk_msi false;
+                            },
+                            else => break :blk_msi true,
+                        }
+                    };
+                    try cfg.models.append(.{
+                        .provider = try alloc.dupe(u8, pid),
+                        .id = try alloc.dupe(u8, mid),
+                        .name = try alloc.dupe(u8, strIn(mo, "name") orelse mid),
+                        .base_url = try alloc.dupe(u8, m_base),
+                        .api = blk_api: {
+                            const a = strIn(mo, "api") orelse strIn(p, "api") orelse "openai-completions";
+                            break :blk_api try alloc.dupe(u8, a);
+                        },
+                        .api_key = try alloc.dupe(u8, key),
+                        .auth_header = strIn(mo, "authHeader") != null or p_auth_header,
+                        .context_window = numIn(mo, "contextWindow") orelse 128000,
+                        .max_tokens = numIn(mo, "maxTokens") orelse 16384,
+                        .reasoning = boolIn(mo, "reasoning", false),
+                        .thinking_level = ThinkingLevel.defaultFor(boolIn(mo, "reasoning", false), strIn(mo, "thinkingLevel")),
+                        .thinking_format = blk_tf: {
+                            // pi models.json nests this under compat.thinkingFormat.
+                            const compat = if (mo.get("compat")) |c| blk_c: {
+                                switch (c) {
+                                    .object => |o| break :blk_c o,
+                                    else => break :blk_c null,
+                                }
+                            } else null;
+                            const tf = strIn(mo, "thinkingFormat") orelse (if (compat) |c| strIn(c, "thinkingFormat") else null) orelse break :blk_tf .default;
+                            if (std.mem.eql(u8, tf, "zai")) break :blk_tf .zai;
+                            if (std.mem.eql(u8, tf, "qwen")) break :blk_tf .qwen;
+                            if (std.mem.eql(u8, tf, "qwen-chat-template")) break :blk_tf .qwen_chat_template;
+                            break :blk_tf .default;
+                        },
+                        .supports_images = m_supports_images,
+                        .supports_reasoning_effort = triBoolIn(mo, "supportsReasoningEffort"),
+                        .thinking_level_map = blk_tm: {
+                            var map = [6]?[]u8{ null, null, null, null, null, null };
+                            if (mo.get("thinkingLevelMap")) |tm| {
+                                if (tm == .object) {
+                                    for (&map, 0..) |*slot, li| {
+                                        const lv_name = @as(ThinkingLevel, @fromBackingInt(@intCast(li))).name();
+                                        if (tm.object.get(lv_name)) |v| {
+                                            if (v == .string) slot.* = alloc.dupe(u8, v.string) catch null;
+                                        }
+                                    }
+                                }
+                            }
+                            break :blk_tm map;
+                        },
+                        .cost_input = costIn(mo, "input"),
+                        .cost_output = costIn(mo, "output"),
+                        .cost_cache_read = costIn(mo, "cacheRead"),
+                        .cost_cache_write = costIn(mo, "cacheWrite"),
+                    });
+                }
+                if (key.len > 0) alloc.free(key);
             }
-            if (key.len == 0) {
+        }
+
+        // 5. Built-in catalog providers (auth.json / env credentials), not
+        // overridden in models.json. The full generated catalog (~34 providers,
+        // ~1300 models across the four wire protocols) is embedded. Reuses the
+        // single parse from step 3 — parsing the ~300 KB catalog three times on
+        // every startup was measurable (std.json is slow; ~3x the cost).
+        if (cat_for_env.providers()) |cat_providers| {
+            for (cat_providers.items) |item| {
+                const po = switch (item) {
+                    .object => |o| o,
+                    else => continue,
+                };
+                const pid = Catalog.str(po, "id") orelse continue;
+
+                var defined = false;
+                for (provider_infos.items) |pi| {
+                    if (std.mem.eql(u8, pi.id, pid)) {
+                        defined = true;
+                        break;
+                    }
+                }
+                if (defined) continue;
+
+                var key: []u8 = "";
                 for (auth) |a| {
                     if (std.mem.eql(u8, a.provider, pid)) {
                         key = try alloc.dupe(u8, a.key);
                         break;
                     }
                 }
-            }
-            if (key.len == 0) {
-                if (cat_for_env.envVar(pid)) |env_name| {
-                    if (platform.envGet(environ, env_name)) |v| {
-                        key = try alloc.dupe(u8, std.mem.sliceTo(v, 0));
+                if (key.len == 0) {
+                    if (Catalog.str(po, "env")) |env_name| {
+                        if (platform.envGet(environ, env_name)) |v| {
+                            key = try alloc.dupe(u8, std.mem.sliceTo(v, 0));
+                        }
                     }
                 }
-            }
-
-            // Remember provider info for default-model synthesis
-            provider_infos.append(.{
-                .id = try alloc.dupe(u8, pid),
-                .base_url = try alloc.dupe(u8, p_base),
-                .api_key = try alloc.dupe(u8, key),
-                .auth_header = p_auth_header,
-            }) catch {};
-
-            const models_v = p.get("models") orelse {
-                if (key.len > 0) alloc.free(key);
-                continue;
-            };
-            const arr = switch (models_v) {
-                .array => |a| a,
-                else => {
+                const is_default = cfg.default_provider != null and
+                    std.mem.eql(u8, cfg.default_provider.?, pid);
+                if (key.len == 0 and !is_default) {
                     if (key.len > 0) alloc.free(key);
                     continue;
-                },
-            };
-
-            for (arr.items) |item| {
-                const mo = switch (item) {
-                    .object => |o| o,
-                    else => continue,
-                };
-                const mid = strIn(mo, "id") orelse continue;
-                const m_base = strIn(mo, "baseUrl") orelse p_base;
-                if (m_base.len == 0) continue; // no endpoint → unusable
-                // pi models.json `input: ["text","image"]` gates image
-                // content blocks. The field was never read here, so every
-                // custom model defaulted to supports_images=true — a
-                // text-only model (input:["text"]) then received image_url
-                // parts and GLM answered 400 1210 "messages.content.type
-                // 参数非法，取值范围 ['text']". Absent field = unknown →
-                // keep the permissive default (pi behavior).
-                const m_supports_images = blk_msi: {
-                    const iv = mo.get("input") orelse break :blk_msi true;
-                    switch (iv) {
-                        .array => |inputs| {
-                            for (inputs.items) |v| {
-                                switch (v) {
-                                    .string => |s| if (std.mem.eql(u8, s, "image")) break :blk_msi true,
-                                    else => {},
-                                }
-                            }
-                            break :blk_msi false;
-                        },
-                        else => break :blk_msi true,
-                    }
-                };
-                try cfg.models.append(.{
-                    .provider = try alloc.dupe(u8, pid),
-                    .id = try alloc.dupe(u8, mid),
-                    .name = try alloc.dupe(u8, strIn(mo, "name") orelse mid),
-                    .base_url = try alloc.dupe(u8, m_base),
-                    .api = blk_api: {
-                        const a = strIn(mo, "api") orelse strIn(p, "api") orelse "openai-completions";
-                        break :blk_api try alloc.dupe(u8, a);
-                    },
-                    .api_key = try alloc.dupe(u8, key),
-                    .auth_header = strIn(mo, "authHeader") != null or p_auth_header,
-                    .context_window = numIn(mo, "contextWindow") orelse 128000,
-                    .max_tokens = numIn(mo, "maxTokens") orelse 16384,
-                    .reasoning = boolIn(mo, "reasoning", false),
-                    .thinking_level = ThinkingLevel.defaultFor(boolIn(mo, "reasoning", false), strIn(mo, "thinkingLevel")),
-                    .thinking_format = blk_tf: {
-                        // pi models.json nests this under compat.thinkingFormat.
-                        const compat = if (mo.get("compat")) |c| blk_c: {
-                            switch (c) {
-                                .object => |o| break :blk_c o,
-                                else => break :blk_c null,
-                            }
-                        } else null;
-                        const tf = strIn(mo, "thinkingFormat") orelse (if (compat) |c| strIn(c, "thinkingFormat") else null) orelse break :blk_tf .default;
-                        if (std.mem.eql(u8, tf, "zai")) break :blk_tf .zai;
-                        if (std.mem.eql(u8, tf, "qwen")) break :blk_tf .qwen;
-                        if (std.mem.eql(u8, tf, "qwen-chat-template")) break :blk_tf .qwen_chat_template;
-                        break :blk_tf .default;
-                    },
-                    .supports_images = m_supports_images,
-                    .supports_reasoning_effort = triBoolIn(mo, "supportsReasoningEffort"),
-                    .thinking_level_map = blk_tm: {
-                        var map = [6]?[]u8{ null, null, null, null, null, null };
-                        if (mo.get("thinkingLevelMap")) |tm| {
-                            if (tm == .object) {
-                                for (&map, 0..) |*slot, li| {
-                                    const lv_name = @as(ThinkingLevel, @fromBackingInt(@intCast(li))).name();
-                                    if (tm.object.get(lv_name)) |v| {
-                                        if (v == .string) slot.* = alloc.dupe(u8, v.string) catch null;
-                                    }
-                                }
-                            }
-                        }
-                        break :blk_tm map;
-                    },
-                    .cost_input = costIn(mo, "input"),
-                    .cost_output = costIn(mo, "output"),
-                    .cost_cache_read = costIn(mo, "cacheRead"),
-                    .cost_cache_write = costIn(mo, "cacheWrite"),
-                });
-            }
-            if (key.len > 0) alloc.free(key);
-        }
-    }
-
-    // 5. Built-in catalog providers (auth.json / env credentials), not
-    // overridden in models.json. The full generated catalog (~34 providers,
-    // ~1300 models across the four wire protocols) is embedded. Reuses the
-    // single parse from step 3 — parsing the ~300 KB catalog three times on
-    // every startup was measurable (std.json is slow; ~3x the cost).
-    if (cat_for_env.providers()) |cat_providers| {
-        for (cat_providers.items) |item| {
-            const po = switch (item) {
-                .object => |o| o,
-                else => continue,
-            };
-            const pid = Catalog.str(po, "id") orelse continue;
-
-            var defined = false;
-            for (provider_infos.items) |pi| {
-                if (std.mem.eql(u8, pi.id, pid)) {
-                    defined = true;
-                    break;
                 }
-            }
-            if (defined) continue;
 
-            var key: []u8 = "";
-            for (auth) |a| {
-                if (std.mem.eql(u8, a.provider, pid)) {
-                    key = try alloc.dupe(u8, a.key);
-                    break;
-                }
-            }
-            if (key.len == 0) {
-                if (Catalog.str(po, "env")) |env_name| {
-                    if (platform.envGet(environ, env_name)) |v| {
-                        key = try alloc.dupe(u8, std.mem.sliceTo(v, 0));
+                const added = try appendCatalogModels(alloc, cfg, po, pid, key);
+                if (added == 0 and is_default) {
+                    if (cfg.default_model) |dm| {
+                        try cfg.models.append(.{
+                            .provider = try alloc.dupe(u8, pid),
+                            .id = try alloc.dupe(u8, dm),
+                            .name = try alloc.dupe(u8, dm),
+                            .base_url = try alloc.dupe(u8, Catalog.str(po, "baseUrl") orelse ""),
+                            .api = try alloc.dupe(u8, "openai-completions"),
+                            .api_key = try alloc.dupe(u8, key),
+                        });
                     }
                 }
-            }
-            const is_default = cfg.default_provider != null and
-                std.mem.eql(u8, cfg.default_provider.?, pid);
-            if (key.len == 0 and !is_default) {
                 if (key.len > 0) alloc.free(key);
-                continue;
             }
-
-            const added = try appendCatalogModels(alloc, cfg, po, pid, key);
-            if (added == 0 and is_default) {
-                if (cfg.default_model) |dm| {
-                    try cfg.models.append(.{
-                        .provider = try alloc.dupe(u8, pid),
-                        .id = try alloc.dupe(u8, dm),
-                        .name = try alloc.dupe(u8, dm),
-                        .base_url = try alloc.dupe(u8, Catalog.str(po, "baseUrl") orelse ""),
-                        .api = try alloc.dupe(u8, "openai-completions"),
-                        .api_key = try alloc.dupe(u8, key),
-                    });
-                }
-            }
-            if (key.len > 0) alloc.free(key);
         }
-    }
 
-    // 6. Synthesize settings default model if still missing
-    if (cfg.default_provider != null and cfg.default_model != null) {
-        const full = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ cfg.default_provider.?, cfg.default_model.? });
-        defer alloc.free(full);
-        if (cfg.findModel(full) == null) {
-            var base: []const u8 = "";
-            var key: []const u8 = "";
-            var auth_header = false;
-            for (provider_infos.items) |pi| {
-                if (std.mem.eql(u8, pi.id, cfg.default_provider.?)) {
-                    base = pi.base_url;
-                    key = pi.api_key;
-                    auth_header = pi.auth_header;
-                    break;
-                }
-            }
-            if (base.len == 0) {
-                if (cat_for_env.baseUrl(cfg.default_provider.?)) |bb| {
-                    base = bb;
-                    if (cat_for_env.envVar(cfg.default_provider.?)) |env_name| {
-                        if (platform.envGet(environ, env_name)) |v| {
-                            key = std.mem.sliceTo(v, 0);
-                        }
-                    }
-                }
-            }
-            if (key.len == 0) {
-                for (auth) |a| {
-                    if (std.mem.eql(u8, a.provider, cfg.default_provider.?)) {
-                        key = a.key;
+        // 6. Synthesize settings default model if still missing
+        if (cfg.default_provider != null and cfg.default_model != null) {
+            const full = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ cfg.default_provider.?, cfg.default_model.? });
+            defer alloc.free(full);
+            if (cfg.findModel(full) == null) {
+                var base: []const u8 = "";
+                var key: []const u8 = "";
+                var auth_header = false;
+                for (provider_infos.items) |pi| {
+                    if (std.mem.eql(u8, pi.id, cfg.default_provider.?)) {
+                        base = pi.base_url;
+                        key = pi.api_key;
+                        auth_header = pi.auth_header;
                         break;
                     }
                 }
-            }
-            if (base.len > 0) {
-                try cfg.models.append(.{
-                    .provider = try alloc.dupe(u8, cfg.default_provider.?),
-                    .id = try alloc.dupe(u8, cfg.default_model.?),
-                    .name = try alloc.dupe(u8, cfg.default_model.?),
-                    .base_url = try alloc.dupe(u8, base),
-                    .api = try alloc.dupe(u8, "openai-completions"),
-                    .api_key = try alloc.dupe(u8, key),
-                    .auth_header = auth_header,
-                });
+                if (base.len == 0) {
+                    if (cat_for_env.baseUrl(cfg.default_provider.?)) |bb| {
+                        base = bb;
+                        if (cat_for_env.envVar(cfg.default_provider.?)) |env_name| {
+                            if (platform.envGet(environ, env_name)) |v| {
+                                key = std.mem.sliceTo(v, 0);
+                            }
+                        }
+                    }
+                }
+                if (key.len == 0) {
+                    for (auth) |a| {
+                        if (std.mem.eql(u8, a.provider, cfg.default_provider.?)) {
+                            key = a.key;
+                            break;
+                        }
+                    }
+                }
+                if (base.len > 0) {
+                    try cfg.models.append(.{
+                        .provider = try alloc.dupe(u8, cfg.default_provider.?),
+                        .id = try alloc.dupe(u8, cfg.default_model.?),
+                        .name = try alloc.dupe(u8, cfg.default_model.?),
+                        .base_url = try alloc.dupe(u8, base),
+                        .api = try alloc.dupe(u8, "openai-completions"),
+                        .api_key = try alloc.dupe(u8, key),
+                        .auth_header = auth_header,
+                    });
+                }
             }
         }
-    }
-
 
         applyModelThinkingOverrides(self, alloc, io, self.base_dir);
         return self.models.items.len;
     }
-
 };
 
 /// Store (or update) an api_key credential in <agent-dir>/auth.json,

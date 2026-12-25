@@ -463,13 +463,17 @@ function renderGeneral(d, el, api2) {
   }, '上下文接近窗口上限时自动摘要');
   // Memory.
   toggle(el, '记忆工具', !!s.memoryEnabled, async (v) => {
-    const ok = await api2.saveSetting('memory', { enabled: v, useGlobal: s.memoryUseGlobal !== false, useProject: !!s.memoryUseProject }, 'global');
+    const ok = await api2.saveSetting('memory', { enabled: v, useGlobal: s.memoryUseGlobal !== false, useProject: !!s.memoryUseProject, allowSecret: !!s.memoryAllowSecret }, 'global');
     if (ok) data.settings.memoryEnabled = v;
   });
   toggle(el, '项目记忆', !!s.memoryUseProject, async (v) => {
-    const ok = await api2.saveSetting('memory', { enabled: s.memoryEnabled !== false, useGlobal: s.memoryUseGlobal !== false, useProject: v }, 'global');
+    const ok = await api2.saveSetting('memory', { enabled: s.memoryEnabled !== false, useGlobal: s.memoryUseGlobal !== false, useProject: v, allowSecret: !!s.memoryAllowSecret }, 'global');
     if (ok) data.settings.memoryUseProject = v;
   }, '读写 <项目>/.ycode/memory/');
+  toggle(el, '凭据豁免', !!s.memoryAllowSecret, async (v) => {
+    const ok = await api2.saveSetting('memory', { enabled: s.memoryEnabled !== false, useGlobal: s.memoryUseGlobal !== false, useProject: !!s.memoryUseProject, allowSecret: v }, 'global');
+    if (ok) data.settings.memoryAllowSecret = v;
+  }, '开启后记忆可直接存 token/密钥（默认拒绝，需 [allow-secret] 前缀）——注意会随记忆注入每轮提示词');
   // Context files.
   toggle(el, '注入上下文文件', s.contextFiles !== false, async (v) => {
     const ok = await api2.saveSetting('contextFiles', v, 'global');
@@ -775,6 +779,10 @@ function paintModelsDetail(d, detail, api2) {
   const modelRows = (preset && preset.models)
     ? preset.models.map((m) => ({ id: m.id, name: m.name || m.id, contextWindow: m.ctx || m.contextWindow || 0, maxTokens: m.max || m.maxTokens || 0, reasoning: !!m.reasoning, input: m.input || ['text'] }))
     : ((p && p.models) ? p.models.slice() : []);
+  // Vision = the model accepts image blocks. models.json stores it as the
+  // `input` array; absent field = unknown (pi behavior: permissive default),
+  // so an absent `input` reads as capable until the user unchecks it.
+  const visionEnabled = (m) => !m.input || m.input.includes('image');
 
   const tools = document.createElement('div');
   tools.className = 'models-tools';
@@ -830,7 +838,10 @@ function paintModelsDetail(d, detail, api2) {
 
   function paintModelRows() {
     modelsBox.textContent = '';
-    // Column header: the grid below is id / 显示名 / ctx / max / 推理 / (删除).
+    // Column header: the grid below is id / 显示名 / ctx / max / 识图 / 推理 / (删除).
+    // `input` decides whether the model accepts image blocks (models.json
+    // "input": ["text","image"]); without the column the capability was set
+    // by hand in the JSON file and invisible in the UI.
     const head = document.createElement('div');
     head.className = 'model-row model-head';
     const cols = [
@@ -838,6 +849,7 @@ function paintModelsDetail(d, detail, api2) {
       ['显示名', 'h-name', ''],
       ['ctx', 'h-ctx', '上下文窗口（token 数，如 1M 模型填 1000000）'],
       ['max', 'h-max', '单次回复最大输出 token（如 16384）'],
+      ['识图', 'h-vision', '识图能力（对应 models.json 的 input:["text","image"]；不勾选则模型只收文本，粘贴图片会报错或被忽略）'],
       ['推理', 'h-reason', '推理/思考模型（勾选后支持思考级别）'],
       ['', 'h-rmv', ''],
     ];
@@ -861,11 +873,17 @@ function paintModelsDetail(d, detail, api2) {
       mc.addEventListener('input', () => { m.contextWindow = parseInt(mc.value, 10) || 0; });
       const mt = document.createElement('input'); mt.className = 'sfield text m-max'; mt.placeholder = 'max'; mt.value = m.maxTokens || '';
       mt.addEventListener('input', () => { m.maxTokens = parseInt(mt.value, 10) || 0; });
+      // Vision capability: keep `input` in sync with the checkbox. Saved
+      // verbatim via set_provider, so toggling here writes models.json.
+      const mvis = document.createElement('input'); mvis.type = 'checkbox'; mvis.className = 'm-vision'; mvis.checked = visionEnabled(m); mvis.title = '识图';
+      mvis.addEventListener('change', () => {
+        m.input = mvis.checked ? ['text', 'image'] : ['text'];
+      });
       const mz = document.createElement('input'); mz.type = 'checkbox'; mz.className = 'm-reason'; mz.checked = !!m.reasoning; mz.title = '推理';
       mz.addEventListener('change', () => { m.reasoning = mz.checked; });
       const rmv = document.createElement('button'); rmv.className = 'btn ghost icon'; rmv.textContent = '✕'; rmv.title = '删除模型';
       rmv.addEventListener('click', () => { modelRows.splice(i, 1); paintModelRows(); mh.textContent = '模型（' + modelRows.length + '）'; });
-      mr.append(mk, mn, mc, mt, mz, rmv);
+      mr.append(mk, mn, mc, mt, mvis, mz, rmv);
       modelsBox.appendChild(mr);
     }
     // Long preset lists: cap the visible rows and scroll inside the box.

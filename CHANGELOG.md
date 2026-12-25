@@ -3,11 +3,54 @@
 所有显著变更都会记录在本文件。格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+
 ## [Unreleased]
 
 ### 变更
 
 - **Windows 粘贴键位**：Windows 上 `paste_clipboard` 同时绑定 **ctrl+v 与 alt+v**（`keybindings.zig` 默认表）。实测 Windows Terminal 默认把 ctrl+v 绑定为自身粘贴动作（`Terminal.PasteFromClipboard`）：图片剪贴板时 WT 不转发任何字节，ycode 收不到 ctrl+v（`0x16`）；alt+v 不受拦截、始终直达。已验证：经 ConPTY 注入 `0x16` ycode 粘贴正常（图片→临时路径 / 文本直插均工作），`INJ1` 文本注入输入框可见。README / wiki 键位表已标注 Windows 下推荐 alt+v。
+
+## [0.5.7] - 2026-12-24
+
+### 修复
+
+- **memory 凭据检测误杀中文长句**：两条根因——① `looksLikeSecret` 的关键词规则扫**全文**而非关键词之后；② 值段按**字节**累计，CJK 每字 3 字节且中文无空格 → 6 个汉字（18 字节）即越过阈值。含 token 词 + 中文说明的句子（如「access_token 走查询参数…」）被整条拒写。改为：从关键词位置起只数可打印 ASCII（`0x21..0x7f`），CJK/全角标点断段，阈值 16 → 20。
+
+### 新增
+
+- **凭据豁免双入口**：memory 写入 token/key/password 形状文本默认拒写（防明文密钥进全局记忆后每轮注入所有会话）。豁免：① 单次 `[allow-secret] ` 前缀（剥标记、**原样落盘不打码**）；② 全局开关 `"memory": {"allowSecret": true}`——TUI `/settings` 第 37 项「Memory credentials」（Enter 循环、即时生效）+ Web 设置页常规 section「凭据豁免」开关。`set_setting`/`get_settings` 全链路支持，`persistSettings` 合并写 memory 对象。
+
+### 测试
+
+- memory 单测 10 → 11；RPC 链路（默认拒 → 开 → 写成功 → 关 → 拒）、Playwright（toggle 落盘 + 热生效）、TUI PTY（37 项计数 + 搜索 + 循环落盘）三端验证。
+
+## [0.5.6] - 2026-12-24
+
+本版三件事：修掉 v0.5.5 的 edit 工具崩溃事故；模型识图能力（input:[text,image]）在 TUI/Web 全面体现；tool_search 支持中文查询。另含 Mermaid 图渲染与 Session share 设置项移除。
+
+### 修复
+
+- **edit 工具双重释放崩溃（v0.5.5 线上事故）**：`applyEditsDetailed` 在 3 处「手动清理 + `return error`」——Zig 的 `return error` 会执行所有 `errdefer`，同一内存被 free 两次（`malloc: pointer being freed was not allocated`，TUI 直接崩溃）。触发条件：某次 edit 的 `oldText` 与 `newText` 相同（NoChange 路径）或 `oldText` 为空。修法：每个资源只保留一个释放点，全部交给 `errdefer`；回归测试改用 `std.testing.allocator`（旧测试全用 ArenaAllocator，free 是空操作，永远测不出来），并把修复前的函数体拼回去反向验证会 `panic: double free`。
+- **tool_search 中文查询完全失效**：`normalizeText` 只保留 ASCII 字母数字，中文查询（如「截图」）分词后为 0 个 token，BM25 ranker 直接返回空——中文用户永远无法通过名称或中文描述发现 deferred/codemode MCP 工具。修复：非 ASCII 字母保留为完整 UTF-8 序列（全角标点仍作分隔符）；CJK 词段按「单字 + 相邻二字组合」分词（无词典近似 Intl.Segmenter，召回优先）；查询侧补过归一化（顺带修复 camelCase 查询不拆词的既有 bug）。
+- **Linux 构建**：全部 test 模块显式 `link_libc`（"dependency on libc must be explicitly specified"）。
+
+### 新增
+
+- **模型识图能力（`input:["text","image"]`）三处体现**：Web 设置页模型行新增「识图」checkbox 列（取消勾选保存后 `models.json` 的 `input` 落盘为 `["text"]`）；`availableModels` 响应带 `supportsImages` 字段，模型下拉显示 `txt · 无识图` 标记 + title 提示；TUI 模型行显示 `识图 262K` 能力标签，text-only 模型加 `[text]` 标记，模型搜索支持按 image/text 过滤。
+- **Mermaid → Unicode 图渲染**：新模块 `src/ui/mermaid.zig`，flowchart/sequence 图紧凑渲染为终端字符图，其余类型回退源码显示；`MermaidMode` 设置项 off/final/streaming 三档；TUI 设置页可切换；`test:mermaid` 10 项 + PTY e2e 3/3。
+- **发布流程**：CI 移除（免费 runner 15 分钟硬墙 + linux libc 差异，发布本就全走本地 `tools/release.sh`）。
+
+### 移除
+
+- **Session share destination 设置项**：`/share` 从未实现，国内网络用不上——config/TUI/RPC 整链路删除，设置页保持 36 项。
+
+### 测试
+
+- `tools/tool_search_cjk_e2e.py`：PTY + mock MCP（中文描述的 deferred 工具）+ 中文查询 e2e；反向验证旧代码 FAIL。
+- `tools/edit_nochange_e2e.py`：真实 TUI + mock 模型复现 v0.5.5 崩溃路径。
+- `tools/mermaid_e2e.py`：PTY e2e 3/3。
+- 识图能力 Playwright 无头浏览器验证（下拉 title、设置页 checkbox、保存落盘）。
+
 
 ## [0.5.5] - 2026-12-23
 

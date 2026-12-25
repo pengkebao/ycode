@@ -2414,7 +2414,7 @@ pub fn main(init: std.process.Init) !void {
         else
             null;
         defer if (proj_ycode) |p| alloc.free(p);
-        memory_tool.installSettings(alloc, io, cfg.memory_enabled, cfg.memory_use_global, cfg.memory_use_project and project_trusted, proj_ycode);
+        memory_tool.installSettings(alloc, io, cfg.memory_enabled, cfg.memory_use_global, cfg.memory_use_project and project_trusted, proj_ycode, cfg.memory_allow_secret);
         var mem_paths = memory_mod.Paths.init(alloc, cfg.base_dir) catch null;
         if (mem_paths) |*mp| {
             defer mp.deinit();

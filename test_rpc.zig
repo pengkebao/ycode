@@ -158,8 +158,8 @@ test "jsonMcpServer: env values with colons/special chars stay valid JSON" {
     // became invalid JSON and the web page's JSON.parse silently dropped
     // it (settings page stuck on "loading…" forever).
     const mcp = @import("src/core/mcp.zig");
-    var env: [1]mcp.EnvVar = .{ .{ .key = "NODE_PATH", .value = "/Users/x/node_modules" } };
-    var args: [1][]const u8 = .{ "--headless" };
+    var env: [1]mcp.EnvVar = .{.{ .key = "NODE_PATH", .value = "/Users/x/node_modules" }};
+    var args: [1][]const u8 = .{"--headless"};
     const cfg = mcp.ServerConfig{
         .name = "playwright",
         .command = "node",
@@ -247,8 +247,7 @@ test "resolveProjectPath: trailing slash collapses" {
     try std.testing.expectEqualStrings("/tmp/y", p.?);
 }
 
-test "resolveProjectPath: ~ expands to HOME"
-{
+test "resolveProjectPath: ~ expands to HOME" {
     const alloc = std.testing.allocator;
     if (@import("builtin").os.tag == .windows) {
         // Windows Environ.block is a GlobalBlock: .empty reads NOTHING,
@@ -289,21 +288,19 @@ test "resolveProjectPath: Windows drive path survives (cross-build check)" {
     // on a Windows target; on POSIX builds this exercises the POSIX path
     // with the same input shape. The regression it guards: normalizePath
     // tokenizes on '/' only and would turn "D:\ycode" into "/D:\ycode".
+    // Since dcf0579 the winShape check runs BEFORE the join on BOTH builds:
+    // a typed "D:\ycode" parses by Windows rules (drive-absolute, kept as
+    // typed) even under a POSIX base — that is the documented intent
+    // ("a typed C:\x must parse by Windows rules even under a POSIX test
+    // base"), so the expectation is the same on every platform.
     const alloc = std.testing.allocator;
     const rpc = try testRpcWithCfg(alloc, std.process.Environ.empty);
     defer freeTestCfg(alloc, rpc);
     const p = rpc.resolveProjectPath("/home/u/proj", "D:\\ycode");
     defer alloc.free(p.?);
-    if (@import("builtin").os.tag == .windows) {
-        try std.testing.expectEqualStrings("D:\\ycode", p.?);
-    } else {
-        // POSIX: "D:\ycode" is a relative name (backslash is a normal char)
-        // → joined under base.
-        try std.testing.expectEqualStrings("/home/u/proj/D:\\ycode", p.?);
-    }
+    try std.testing.expectEqualStrings("D:\\ycode", p.?);
 }
-test "resolveProjectPath: Windows drive-absolute NOT double-prefixed"
-{
+test "resolveProjectPath: Windows drive-absolute NOT double-prefixed" {
     // THE GUI BUG (2026-12-23): the rebuild prepended the root ("C:\")
     // and then re-appended the tokenized drive component ("C:"),
     // turning the typed path "C:\\Users\\Administrator\\test" into
@@ -327,8 +324,7 @@ test "resolveProjectPath: Windows drive-absolute NOT double-prefixed"
     }
 }
 
-test "resolveProjectPath: Windows relative joins base with native separator"
-{
+test "resolveProjectPath: Windows relative joins base with native separator" {
     const alloc = std.testing.allocator;
     const rpc = try testRpcWithCfg(alloc, std.process.Environ.empty);
     defer freeTestCfg(alloc, rpc);
@@ -340,8 +336,7 @@ test "resolveProjectPath: Windows relative joins base with native separator"
     try std.testing.expectEqualStrings("C:\\Users\\Administrator\\test", p2.?);
 }
 
-test "resolveProjectPath: Windows UNC absolute survives"
-{
+test "resolveProjectPath: Windows UNC absolute survives" {
     const alloc = std.testing.allocator;
     const rpc = try testRpcWithCfg(alloc, std.process.Environ.empty);
     defer freeTestCfg(alloc, rpc);
@@ -350,8 +345,7 @@ test "resolveProjectPath: Windows UNC absolute survives"
     try std.testing.expectEqualStrings("\\\\srv\\share\\proj", p.?);
 }
 
-test "resolveProjectPath: Windows rooted path inherits base drive"
-{
+test "resolveProjectPath: Windows rooted path inherits base drive" {
     // "\tmp\x" is ROOTED (drive-less): the project lands on the base's
     // drive ("C:"), not on whatever drive the process happens to run on.
     const alloc = std.testing.allocator;
@@ -362,8 +356,7 @@ test "resolveProjectPath: Windows rooted path inherits base drive"
     try std.testing.expectEqualStrings("C:\\tmp\\x", p.?);
 }
 
-test "resolveProjectPath: bare drive root keeps its separator"
-{
+test "resolveProjectPath: bare drive root keeps its separator" {
     // "D:\\" must stay "D:\\": stripping the trailing separator would
     // leave the drive-relative "D:" (isAbsoluteWindows == false),
     // which a later call would join under the base as junk.

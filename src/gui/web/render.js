@@ -666,7 +666,15 @@ export class Renderer {
       for (const m of ms) {
         const o = this.doc.createElement('option');
         const ref = `${m.provider}/${m.id}`;
-        o.value = ref; o.textContent = m.id;
+        o.value = ref;
+        // Tag the vision capability (get_available_models supportsImages) so a
+        // text-only model is recognisable at a glance — e.g. before pasting
+        // an image into it. Native <select> options can't style a badge, so
+        // the marker is plain text.
+        o.textContent = m.supportsImages ? m.id : `${m.id} · 无识图`;
+        o.title = m.supportsImages
+          ? `${m.id} — 支持识图`
+          : `${m.id} — 仅文本（粘贴图片会报错/被忽略）`;
         g.appendChild(o);
       }
       sel.appendChild(g);

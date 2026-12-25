@@ -89,7 +89,6 @@ pub fn isAbortedGlobal() bool {
 /// fully self-contained — it only reaches out to the thread-safe
 /// `store.recordUsage` — so it never touches live session state.
 pub const CacheWarmer = struct {
-
     /// The snapshot the worker re-sends. Owned by the WORKER (c_allocator) so
     /// the worker always frees it on exit — the main thread never frees it,
     /// which removes the free/clone race when a new request replaces a live run.
@@ -392,7 +391,7 @@ pub const CacheWarmer = struct {
 
         var wire = std.array_list.Managed(ai.OpenAiProvider.ChatMessage).init(alloc);
         defer wire.deinit();
-        wire.append(.{ .role = .system, .blocks = &.{ .{ .text = snap.sys_prompt } } }) catch return;
+        wire.append(.{ .role = .system, .blocks = &.{.{ .text = snap.sys_prompt }} }) catch return;
         // Mirror Session.buildWireMessages EXACTLY so the warm request reuses
         // the real request's cache entry (the prompt is the cache key).
         const keep_images = snap.model.supports_images and !snap.block_images;
@@ -482,7 +481,8 @@ pub const CacheWarmer = struct {
 
         if (usage) |u| {
             if (snap.store) |st| {
-                const usage_json = std.fmt.allocPrint(alloc,
+                const usage_json = std.fmt.allocPrint(
+                    alloc,
                     "{{\"input\":{d},\"output\":{d},\"cacheRead\":{d},\"cacheWrite\":{d},\"total\":{d},\"cost\":{{\"total\":{d:.6}}}}}",
                     .{ u.input, u.output, u.cache_read, u.cache_write, u.total, u.cost },
                 ) catch return;
@@ -502,30 +502,56 @@ const loop_guard_block_at: u32 = 6;
 /// excluded). Used by the cache warmer's isCurrent prefix check.
 fn messageHash(m: *const msg.Message) u64 {
     var h: u64 = 0xcbf29ce484222325;
-    h ^= @as(u8, @intFromEnum(m.role));
+    h ^= @as(u8, @backingInt(m.role));
     h *= 0x100000001b3;
     for (m.blocks.items) |b| {
         var tag: u8 = 0;
         var s: []const u8 = "";
         switch (b) {
-            .text => |t| { tag = 1; s = t; },
-            .thinking => |t| { tag = 2; s = t; },
+            .text => |t| {
+                tag = 1;
+                s = t;
+            },
+            .thinking => |t| {
+                tag = 2;
+                s = t;
+            },
             .tool_call => |tc| {
                 tag = 3;
-                h ^= tag; h *= 0x100000001b3;
-                for (tc.id) |c| { h ^= c; h *= 0x100000001b3; }
-                for (tc.name) |c| { h ^= c; h *= 0x100000001b3; }
-                for (tc.arguments) |c| { h ^= c; h *= 0x100000001b3; }
+                h ^= tag;
+                h *= 0x100000001b3;
+                for (tc.id) |c| {
+                    h ^= c;
+                    h *= 0x100000001b3;
+                }
+                for (tc.name) |c| {
+                    h ^= c;
+                    h *= 0x100000001b3;
+                }
+                for (tc.arguments) |c| {
+                    h ^= c;
+                    h *= 0x100000001b3;
+                }
                 continue;
             },
             .tool_result => |tr| {
                 tag = 4;
-                h ^= tag; h *= 0x100000001b3;
-                for (tr.tool_call_id) |c| { h ^= c; h *= 0x100000001b3; }
-                for (tr.content) |c| { h ^= c; h *= 0x100000001b3; }
+                h ^= tag;
+                h *= 0x100000001b3;
+                for (tr.tool_call_id) |c| {
+                    h ^= c;
+                    h *= 0x100000001b3;
+                }
+                for (tr.content) |c| {
+                    h ^= c;
+                    h *= 0x100000001b3;
+                }
                 continue;
             },
-            .image => |img| { tag = 5; s = img.mime; },
+            .image => |img| {
+                tag = 5;
+                s = img.mime;
+            },
         }
         h ^= tag;
         h *= 0x100000001b3;
@@ -674,11 +700,11 @@ pub const JsonSink = struct {
 
     /// Free the ctx allocated by `toFile`. Call once the session is done.
     pub fn deinit(self: JsonSink, alloc: std.mem.Allocator) void {
-        alloc.destroy(@as(*FileCtx, @alignCast(@ptrCast(self.ctx))));
+        alloc.destroy(@as(*FileCtx, @ptrCast(@alignCast(self.ctx))));
     }
 
     fn fileSinkWrite(ctx: ?*anyopaque, line: []const u8) void {
-        const c: *FileCtx = @alignCast(@ptrCast(ctx.?));
+        const c: *FileCtx = @ptrCast(@alignCast(ctx.?));
         c.file.writeStreamingAll(c.io, line) catch {};
         c.file.writeStreamingAll(c.io, "\n") catch {};
     }
@@ -1056,7 +1082,13 @@ pub const Session = struct {
             .registry = registry,
             .provider = provider,
             .context = try msg.Context.init(alloc, system_prompt),
-            .exec_ctx = .{ .alloc = alloc, .io = io, .cwd = cwd, .abort_check = abortCheckCtx, .registry = registry,  },
+            .exec_ctx = .{
+                .alloc = alloc,
+                .io = io,
+                .cwd = cwd,
+                .abort_check = abortCheckCtx,
+                .registry = registry,
+            },
             .cwd_owned = false,
             .thinking_level = model.thinking_level,
         };
@@ -1066,9 +1098,6 @@ pub const Session = struct {
         s.system_blocks = .{.{ .text = s.context.system_prompt }};
         return s;
     }
-
-
-
 
     /// Set the cache-warming mode (settings.json "cacheWarming"). Called from
     /// each entry point after Session.init; a later change stops any running
@@ -1651,7 +1680,7 @@ pub const Session = struct {
     };
 
     fn onToolOutput(data: []const u8, ctx: *anyopaque) void {
-        const ltc: *LiveToolCtx = @alignCast(@ptrCast(ctx));
+        const ltc: *LiveToolCtx = @ptrCast(@alignCast(ctx));
         const s = ltc.session;
         // Plain print mode: nobody consumes live output; skip accumulation.
         if (!s.record_turn_events and s.json_sink == null) return;
@@ -1836,7 +1865,8 @@ pub const Session = struct {
 
     fn jsonUsage(self: *Session) []const u8 {
         const u = self.stream_usage orelse return "null";
-        return std.fmt.allocPrint(self.alloc,
+        return std.fmt.allocPrint(
+            self.alloc,
             "{{\"input\":{d},\"output\":{d},\"cacheRead\":{d},\"cacheWrite\":{d},\"total\":{d},\"context\":{d},\"cost\":{{\"total\":{d:.6}}}}}",
             .{ u.input, u.output, u.cache_read, u.cache_write, u.total, u.context, u.cost },
         ) catch return "null";
@@ -2202,14 +2232,13 @@ pub const Session = struct {
     /// re-judged by the same pattern list).
     // ---- plan mode: read-only bash filtering (qmx/pi-plan-mode parity) ----
     const SAFE_BASH = [_][]const u8{
-        "cat",  "ls", "grep", "find", "head", "tail", "wc", "pwd", "echo",
-        "printf", "file", "stat", "du", "df", "which", "type", "env",
-        "printenv", "uname", "whoami", "date",
+        "cat",    "ls",     "grep", "find", "head", "tail",  "wc",   "pwd", "echo",
+        "printf", "file",   "stat", "du",   "df",   "which", "type", "env", "printenv",
+        "uname",  "whoami", "date",
     };
     const MUTATING_GIT = [_][]const u8{
-        "git commit", "git push", "git pull", "git merge", "git rebase",
-        "git reset", "git cherry-pick", "git branch -D", "git branch -d",
-        "git tag -d",
+        "git commit", "git push",        "git pull",      "git merge",     "git rebase",
+        "git reset",  "git cherry-pick", "git branch -D", "git branch -d", "git tag -d",
     };
 
     /// Is this bash command read-only enough for plan mode? Safe iff: no
@@ -2845,396 +2874,398 @@ pub const Session = struct {
                     _ = try self.drainSteeringIntoContext();
                 }
 
-            // Build wire messages
-            var wire_msgs = std.array_list.Managed(ai.OpenAiProvider.ChatMessage).init(self.alloc);
-            defer wire_msgs.deinit();
-            try self.buildWireMessages(&wire_msgs);
+                // Build wire messages
+                var wire_msgs = std.array_list.Managed(ai.OpenAiProvider.ChatMessage).init(self.alloc);
+                defer wire_msgs.deinit();
+                try self.buildWireMessages(&wire_msgs);
 
-            // Build tools: the override list (plan mode / setActiveTools)
-            // wins; otherwise every active tool is declared.
-            const tools_json = if (self.active_tool_override) |ov|
-                try self.registry.toolSchemasJsonAllow(self.alloc, ov.items)
-            else
-                try self.registry.toolSchemasJson(self.alloc);
-            defer self.alloc.free(tools_json);
+                // Build tools: the override list (plan mode / setActiveTools)
+                // wins; otherwise every active tool is declared.
+                const tools_json = if (self.active_tool_override) |ov|
+                    try self.registry.toolSchemasJsonAllow(self.alloc, ov.items)
+                else
+                    try self.registry.toolSchemasJson(self.alloc);
+                defer self.alloc.free(tools_json);
 
-            // Streaming buffers
-            var text_buf = std.array_list.Managed(u8).init(self.alloc);
-            var thinking_buf = std.array_list.Managed(u8).init(self.alloc);
-            var tool_calls = std.array_list.Managed(msg.ToolCall).init(self.alloc);
-            self.stream_text = &text_buf;
-            self.stream_thinking = &thinking_buf;
-            self.stream_tools = &tool_calls;
-            self.stream_usage = null;
-            self.stream_finish = null;
-            self.tool_args_last_ms = 0;
-            self.tool_args_last_len = 0;
+                // Streaming buffers
+                var text_buf = std.array_list.Managed(u8).init(self.alloc);
+                var thinking_buf = std.array_list.Managed(u8).init(self.alloc);
+                var tool_calls = std.array_list.Managed(msg.ToolCall).init(self.alloc);
+                self.stream_text = &text_buf;
+                self.stream_thinking = &thinking_buf;
+                self.stream_tools = &tool_calls;
+                self.stream_usage = null;
+                self.stream_finish = null;
+                self.tool_args_last_ms = 0;
+                self.tool_args_last_len = 0;
 
-            if (events.getGlobal()) |bus| bus.emit(.{ .message_start = .{ .role = "assistant" } });
-            self.jsonEvent("{{\"type\":\"message_start\",\"message\":{{\"role\":\"assistant\"}}}}", .{});
+                if (events.getGlobal()) |bus| bus.emit(.{ .message_start = .{ .role = "assistant" } });
+                self.jsonEvent("{{\"type\":\"message_start\",\"message\":{{\"role\":\"assistant\"}}}}", .{});
 
-            // Fresh error text per round: a transport failure never fills the
-            // provider buffer, so clear any stale detail from a prior round.
-            round_provider.setLastError(null);
+                // Fresh error text per round: a transport failure never fills the
+                // provider buffer, so clear any stale detail from a prior round.
+                round_provider.setLastError(null);
 
-            // Call LLM (retries + abort-aware, see openai.zig). Non-vision
-            // models get the image-free wire copy (history keeps the image).
-            // Settings "Block images" (pi images.blockImages) strips image
-            // blocks from every request even when the model has vision.
-            const wire: []ai.OpenAiProvider.ChatMessage = if (round_model.supports_images and !tools.image_policy.block_images) wire_msgs.items else self.withoutImages(wire_msgs.items, tools.image_policy.block_images);
+                // Call LLM (retries + abort-aware, see openai.zig). Non-vision
+                // models get the image-free wire copy (history keeps the image).
+                // Settings "Block images" (pi images.blockImages) strips image
+                // blocks from every request even when the model has vision.
+                const wire: []ai.OpenAiProvider.ChatMessage = if (round_model.supports_images and !tools.image_policy.block_images) wire_msgs.items else self.withoutImages(wire_msgs.items, tools.image_policy.block_images);
 
-            // Cache warming (pi streamFn wraps the send): start/replace the
-            // warmer with a snapshot of THIS request before sending it, so the
-            // entry it writes stays alive if the run stalls or settles.
-            self.cache_warmer.start(self, self.last_prompt_tokens, tools_json);
+                // Cache warming (pi streamFn wraps the send): start/replace the
+                // warmer with a snapshot of THIS request before sending it, so the
+                // entry it writes stays alive if the run stalls or settles.
+                self.cache_warmer.start(self, self.last_prompt_tokens, tools_json);
 
-            aiprovider.streamDispatch(
-                round_provider,
-                round_model.id,
-                wire,
-                tools_json,
-                round_model.supports_images,
-                round_thinking,
-                .{
-                    .format = round_model.thinking_format,
-                    .map = &round_model.thinking_level_map,
-                    .reasoning = round_model.reasoning,
-                    .supports_effort = round_model.supports_reasoning_effort,
-                },
-                round_model.max_tokens,
-                self,
-            ) catch |e| {
-                if (e == error.Aborted) {
-                    self.finalizeAbortedRound(&text_buf, &thinking_buf, &tool_calls);
-                } else if (!overflow_recovered and compact.isOverflowError(round_provider.lastErrorText())) {
-                    // Context overflow recovery (pi _checkCompaction →
-                    // _runAutoCompaction("overflow", willRetry=true)): the
-                    // failed request produced no assistant message (pi omits
-                    // it), so compact and retry the same round exactly once.
-                    overflow_recovered = true;
-                    text_buf.deinit();
-                    thinking_buf.deinit();
-                    tool_calls.deinit();
-                    self.emit(.tool_info, "\n[auto-compact: context overflow — compacting and retrying]\n");
-                    _ = self.runCompactionReasoned(null, "overflow") catch {};
-                    continue; // rebuild wire messages against the compacted context
-                } else if (self.retry_cfg.enabled and isRetryableTransportError(e, round_provider.lastErrorText()) and self.retry_attempt < self.retry_cfg.max_retries) {
-                    // pi retryAssistantCall: a transient transport failure
-                    // (connect refused, stream drop, 5xx) retries at the AGENT
-                    // layer too — the provider already retried 3× with short
-                    // backoff; this second budget (3×, 2s/4s/8s) survives a
-                    // gateway blip lasting tens of seconds without killing
-                    // the turn. The failed round left no assistant message,
-                    // so the same round is rebuilt and re-requested.
-                    self.retry_attempt += 1;
-                    text_buf.deinit();
-                    thinking_buf.deinit();
-                    tool_calls.deinit();
-                    // The provider's lastErrorText carries the concrete
-                    // reason (HTTP status + server body, or the transport
-                    // error name) — show it so a retry is never a mystery.
-                    var detail_buf: [512]u8 = undefined;
-                    const detail = sse.formatDetail(round_provider.lastErrorText(), &detail_buf, 300);
-                    const en = @errorName(e);
-                    var what_buf: [400]u8 = undefined;
-                    const what_full = if (detail.len > 0)
-                        std.fmt.bufPrint(&what_buf, "{s}: {s}", .{ en, detail }) catch en
-                    else
-                        en;
-                    var rb: [1024]u8 = undefined;
-                    const rmsg = std.fmt.bufPrint(&rb, "\n[connection lost ({s}) — retrying {d}/{d}]\n", .{ what_full, self.retry_attempt, self.retry_cfg.max_retries }) catch "\n[connection lost — retrying]\n";
-                    self.emit(.tool_info, rmsg);
-                    const delay_ms = self.retry_cfg.agentDelayMs(self.retry_attempt);
-                    if (!self.retrySleep(self.retry_attempt, self.retry_cfg.max_retries, delay_ms, what_full)) {
+                aiprovider.streamDispatch(
+                    round_provider,
+                    round_model.id,
+                    wire,
+                    tools_json,
+                    round_model.supports_images,
+                    round_thinking,
+                    .{
+                        .format = round_model.thinking_format,
+                        .map = &round_model.thinking_level_map,
+                        .reasoning = round_model.reasoning,
+                        .supports_effort = round_model.supports_reasoning_effort,
+                    },
+                    round_model.max_tokens,
+                    self,
+                ) catch |e| {
+                    if (e == error.Aborted) {
+                        self.finalizeAbortedRound(&text_buf, &thinking_buf, &tool_calls);
+                    } else if (!overflow_recovered and compact.isOverflowError(round_provider.lastErrorText())) {
+                        // Context overflow recovery (pi _checkCompaction →
+                        // _runAutoCompaction("overflow", willRetry=true)): the
+                        // failed request produced no assistant message (pi omits
+                        // it), so compact and retry the same round exactly once.
+                        overflow_recovered = true;
                         text_buf.deinit();
                         thinking_buf.deinit();
                         tool_calls.deinit();
-                        outcome_ptr.* = "aborted";
-                        return error.Aborted;
-                    }
-                    if (self.isAborted()) {
+                        self.emit(.tool_info, "\n[auto-compact: context overflow — compacting and retrying]\n");
+                        _ = self.runCompactionReasoned(null, "overflow") catch {};
+                        continue; // rebuild wire messages against the compacted context
+                    } else if (self.retry_cfg.enabled and isRetryableTransportError(e, round_provider.lastErrorText()) and self.retry_attempt < self.retry_cfg.max_retries) {
+                        // pi retryAssistantCall: a transient transport failure
+                        // (connect refused, stream drop, 5xx) retries at the AGENT
+                        // layer too — the provider already retried 3× with short
+                        // backoff; this second budget (3×, 2s/4s/8s) survives a
+                        // gateway blip lasting tens of seconds without killing
+                        // the turn. The failed round left no assistant message,
+                        // so the same round is rebuilt and re-requested.
+                        self.retry_attempt += 1;
                         text_buf.deinit();
                         thinking_buf.deinit();
                         tool_calls.deinit();
-                        outcome_ptr.* = "aborted";
-                        return error.Aborted;
+                        // The provider's lastErrorText carries the concrete
+                        // reason (HTTP status + server body, or the transport
+                        // error name) — show it so a retry is never a mystery.
+                        var detail_buf: [512]u8 = undefined;
+                        const detail = sse.formatDetail(round_provider.lastErrorText(), &detail_buf, 300);
+                        const en = @errorName(e);
+                        var what_buf: [400]u8 = undefined;
+                        const what_full = if (detail.len > 0)
+                            std.fmt.bufPrint(&what_buf, "{s}: {s}", .{ en, detail }) catch en
+                        else
+                            en;
+                        var rb: [1024]u8 = undefined;
+                        const rmsg = std.fmt.bufPrint(&rb, "\n[connection lost ({s}) — retrying {d}/{d}]\n", .{ what_full, self.retry_attempt, self.retry_cfg.max_retries }) catch "\n[connection lost — retrying]\n";
+                        self.emit(.tool_info, rmsg);
+                        const delay_ms = self.retry_cfg.agentDelayMs(self.retry_attempt);
+                        if (!self.retrySleep(self.retry_attempt, self.retry_cfg.max_retries, delay_ms, what_full)) {
+                            text_buf.deinit();
+                            thinking_buf.deinit();
+                            tool_calls.deinit();
+                            outcome_ptr.* = "aborted";
+                            return error.Aborted;
+                        }
+                        if (self.isAborted()) {
+                            text_buf.deinit();
+                            thinking_buf.deinit();
+                            tool_calls.deinit();
+                            outcome_ptr.* = "aborted";
+                            return error.Aborted;
+                        }
+                        continue; // rebuild wire messages, re-request the round
+                    } else {
+                        // Keep what streamed before the failure on screen.
+                        self.recordText(.thinking, thinking_buf.items);
+                        self.recordText(.text, text_buf.items);
+                        // Transport failure (no HTTP response at all): the
+                        // provider buffer is empty, so store a readable reason.
+                        var tb: [128]u8 = undefined;
+                        const tmsg = std.fmt.bufPrint(&tb, "transport error: {s}", .{@errorName(e)}) catch "transport error";
+                        if (verbose) std.debug.print("[verbose] transport error: {s}\n", .{tmsg});
+                        round_provider.setLastErrorIfEmpty(tmsg);
+                        const le = round_provider.lastErrorText();
+                        if (le.len > 0) {
+                            if (self.last_error_message) |old| self.alloc.free(old);
+                            self.last_error_message = self.alloc.dupe(u8, le) catch null;
+                        }
                     }
-                    continue; // rebuild wire messages, re-request the round
-                } else {
-                    // Keep what streamed before the failure on screen.
-                    self.recordText(.thinking, thinking_buf.items);
-                    self.recordText(.text, text_buf.items);
-                    // Transport failure (no HTTP response at all): the
-                    // provider buffer is empty, so store a readable reason.
-                    var tb: [128]u8 = undefined;
-                    const tmsg = std.fmt.bufPrint(&tb, "transport error: {s}", .{@errorName(e)}) catch "transport error";
-                    if (verbose) std.debug.print("[verbose] transport error: {s}\n", .{tmsg});
-                    round_provider.setLastErrorIfEmpty(tmsg);
-                    const le = round_provider.lastErrorText();
-                    if (le.len > 0) {
-                        if (self.last_error_message) |old| self.alloc.free(old);
-                        self.last_error_message = self.alloc.dupe(u8, le) catch null;
-                    }
+                    text_buf.deinit();
+                    thinking_buf.deinit();
+                    tool_calls.deinit();
+                    if (e == error.Aborted) return;
+                    return e;
+                };
+
+                // Build assistant message: thinking → text → tool_calls
+                var assistant_msg = msg.Message.init(self.alloc);
+                defer assistant_msg.deinit();
+                assistant_msg.role = .assistant;
+                assistant_msg.timestamp_ms = ss.nowMs(self.io);
+                assistant_msg.provider = self.alloc.dupe(u8, round_model.provider) catch null;
+                assistant_msg.model_id = self.alloc.dupe(u8, round_model.id) catch null;
+                if (self.stream_usage) |u| {
+                    assistant_msg.usage = u;
+                    self.totals.add(u);
+                    // A real response arrived: the context size is known again.
+                    self.context_unknown = false;
+                    self.last_prompt_tokens = u.input + u.cache_read + u.cache_write;
+                }
+                self.recordText(.thinking, thinking_buf.items);
+                self.recordText(.text, text_buf.items);
+                if (thinking_buf.items.len > 0) {
+                    try assistant_msg.blocks.append(.{ .thinking = try thinking_buf.toOwnedSlice() });
+                }
+                if (text_buf.items.len > 0) {
+                    try assistant_msg.blocks.append(.{ .text = try text_buf.toOwnedSlice() });
+                }
+                for (tool_calls.items) |tc| {
+                    try assistant_msg.blocks.append(.{ .tool_call = tc });
                 }
                 text_buf.deinit();
                 thinking_buf.deinit();
                 tool_calls.deinit();
-                if (e == error.Aborted) return;
-                return e;
-            };
 
-            // Build assistant message: thinking → text → tool_calls
-            var assistant_msg = msg.Message.init(self.alloc);
-            defer assistant_msg.deinit();
-            assistant_msg.role = .assistant;
-            assistant_msg.timestamp_ms = ss.nowMs(self.io);
-            assistant_msg.provider = self.alloc.dupe(u8, round_model.provider) catch null;
-            assistant_msg.model_id = self.alloc.dupe(u8, round_model.id) catch null;
-            if (self.stream_usage) |u| {
-                assistant_msg.usage = u;
-                self.totals.add(u);
-                // A real response arrived: the context size is known again.
-                self.context_unknown = false;
-                self.last_prompt_tokens = u.input + u.cache_read + u.cache_write;
-            }
-            self.recordText(.thinking, thinking_buf.items);
-            self.recordText(.text, text_buf.items);
-            if (thinking_buf.items.len > 0) {
-                try assistant_msg.blocks.append(.{ .thinking = try thinking_buf.toOwnedSlice() });
-            }
-            if (text_buf.items.len > 0) {
-                try assistant_msg.blocks.append(.{ .text = try text_buf.toOwnedSlice() });
-            }
-            for (tool_calls.items) |tc| {
-                try assistant_msg.blocks.append(.{ .tool_call = tc });
-            }
-            text_buf.deinit();
-            thinking_buf.deinit();
-            tool_calls.deinit();
-
-            const aborted = self.isAborted();
-            if (aborted) {
-                // The SSE loop returns cleanly on ESC (sse.zig / openai.zig),
-                // so we arrive here with partially streamed text and/or
-                // truncated tool-call JSON. Always record stop_reason="aborted"
-                // (never "toolUse") so buildWireMessages skips this incomplete
-                // turn on replay (pi transform-messages.js parity) instead of
-                // sending broken tool-call JSON that triggers HTTP 500 forever.
-                if (assistant_msg.blocks.items.len > 0) {
-                    assistant_msg.stop_reason = msg.Message.allocStr(self.alloc, "aborted");
-                    try self.appendAndRecord(&assistant_msg);
-                    self.jsonAssistantEnd(&assistant_msg);
-                    if (n_tool_calls_pending(&assistant_msg) > 0) {
-                        self.appendAbortedToolResults(&assistant_msg);
-                    }
-                }
-                self.emit(.tool_info, "\n[interrupted]\n");
-                outcome_ptr.* = "aborted";
-                return;
-            }
-            if (assistant_msg.blocks.items.len == 0) {
-                // The provider "succeeded" but produced nothing (truncated
-                // stream, gateway hiccup). pi auto-retries transient provider
-                // failures (settings.retry, default 3, exponential backoff);
-                // the failed round left no assistant message in the context,
-                // so the same round is simply rebuilt and re-requested.
-                if (self.retry_cfg.enabled and self.retry_attempt < self.retry_cfg.max_retries) {
-                    self.retry_attempt += 1;
-                    const delay_ms = Session.emptyRetryDelayMs(self.retry_attempt);
-                    var rb: [64]u8 = undefined;
-                    const rmsg = std.fmt.bufPrint(&rb, "\n[empty response — retrying ({d}/{d})]\n", .{ self.retry_attempt, self.retry_cfg.max_retries }) catch "\n[empty response — retrying]\n";
-                    self.emit(.tool_info, rmsg);
-                    if (!self.retrySleep(self.retry_attempt, self.retry_cfg.max_retries, delay_ms, "empty response")) {
-                        outcome_ptr.* = "aborted";
-                        return;
-                    }
-                    continue;
-                }
-                outcome_ptr.* = "error";
-                return error.EmptyResponse;
-            }
-            // A real response arrived: the transient-failure budget resets.
-            self.retry_attempt = 0;
-            // pi isRecoverableLength: the round was cut by
-            // finish_reason=length below the model's output limit — usually
-            // context pressure or provider-side truncation. One bounded
-            // compact-and-retry, like the overflow path above.
-            if (self.isRecoverableLength()) {
-                self.length_recovered = true;
-                self.emit(.tool_info, "\n[length-truncated response — compacting and retrying]\n");
-                _ = self.runCompactionReasoned(null, "length") catch {};
-                continue;
-            }
-            // Validate every tool call's arguments before persisting or running:
-            // a truncated response (finish_reason=length or gateway cut-off) can
-            // leave incomplete JSON (e.g. missing closing quote). Never execute
-            // truncated calls and never store malformed JSON that would break
-            // every subsequent request with HTTP 500.
-            var has_invalid_tool_args = false;
-            for (assistant_msg.blocks.items) |*b| {
-                if (b.* == .tool_call) {
-                    if (!ai_json.isValidJsonObject(self.alloc, b.tool_call.arguments)) {
-                        has_invalid_tool_args = true;
-                        const empty_args = try self.alloc.dupe(u8, "{}");
-                        if (b.tool_call.arguments.len > 0) self.alloc.free(b.tool_call.arguments);
-                        b.tool_call.arguments = empty_args;
-                    }
-                }
-            }
-            const sr: []const u8 = if (n_tool_calls_pending(&assistant_msg) > 0) "toolUse" else "stop";
-            assistant_msg.stop_reason = msg.Message.allocStr(self.alloc, sr);
-            try self.appendAndRecord(&assistant_msg);
-            self.jsonAssistantEnd(&assistant_msg);
-
-            // Count tool calls
-            const n_tool_calls: usize = n_tool_calls_pending(&assistant_msg);
-
-            if (n_tool_calls == 0) {
-                // P2: a round that produced ONLY thinking (no text, no tool
-                // call) ends the turn silently — the model burned its output
-                // budget reasoning about the work instead of doing it. Nudge
-                // once per turn so the user sees a note and gets an answer.
-                if (msg.blocksAreAllThinking(assistant_msg.blocks.items) and !self.thinking_nudged) {
-                    self.thinking_nudged = true;
-                    self.emit(.tool_info, "\n[round produced reasoning only — continuing]\n");
-                    var nudge = msg.Message.init(self.alloc);
-                    defer nudge.deinit();
-                    nudge.role = .user;
-                    // Ownership: the block owns this dupe; the deferred
-                    // nudge.deinit() frees it exactly once (appendAndRecord
-                    // deep-copies into the context). An explicit free here
-                    // made deinit release the SAME pointer — "pointer being
-                    // freed was not allocated" abort on this exact path.
-                    const nudge_text = try self.alloc.dupe(u8, "Continue. Your previous response contained only reasoning — now perform the work (call the tools / write the files).");
-                    try nudge.blocks.append(.{ .text = nudge_text });
-                    try self.appendAndRecord(&nudge);
-                    continue;
-                }
-                // pi runLoop (agent-loop.js:191-195): ALWAYS poll steering
-                // when the model stops calling tools (including right after a
-                // final summary / single-round turn). Any queued steering
-                // message keeps the loop running ahead of follow-ups so it
-                // gets a real assistant response instead of being appended
-                // and left unanswered.
-                pending_steering = self.drainSteering() catch @as([][]u8, &.{});
-                break;
-            }
-
-            if (has_invalid_tool_args) {
-                // pi failToolCallsFromTruncatedMessage: never execute truncated
-                // tool calls; fail each with an error tool result so the model
-                // can re-issue complete arguments while keeping wire JSON valid.
-                self.appendInvalidArgsToolResults(&assistant_msg);
-                invalid_tool_args_count += 1;
-                if (invalid_tool_args_count <= 2) continue;
-                self.emit(.tool_info, "\n[tool call arguments remained truncated/incomplete — stopping turn]\n");
-                break;
-            }
-
-            // Announce tool calls via the structured turn events only — the
-            // TUI renders the pending card (name + args) from tool_start.
-            // The old text announce ([tool 1/1: bash] {...}) duplicated the
-            // card as a muted scrollback line (pi: ToolExecutionComponent
-            // only, no text echo).
-            for (assistant_msg.blocks.items) |b| {
-                switch (b) {
-                    .tool_call => |tc| self.recordToolStart(tc),
-                    else => {},
-                }
-            }
-
-            // Execute tools (parallel when several, results re-ordered by call id)
-            const results = try self.alloc.alloc(tools.ToolResult, n_tool_calls);
-            defer {
-                // Tool contract: content/image payloads are heap strings from
-                // ctx.alloc (= session alloc). The message took a COPY of the
-                // content, so the originals free here (the image payloads
-                // still MOVE into the message — see the block below).
-                for (results) |r| {
-                    // content: COPY went into the message → free the original.
-                    // image_data/image_mime: MOVED into the message (or freed
-                    // in the no-mime branch) → do NOT touch them here.
-                    if (r.content.len > 0) self.alloc.free(@constCast(r.content));
-                }
-                self.alloc.free(results);
-            }
-            try self.executeToolsParallel(&assistant_msg, results);
-            // Goal loop stall detection: this turn did real work.
-            self.goal_turn_used_tools = true;
-
-            // Todo persistence (pi-code parity): a todo tool call may have
-            // mutated the list; flush the snapshot as one session entry.
-            if (todo_tool.persistIfDirty(self.alloc, self.io)) |json| {
-                if (self.store) |st| st.appendCustomEntry("todo", json) catch {};
-                self.alloc.free(json);
-            }
-
-            // Record results in tool-call order
-            var res_idx: usize = 0;
-            for (assistant_msg.blocks.items) |b| {
-                switch (b) {
-                    .tool_call => |tc| {
-                        const result = results[res_idx];
-                        res_idx += 1;
-                        // The structured tool_result event paints the output
-                        // into the card (expanded: full, collapsed: preview).
-                        // The raw-content echo here duplicated the card as a
-                        // muted scrollback line (pi: updateResult only).
-                        // Before the content moves into the message below.
-                        // recordToolResult BEFORE the image bytes move into
-                        // the message block below (it dup's them for the event).
-                        self.recordToolResult(tc.id, result.content, result.is_error, result.duration_ms, result.image_data, result.image_mime);
-
-                        var tr_msg = msg.Message.init(self.alloc);
-                        defer tr_msg.deinit();
-                        tr_msg.role = .tool;
-                        tr_msg.timestamp_ms = ss.nowMs(self.io);
-                        const tc_id_copy = self.alloc.dupe(u8, tc.id) catch return error.OutOfMemory;
-                        const tn_copy = self.alloc.dupe(u8, tc.name) catch null;
-                        // ToolResult.content: COPY, never move. Tools return a
-                        // mix of heap strings (ctx.alloc) and static literals
-                        // ("todo list cleared", permission rejections, ...) —
-                        // Message.deinit frees unconditionally, so a moved
-                        // literal crashed libmalloc ("pointer being freed was
-                        // not allocated") on the first static return. The
-                        // heap strings the tools allocated free with their
-                        // own allocator at the end of this round (the ToolResult
-                        // array is freed below); this copy is what survives.
-                        const content_copy = self.alloc.dupe(u8, result.content) catch return error.OutOfMemory;
-                        try tr_msg.blocks.append(.{ .tool_result = .{
-                            .tool_call_id = tc_id_copy,
-                            .content = content_copy,
-                            .is_error = result.is_error,
-                            .tool_name = tn_copy,
-                            // pi createToolResultMessage: `durationMs` travels
-                            // with the message so `Took` survives a reload.
-                            .duration_ms = result.duration_ms,
-                        } });
-                        // Image block (from the read tool). Ownership of
-                        // image_data/image_mime moves into the message block.
-                        if (result.image_data) |img_data| {
-                            if (result.image_mime) |img_mime| {
-                                try tr_msg.blocks.append(.{ .image = .{
-                                    .data = img_data,
-                                    .mime = img_mime,
-                                } });
-                            } else {
-                                self.alloc.free(img_data);
-                            }
+                const aborted = self.isAborted();
+                if (aborted) {
+                    // The SSE loop returns cleanly on ESC (sse.zig / openai.zig),
+                    // so we arrive here with partially streamed text and/or
+                    // truncated tool-call JSON. Always record stop_reason="aborted"
+                    // (never "toolUse") so buildWireMessages skips this incomplete
+                    // turn on replay (pi transform-messages.js parity) instead of
+                    // sending broken tool-call JSON that triggers HTTP 500 forever.
+                    if (assistant_msg.blocks.items.len > 0) {
+                        assistant_msg.stop_reason = msg.Message.allocStr(self.alloc, "aborted");
+                        try self.appendAndRecord(&assistant_msg);
+                        self.jsonAssistantEnd(&assistant_msg);
+                        if (n_tool_calls_pending(&assistant_msg) > 0) {
+                            self.appendAbortedToolResults(&assistant_msg);
                         }
-                        self.jsonEvent("{{\"type\":\"message_start\",\"message\":{{\"role\":\"toolResult\"}}}}", .{});
-                        try self.appendAndRecord(&tr_msg);
-                        self.jsonToolResultEnd(&tr_msg);
-                    },
-                    else => {},
+                    }
+                    self.emit(.tool_info, "\n[interrupted]\n");
+                    outcome_ptr.* = "aborted";
+                    return;
+                }
+                if (assistant_msg.blocks.items.len == 0) {
+                    // The provider "succeeded" but produced nothing (truncated
+                    // stream, gateway hiccup). pi auto-retries transient provider
+                    // failures (settings.retry, default 3, exponential backoff);
+                    // the failed round left no assistant message in the context,
+                    // so the same round is simply rebuilt and re-requested.
+                    if (self.retry_cfg.enabled and self.retry_attempt < self.retry_cfg.max_retries) {
+                        self.retry_attempt += 1;
+                        const delay_ms = Session.emptyRetryDelayMs(self.retry_attempt);
+                        var rb: [64]u8 = undefined;
+                        const rmsg = std.fmt.bufPrint(&rb, "\n[empty response — retrying ({d}/{d})]\n", .{ self.retry_attempt, self.retry_cfg.max_retries }) catch "\n[empty response — retrying]\n";
+                        self.emit(.tool_info, rmsg);
+                        if (!self.retrySleep(self.retry_attempt, self.retry_cfg.max_retries, delay_ms, "empty response")) {
+                            outcome_ptr.* = "aborted";
+                            return;
+                        }
+                        continue;
+                    }
+                    outcome_ptr.* = "error";
+                    return error.EmptyResponse;
+                }
+                // A real response arrived: the transient-failure budget resets.
+                self.retry_attempt = 0;
+                // pi isRecoverableLength: the round was cut by
+                // finish_reason=length below the model's output limit — usually
+                // context pressure or provider-side truncation. One bounded
+                // compact-and-retry, like the overflow path above.
+                if (self.isRecoverableLength()) {
+                    self.length_recovered = true;
+                    self.emit(.tool_info, "\n[length-truncated response — compacting and retrying]\n");
+                    _ = self.runCompactionReasoned(null, "length") catch {};
+                    continue;
+                }
+                // Validate every tool call's arguments before persisting or running:
+                // a truncated response (finish_reason=length or gateway cut-off) can
+                // leave incomplete JSON (e.g. missing closing quote). Never execute
+                // truncated calls and never store malformed JSON that would break
+                // every subsequent request with HTTP 500.
+                var has_invalid_tool_args = false;
+                for (assistant_msg.blocks.items) |*b| {
+                    if (b.* == .tool_call) {
+                        if (!ai_json.isValidJsonObject(self.alloc, b.tool_call.arguments)) {
+                            has_invalid_tool_args = true;
+                            const empty_args = try self.alloc.dupe(u8, "{}");
+                            if (b.tool_call.arguments.len > 0) self.alloc.free(b.tool_call.arguments);
+                            b.tool_call.arguments = empty_args;
+                        }
+                    }
+                }
+                const sr: []const u8 = if (n_tool_calls_pending(&assistant_msg) > 0) "toolUse" else "stop";
+                assistant_msg.stop_reason = msg.Message.allocStr(self.alloc, sr);
+                try self.appendAndRecord(&assistant_msg);
+                self.jsonAssistantEnd(&assistant_msg);
+
+                // Count tool calls
+                const n_tool_calls: usize = n_tool_calls_pending(&assistant_msg);
+
+                if (n_tool_calls == 0) {
+                    // P2: a round that produced ONLY thinking (no text, no tool
+                    // call) ends the turn silently — the model burned its output
+                    // budget reasoning about the work instead of doing it. Nudge
+                    // once per turn so the user sees a note and gets an answer.
+                    if (msg.blocksAreAllThinking(assistant_msg.blocks.items) and !self.thinking_nudged) {
+                        self.thinking_nudged = true;
+                        self.emit(.tool_info, "\n[round produced reasoning only — continuing]\n");
+                        var nudge = msg.Message.init(self.alloc);
+                        defer nudge.deinit();
+                        nudge.role = .user;
+                        // Ownership: the block owns this dupe; the deferred
+                        // nudge.deinit() frees it exactly once (appendAndRecord
+                        // deep-copies into the context). An explicit free here
+                        // made deinit release the SAME pointer — "pointer being
+                        // freed was not allocated" abort on this exact path.
+                        const nudge_text = try self.alloc.dupe(u8, "Continue. Your previous response contained only reasoning — now perform the work (call the tools / write the files).");
+                        try nudge.blocks.append(.{ .text = nudge_text });
+                        try self.appendAndRecord(&nudge);
+                        continue;
+                    }
+                    // pi runLoop (agent-loop.js:191-195): ALWAYS poll steering
+                    // when the model stops calling tools (including right after a
+                    // final summary / single-round turn). Any queued steering
+                    // message keeps the loop running ahead of follow-ups so it
+                    // gets a real assistant response instead of being appended
+                    // and left unanswered.
+                    pending_steering = self.drainSteering() catch @as([][]u8, &.{});
+                    break;
+                }
+
+                if (has_invalid_tool_args) {
+                    // pi failToolCallsFromTruncatedMessage: never execute truncated
+                    // tool calls; fail each with an error tool result so the model
+                    // can re-issue complete arguments while keeping wire JSON valid.
+                    self.appendInvalidArgsToolResults(&assistant_msg);
+                    invalid_tool_args_count += 1;
+                    if (invalid_tool_args_count <= 2) continue;
+                    self.emit(.tool_info, "\n[tool call arguments remained truncated/incomplete — stopping turn]\n");
+                    break;
+                }
+
+                // Announce tool calls via the structured turn events only — the
+                // TUI renders the pending card (name + args) from tool_start.
+                // The old text announce ([tool 1/1: bash] {...}) duplicated the
+                // card as a muted scrollback line (pi: ToolExecutionComponent
+                // only, no text echo).
+                for (assistant_msg.blocks.items) |b| {
+                    switch (b) {
+                        .tool_call => |tc| self.recordToolStart(tc),
+                        else => {},
+                    }
+                }
+
+                // Execute tools (parallel when several, results re-ordered by call id)
+                const results = try self.alloc.alloc(tools.ToolResult, n_tool_calls);
+                defer {
+                    // Tool contract: content/image payloads are heap strings from
+                    // ctx.alloc (= session alloc). The message took a COPY of the
+                    // content, so the originals free here (the image payloads
+                    // still MOVE into the message — see the block below).
+                    for (results) |r| {
+                        // content: COPY went into the message → free the original.
+                        // image_data/image_mime: MOVED into the message (or freed
+                        // in the no-mime branch) → do NOT touch them here.
+                        if (r.content.len > 0) self.alloc.free(@constCast(r.content));
+                    }
+                    self.alloc.free(results);
+                }
+                try self.executeToolsParallel(&assistant_msg, results);
+                // Goal loop stall detection: this turn did real work.
+                self.goal_turn_used_tools = true;
+
+                // Todo persistence (pi-code parity): a todo tool call may have
+                // mutated the list; flush the snapshot as one session entry.
+                if (todo_tool.persistIfDirty(self.alloc, self.io)) |json| {
+                    if (self.store) |st| st.appendCustomEntry("todo", json) catch {};
+                    self.alloc.free(json);
+                }
+
+                // Record results in tool-call order
+                var res_idx: usize = 0;
+                for (assistant_msg.blocks.items) |b| {
+                    switch (b) {
+                        .tool_call => |tc| {
+                            const result = results[res_idx];
+                            res_idx += 1;
+                            // The structured tool_result event paints the output
+                            // into the card (expanded: full, collapsed: preview).
+                            // The raw-content echo here duplicated the card as a
+                            // muted scrollback line (pi: updateResult only).
+                            // Before the content moves into the message below.
+                            // recordToolResult BEFORE the image bytes move into
+                            // the message block below (it dup's them for the event).
+                            self.recordToolResult(tc.id, result.content, result.is_error, result.duration_ms, result.image_data, result.image_mime);
+
+                            var tr_msg = msg.Message.init(self.alloc);
+                            defer tr_msg.deinit();
+                            tr_msg.role = .tool;
+                            tr_msg.timestamp_ms = ss.nowMs(self.io);
+                            const tc_id_copy = self.alloc.dupe(u8, tc.id) catch return error.OutOfMemory;
+                            const tn_copy = self.alloc.dupe(u8, tc.name) catch null;
+                            // ToolResult.content: COPY, never move. Tools return a
+                            // mix of heap strings (ctx.alloc) and static literals
+                            // ("todo list cleared", permission rejections, ...) —
+                            // Message.deinit frees unconditionally, so a moved
+                            // literal crashed libmalloc ("pointer being freed was
+                            // not allocated") on the first static return. The
+                            // heap strings the tools allocated free with their
+                            // own allocator at the end of this round (the ToolResult
+                            // array is freed below); this copy is what survives.
+                            const content_copy = self.alloc.dupe(u8, result.content) catch return error.OutOfMemory;
+                            try tr_msg.blocks.append(.{
+                                .tool_result = .{
+                                    .tool_call_id = tc_id_copy,
+                                    .content = content_copy,
+                                    .is_error = result.is_error,
+                                    .tool_name = tn_copy,
+                                    // pi createToolResultMessage: `durationMs` travels
+                                    // with the message so `Took` survives a reload.
+                                    .duration_ms = result.duration_ms,
+                                },
+                            });
+                            // Image block (from the read tool). Ownership of
+                            // image_data/image_mime moves into the message block.
+                            if (result.image_data) |img_data| {
+                                if (result.image_mime) |img_mime| {
+                                    try tr_msg.blocks.append(.{ .image = .{
+                                        .data = img_data,
+                                        .mime = img_mime,
+                                    } });
+                                } else {
+                                    self.alloc.free(img_data);
+                                }
+                            }
+                            self.jsonEvent("{{\"type\":\"message_start\",\"message\":{{\"role\":\"toolResult\"}}}}", .{});
+                            try self.appendAndRecord(&tr_msg);
+                            self.jsonToolResultEnd(&tr_msg);
+                        },
+                        else => {},
+                    }
+                }
+
+                if (self.isAborted()) {
+                    outcome_ptr.* = "aborted";
+                    return;
                 }
             }
-
-            if (self.isAborted()) {
-                outcome_ptr.* = "aborted";
-                return;
-            }
-        }
 
             // Steering polled at the end of the last round continues the
             // outer loop BEFORE follow-up messages are checked (pi runLoop:
@@ -3358,7 +3389,7 @@ pub const Session = struct {
     /// Record is_error tool results for tool calls whose streamed arguments were
     /// truncated or invalid JSON, without executing them (pi failToolCallsFromTruncatedMessage).
     fn appendInvalidArgsToolResults(self: *Session, assistant_msg: *msg.Message) void {
-        const err_text = "Tool call was not executed: its arguments were truncated or invalid JSON. Re-issue the tool call with complete arguments.";
+        const err_text = "Tool call was not executed: its arguments were truncated or invalid JSON — usually the response hit the output token limit mid-argument. Re-issue the call with complete arguments; if it was a large write, split the work: create/rewrite the file in smaller chunks, or use edit for targeted changes instead of one giant write.";
         for (assistant_msg.blocks.items) |b| {
             switch (b) {
                 .tool_call => |tc| {
