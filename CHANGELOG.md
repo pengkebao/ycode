@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 修复
+
+- **Windows 会话存活时 --update 必败 DestBusy**：move-aside 用 \Dir.rename\，其 Windows 实现打开源文件要 GENERIC_WRITE|DELETE，内核拒绝对已映射映像的 WRITE 共享打开 → 「close running ycode sessions and retry」永远出现。新 enameAsideLiveImage\：NtCreateFile 以 DELETE-only 打开运行中 exe + NtSetInformationFile(FileRenameInformation, ReplaceIfExists) 按句柄改名（映像锁只锁 WRITE，不锁改名）；NT 相对路径不带 \\\\?\\\\ 前缀。3 会话存活真机验证全路径成功。
+
 ### 变更
 
 - **Windows 粘贴键位**：Windows 上 `paste_clipboard` 同时绑定 **ctrl+v 与 alt+v**（`keybindings.zig` 默认表）。实测 Windows Terminal 默认把 ctrl+v 绑定为自身粘贴动作（`Terminal.PasteFromClipboard`）：图片剪贴板时 WT 不转发任何字节，ycode 收不到 ctrl+v（`0x16`）；alt+v 不受拦截、始终直达。已验证：经 ConPTY 注入 `0x16` ycode 粘贴正常（图片→临时路径 / 文本直插均工作），`INJ1` 文本注入输入框可见。README / wiki 键位表已标注 Windows 下推荐 alt+v。
