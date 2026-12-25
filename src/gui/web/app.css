@@ -606,6 +606,29 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 4p
 
 /* ---- review pane (right, issue #15) ---- */
 .changes { flex: 1; overflow-y: auto; min-height: 0; }
+/* right-pane tabs (files / changes) + upload button */
+.rtab-head { gap: 8px; }
+.rtabs { display: flex; gap: 2px; }
+.rtab {
+  background: none; border: 0; cursor: pointer; padding: 4px 10px;
+  font-family: var(--mono); font-size: 13px; color: var(--ink-dim);
+  border-bottom: 2px solid transparent; border-radius: 0;
+}
+.rtab:hover { color: var(--ink); }
+.rtab.active { color: var(--ink); border-bottom-color: var(--accent); }
+#upload-btn { font-size: 12px; padding: 3px 8px; }
+.file-row { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line); }
+.file-row:hover { background: var(--bg-hover); }
+.file-row .icon { flex: none; font-size: 13px; }
+.file-row .name { flex: 1; min-width: 0; font-family: var(--mono); font-size: 12px; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+.file-row .size { flex: none; font-size: 10px; color: var(--ink-dim); font-family: var(--mono); }
+.file-row .act { flex: none; font-size: 11px; padding: 2px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--bg-raise); color: var(--ink-muted); cursor: pointer; font-family: var(--sans); }
+.file-row .act:hover { color: var(--ink); border-color: var(--accent-dim); }
+.file-tree-btn { display: flex; align-items: center; gap: 6px; width: 100%; text-align: left; background: none; border: 0; padding: 6px 10px; cursor: pointer; color: var(--ink); font-size: 12px; font-family: var(--mono); }
+.file-tree-btn:hover { background: var(--bg-hover); }
+.file-crumb { display: flex; align-items: center; gap: 4px; padding: 7px 10px; border-bottom: 1px solid var(--line); font-family: var(--mono); font-size: 11px; color: var(--ink-dim); }
+.file-crumb button { background: none; border: 0; color: var(--accent); cursor: pointer; font: inherit; padding: 0; }
+.file-crumb button:hover { text-decoration: underline; }
 .changes-head { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; border-bottom: 1px solid var(--line); }
 .changes-head .t { font-size: 12px; color: var(--ink-dim); letter-spacing: .04em; }
 .changes-head .n { font-size: 11px; color: var(--ink-dim); font-family: var(--mono); }

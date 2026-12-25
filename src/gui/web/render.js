@@ -45,6 +45,7 @@ export class Renderer {
       sideLeft: doc.getElementById('side-left'),
       sideRight: doc.getElementById('side-right'),
       changes: doc.getElementById('changes'),
+      files: doc.getElementById('files'),
       attachments: doc.getElementById('attachments'),
     };
     this.onRemoveAttachment = null; // (index) => void
@@ -53,6 +54,10 @@ export class Renderer {
     this.onTakeover = null;      // () => void — session-lock takeover
     this.onRevert = null;        // (path) => void — review-pane revert
     this.onRevertAll = null;     // () => void — review-pane revert-all (confirm)
+    this.onOpenDir = null;       // (path) => void — file panel: enter a directory
+    this.onDownload = null;      // (path) => void — file panel: download a file
+    this.onRename = null;        // (path) => void — file panel: rename a file
+    this.onUpload = null;        // (FileList) => void — file panel: upload
     this.onToggleRight = null;   // () => void — open/close the review pane
     this.onDeleteSession = null; // (session) => void — sidebar "删除"
     // User upward-scroll intent unpins the stream follow. wheel/touch fire
@@ -859,6 +864,96 @@ export class Renderer {
     }
   }
 
+  // ---- file panel (right tab 1): the session's project files ----------
+  //
+  // One directory level at a time (backend list_files is non-recursive);
+  // breadcrumb to go back up, click a directory to descend. Per file:
+  // download (a href to /api/file) + rename. Size in human units.
+  files() {
+    const s = this.state;
+    const host = this.el.files;
+    if (!host) return;
+    const list = s.files || [];
+    const sig = list.map((f) => f.path + (f.dir ? 'd' : (f.size || 0))).join('|') + '|' + s.filesPath;
+    if (host.dataset.sig === sig && host.dataset.built === '1') return;
+    host.dataset.sig = sig;
+    host.dataset.built = '1';
+    host.textContent = '';
+
+    // Breadcrumb: 项目根 / sub / deeper.
+    const crumb = this.doc.createElement('div');
+    crumb.className = 'file-crumb';
+    const rootB = this.doc.createElement('button');
+    rootB.textContent = '项目根';
+    rootB.addEventListener('click', () => this.onOpenDir && this.onOpenDir(''));
+    crumb.appendChild(rootB);
+    if (s.filesPath) {
+      const parts = s.filesPath.split('/').filter(Boolean);
+      let acc = '';
+      for (const p of parts) {
+        acc = acc ? acc + '/' + p : p;
+        const sep = this.doc.createElement('span');
+        sep.textContent = ' / ';
+        crumb.appendChild(sep);
+        const b = this.doc.createElement('button');
+        b.textContent = p;
+        const target = acc;
+        b.addEventListener('click', () => this.onOpenDir && this.onOpenDir(target));
+        crumb.appendChild(b);
+      }
+    }
+    host.appendChild(crumb);
+
+    if (!list.length) {
+      const empty = this.doc.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = '目录为空';
+      host.appendChild(empty);
+      return;
+    }
+    // Dirs first, then files, both alphabetical.
+    const sorted = [...list].sort((a, b) => (b.dir - a.dir) || a.path.localeCompare(b.path));
+    for (const f of sorted) {
+      const name = f.path.split('/').pop();
+      const row = this.doc.createElement('div');
+      row.className = 'file-row';
+      if (f.dir) {
+        const btn = this.doc.createElement('button');
+        btn.className = 'file-tree-btn';
+        btn.innerHTML = '<span class="icon">📁</span><span class="name"></span>';
+        btn.querySelector('.name').textContent = name;
+        btn.addEventListener('click', () => this.onOpenDir && this.onOpenDir(f.path));
+        row.appendChild(btn);
+      } else {
+        const icon = this.doc.createElement('span');
+        icon.className = 'icon';
+        icon.textContent = '📄';
+        const nm = this.doc.createElement('span');
+        nm.className = 'name';
+        nm.textContent = name;
+        nm.title = f.path;
+        nm.addEventListener('click', () => this.onDownload && this.onDownload(f.path));
+        const size = this.doc.createElement('span');
+        size.className = 'size';
+        size.textContent = f.size != null ? humanSize(f.size) : '';
+        row.appendChild(icon);
+        row.appendChild(nm);
+        row.appendChild(size);
+        const dl = this.doc.createElement('button');
+        dl.className = 'act';
+        dl.textContent = '下载';
+        dl.addEventListener('click', () => this.onDownload && this.onDownload(f.path));
+        row.appendChild(dl);
+      }
+      const rn = this.doc.createElement('button');
+      rn.className = 'act';
+      rn.textContent = '改名';
+      rn.addEventListener('click', () => this.onRename && this.onRename(f.path, f.dir));
+      row.appendChild(rn);
+      host.appendChild(row);
+    }
+  }
+
   // ---- review pane (right) --------------------------------------------
   //
   // Lists the files this session touched (write/edit), with a unified diff
@@ -970,6 +1065,14 @@ export class Renderer {
 }
 
 // ---- helpers -------------------------------------------------------------
+
+export function humanSize(n) {
+  if (n == null) return '';
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+  return (n / 1024 / 1024 / 1024).toFixed(1) + ' GB';
+}
 
 function prettyArgs(argsJson) {
   try { return JSON.stringify(JSON.parse(argsJson || '{}'), null, 2); } catch { return argsJson || ''; }

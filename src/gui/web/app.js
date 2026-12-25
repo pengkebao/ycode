@@ -9,6 +9,7 @@ import { initialState, reduce, appendUser, appendSystem, appendError } from './s
 import { Renderer } from './render.js';
 import { initSettings, settingsOpen, settingsOnSessionChanged } from './settings.js';
 import { escapeHtml, confirmDialog } from './dialog.js';
+import { humanSize } from './render.js';
 
 const state = initialState();
 const r = new Renderer(state, document);
@@ -102,6 +103,8 @@ async function openTab(opts) {
   // previous session's change set (same hazard as switchTab).
   state.changes = [];
   state.changesStale = false;
+  state.files = [];
+  state.filesPath = "";
   // Load the tab's transcript (tagged get_messages on the new tab).
   const r2 = await rpc('get_messages');
   if (r2.success) reduce(state, r2);
@@ -117,6 +120,7 @@ async function openTab(opts) {
   state.workStartedAt = state.streaming ? (state.tabStartedAt[state.activeTag] || Date.now()) : null;
   paint();
   refreshChanges();
+  refreshFiles();
 }
 
 async function closeTab(tag) {
@@ -135,6 +139,8 @@ async function switchTab(tag) {
   // project). Clear optimistically, re-fetch when the pane is open.
   state.changes = [];
   state.changesStale = false;
+  state.files = [];
+  state.filesPath = "";
   const r2 = await rpc('get_messages');
   if (r2.success) reduce(state, r2);
   const r3 = await rpc('get_state');
@@ -149,6 +155,7 @@ async function switchTab(tag) {
   restoreComposerDraft();
   paint();
   refreshChanges();
+  refreshFiles();
 }
 
 function resolvePending(ev) {
@@ -318,6 +325,22 @@ function onEvent(ev) {
     case 'agent_start':
       turnNotified = false; // a new turn may notify once on completion
       return;
+    case 'file_uploaded': {
+      // Server-side upload finished (driven from the files panel): refresh
+      // the panel if this tab's files view is showing, and drop a note in
+      // the transcript so the AGENT sees the file too (next turn's context).
+      if ((ev.tag || 0) === (state.activeTag || 0)) {
+        appendSystem(state, `已上传：${ev.path}${ev.size != null ? ` (${humanSize(ev.size)})` : ''}`);
+        refreshFiles();
+        paint();
+      }
+      return;
+    }
+    case 'files_changed': {
+      // rename_file / future file ops broadcast this: keep the panel fresh.
+      refreshFiles();
+      return;
+    }
     case 'agent_end': {
       if (turnNotified) return;
       if (userWatching()) return; // visible + focused → user sees it live
@@ -598,6 +621,8 @@ async function selectSession(x, quiet) {
   // Review pane is per-session (same hazard as switchTab).
   state.changes = [];
   state.changesStale = false;
+  state.files = [];
+  state.filesPath = "";
   const r2 = await rpc('get_messages');
   if (r2.success) reduce(state, r2);
   const r3 = await rpc('get_state');
@@ -610,6 +635,7 @@ async function selectSession(x, quiet) {
   restoreComposerDraft();
   paint();
   refreshChanges();
+  refreshFiles();
 }
 
 async function newSession(cwd) {
@@ -632,6 +658,8 @@ async function newSession(cwd) {
   // A fresh session has no changes; drop the previous session's pane data.
   state.changes = [];
   state.changesStale = false;
+  state.files = [];
+  state.filesPath = "";
   // get_state refreshes state.session (id/path) so the header cwd + sidebar
   // highlight reflect the freshly-created session; list_projects shows it.
   const [r0, r2, r3] = await Promise.all([rpc('get_state'), rpc('list_sessions'), rpc('list_projects')]);
@@ -764,6 +792,7 @@ function paint() {
     r.thinkingLevels(state.thinkingLevels, state.thinking);
     r.sessions();
     r.queued(unqueueOne);
+    r.files();
     r.changes();
     r.attachments();
     // A tool may have touched a file: if the review pane is open, re-fetch.
@@ -785,6 +814,19 @@ function refreshChanges() {
   const right = document.getElementById('side-right');
   if (right.hidden) return;
   rpc('get_changes');
+}
+
+// ---- file panel (right tab 1) --------------------------------------------
+
+// Re-fetch the current directory of the ACTIVE session's project. Only while
+// the right pane is open AND the files tab is showing (list is cheap, but
+// why spend it).
+function refreshFiles() {
+  if (!state.session) return;
+  const right = document.getElementById('side-right');
+  if (right.hidden) return;
+  if (state.rightTab !== 'files') return;
+  rpc('list_files', { query: state.filesPath });
 }
 
 // ---- input ---------------------------------------------------------------
@@ -1280,8 +1322,105 @@ document.getElementById('toggle-right').addEventListener('click', () => {
   const right = document.getElementById('side-right');
   right.hidden = !right.hidden;
   document.querySelector('.shell').classList.toggle('no-right', right.hidden);
-  if (!right.hidden) refreshChanges(); // opening: load the current change set
+  if (!right.hidden) {
+    if (state.rightTab === 'files') refreshFiles(); else refreshChanges();
+  }
 });
+
+// ---- right-pane tabs (files / changes) ------------------------------------
+
+function showRightTab(tab) {
+  state.rightTab = tab;
+  document.getElementById('rtab-files').classList.toggle('active', tab === 'files');
+  document.getElementById('rtab-changes').classList.toggle('active', tab === 'changes');
+  document.getElementById('files').hidden = tab !== 'files';
+  document.getElementById('changes').hidden = tab !== 'changes';
+  document.getElementById('upload-btn').hidden = tab !== 'files';
+  if (tab === 'files') refreshFiles(); else refreshChanges();
+  paint();
+}
+document.getElementById('rtab-files').addEventListener('click', () => showRightTab('files'));
+document.getElementById('rtab-changes').addEventListener('click', () => showRightTab('changes'));
+
+// File panel callbacks. Download = direct navigation (the browser streams
+// it; inline types preview, the rest download via Content-Disposition).
+r.onOpenDir = (path) => { state.filesPath = path; refreshFiles(); paint(); };
+r.onDownload = (path) => {
+  const tag = state.activeTag || 0;
+  const url = `/api/file?tag=${tag}&p=${encodeURIComponent(path)}`;
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = '';
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+};
+r.onRename = async (path, isDir) => {
+  const newName = prompt(isDir ? '新的目录名' : '新的文件名', path.split('/').pop());
+  if (!newName || newName === path.split('/').pop()) return;
+  const dir = path.includes('/') ? path.slice(0, path.lastIndexOf('/') + 1) : '';
+  const target = dir + newName;
+  const r2 = await rpc('rename_file', { name: path, mode: target });
+  if (r2.success) {
+    appendSystem(state, `已重命名：${path} → ${target}`);
+  } else if (/target exists/.test(r2.error || '')) {
+    // Collision: retry with auto-numbered name (report.pdf → report(1).pdf).
+    const dot = newName.lastIndexOf('.');
+    const stem = dot > 0 ? newName.slice(0, dot) : newName;
+    const ext = dot > 0 ? newName.slice(dot) : '';
+    let n = 1;
+    let candidate = '';
+    // Try up to 50 numbered names; each attempt asks the server.
+    for (; n <= 50; n++) {
+      candidate = `${dir}${stem}(${n})${ext}`;
+      const r3 = await rpc('rename_file', { name: path, mode: candidate });
+      if (r3.success) {
+        appendSystem(state, `已重命名：${path} → ${candidate}`);
+        break;
+      }
+      if (!/target exists/.test(r3.error || '')) {
+        appendError(state, `重命名失败：${r3.error || '?'}`, null);
+        break;
+      }
+    }
+    if (n > 50) appendError(state, '重命名失败：目标名都被占用', null);
+  } else {
+    appendError(state, `重命名失败：${r2.error || '?'}`, null);
+  }
+  paint();
+  refreshFiles();
+};
+
+// Upload: files land in the project ROOT of the ACTIVE tab's session.
+// POST /api/upload with X-Tag + X-File-Path (basename only); the server
+// auto-renames on collision and publishes file_uploaded on the SSE stream.
+const uploadInput = document.getElementById('upload-input');
+document.getElementById('upload-btn').addEventListener('click', () => uploadInput.click());
+uploadInput.addEventListener('change', () => {
+  uploadFiles(uploadInput.files);
+  uploadInput.value = ''; // allow re-picking the same file
+});
+function uploadFiles(fileList) {
+  const tag = state.activeTag || 0;
+  for (const f of fileList) {
+    fetch('/api/upload', {
+      method: 'POST',
+      headers: { 'x-tag': String(tag), 'x-file-path': encodeURIComponent(f.name) },
+      body: f,
+    }).then((res) => res.json()).then((j) => {
+      // Success note + panel refresh ride the file_uploaded SSE event
+      // (onEvent); only failures surface here.
+      if (!j.ok) {
+        appendError(state, `上传失败：${j.error || f.name}`, null);
+        paint();
+      }
+    }).catch(() => {
+      appendError(state, `上传失败（网络）：${f.name}`, null);
+      paint();
+    });
+  }
+}
 
 // ---- image attachments (issue #16) --------------------------------------
 // Drag-and-drop / paste onto the composer → thumbnail + filename strip; sent

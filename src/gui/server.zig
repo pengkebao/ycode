@@ -121,6 +121,98 @@ const common_headers = [_]std.http.Header{
     .{ .name = "x-content-type-options", .value = "nosniff" },
 };
 
+// ---- web file panel helpers (server-level, unit-testable) ----------------
+
+/// MIME guess for a project file. `inline_ok` = safe to render in the
+/// browser (preview); everything else downloads. Note .html/.svg are
+/// deliberately NOT inline: stored HTML/SVG can run script in the panel's
+/// origin (stored-XSS). nosniff is set on every response.
+const PanelMime = struct { type: []const u8, inline_ok: bool };
+fn mimeForPath(path: []const u8) PanelMime {
+    const ext = std.fs.path.extension(path);
+    const map = [_]struct { e: []const u8, m: []const u8, inl: bool }{
+        .{ .e = ".txt", .m = "text/plain; charset=utf-8", .inl = true },
+        .{ .e = ".md", .m = "text/plain; charset=utf-8", .inl = true },
+        .{ .e = ".json", .m = "application/json", .inl = true },
+        .{ .e = ".zig", .m = "text/plain; charset=utf-8", .inl = true },
+        .{ .e = ".js", .m = "text/plain; charset=utf-8", .inl = true },
+        .{ .e = ".ts", .m = "text/plain; charset=utf-8", .inl = true },
+        .{ .e = ".css", .m = "text/plain; charset=utf-8", .inl = true },
+        .{ .e = ".py", .m = "text/plain; charset=utf-8", .inl = true },
+        .{ .e = ".go", .m = "text/plain; charset=utf-8", .inl = true },
+        .{ .e = ".rs", .m = "text/plain; charset=utf-8", .inl = true },
+        .{ .e = ".sh", .m = "text/plain; charset=utf-8", .inl = true },
+        .{ .e = ".yaml", .m = "text/plain; charset=utf-8", .inl = true },
+        .{ .e = ".yml", .m = "text/plain; charset=utf-8", .inl = true },
+        .{ .e = ".toml", .m = "text/plain; charset=utf-8", .inl = true },
+        .{ .e = ".log", .m = "text/plain; charset=utf-8", .inl = true },
+        .{ .e = ".csv", .m = "text/plain; charset=utf-8", .inl = true },
+        .{ .e = ".png", .m = "image/png", .inl = true },
+        .{ .e = ".jpg", .m = "image/jpeg", .inl = true },
+        .{ .e = ".jpeg", .m = "image/jpeg", .inl = true },
+        .{ .e = ".gif", .m = "image/gif", .inl = true },
+        .{ .e = ".webp", .m = "image/webp", .inl = true },
+        .{ .e = ".pdf", .m = "application/pdf", .inl = true },
+    };
+    for (map) |e| {
+        if (std.ascii.eqlIgnoreCase(ext, e.e)) return .{ .type = e.m, .inline_ok = e.inl };
+    }
+    return .{ .type = "application/octet-stream", .inline_ok = false };
+}
+
+/// Percent-encode a filename for the RFC 5987 `filename*` parameter
+/// (unreserved = ALPHA / DIGIT / `-._~`; everything else %XX). Owned.
+fn urlEncodePathComponent(alloc: std.mem.Allocator, s: []const u8) ![]u8 {
+    var o: std.ArrayList(u8) = .empty;
+    errdefer o.deinit(alloc);
+    for (s) |c| {
+        const ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or
+            c == '-' or c == '.' or c == '_' or c == '~';
+        if (ok) {
+            try o.append(alloc, c);
+        } else {
+            try o.print(alloc, "%{X:0>2}", .{c});
+        }
+    }
+    return o.toOwnedSlice(alloc);
+}
+
+/// Strip path-hostile characters from an uploaded FILENAME: control
+/// characters out, leading dots collapsed (".." and hidden files),
+/// everything else kept (unicode names are fine). Returns a subslice.
+fn stripDangerousName(name: []const u8) []const u8 {
+    var s = name;
+    while (s.len > 0 and (s[0] == '.')) s = s[1..]; // ".."/".hidden"
+    // Trim trailing dots/spaces (Windows-hostile artifacts).
+    while (s.len > 0 and (s[s.len - 1] == '.' or s[s.len - 1] == ' ')) s = s[0 .. s.len - 1];
+    // Reject if any control character remains.
+    for (s) |c| {
+        if (c < 0x20 or c == 0x7f) return "";
+    }
+    return s;
+}
+
+/// `report.pdf` exists → `report(1).pdf`, `report(2).pdf`, … Returns the
+/// first free absolute path (owned; falls back to a copy of `abs`).
+fn uniqueUploadPath(alloc: std.mem.Allocator, io: std.Io, abs: []const u8) ![]u8 {
+    const cwd_dir = std.Io.Dir.cwd();
+    const free = if (cwd_dir.access(io, abs, .{})) |_| false else |_| true;
+    if (free) return alloc.dupe(u8, abs);
+    const dir = std.fs.path.dirname(abs) orelse ".";
+    const base = std.fs.path.basename(abs);
+    const dot = std.mem.lastIndexOfScalar(u8, base, '.');
+    const stem = if (dot) |d| (if (d == 0) base else base[0..d]) else base;
+    const ext = if (dot) |d| (if (d == 0) "" else base[d..]) else "";
+    var n: u32 = 1;
+    while (n < 1000) : (n += 1) {
+        const candidate = try std.fmt.allocPrint(alloc, "{s}/{s}({d}){s}", .{ dir, stem, n, ext });
+        const cand_free = if (cwd_dir.access(io, candidate, .{})) |_| false else |_| true;
+        if (cand_free) return candidate;
+        alloc.free(candidate);
+    }
+    return alloc.dupe(u8, abs);
+}
+
 pub const TabFactory = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -185,6 +277,16 @@ pub const GuiServer = struct {
         return self;
     }
 
+    /// Repoint `token` at THIS instance's token_buf. init() returns
+    /// GuiServer BY VALUE: the token slice set there pointed into the
+    /// CONSTRUCTOR's stack copy, so with the final address known the slice
+    /// must be re-derived (same pattern as Rpc.installContextGuard).
+    /// configureAuth re-reads token_buf directly (below), and
+    /// setFixedToken keeps token/token_buf in sync post-listen.
+    pub fn fixTokenPointer(self: *GuiServer) void {
+        self.token = self.token_buf[0..32];
+    }
+
     /// Pin the token (e.g. from `YCODE_GUI_TOKEN` for a long-running service
     /// whose URL must survive restarts). Must be 32 hex chars; anything
     /// else is ignored so a typo cannot weaken the token.
@@ -213,8 +315,13 @@ pub const GuiServer = struct {
             n += 1;
         }
         const wildcard = std.mem.eql(u8, self.opts.host, "0.0.0.0") or std.mem.eql(u8, self.opts.host, "::") or std.mem.eql(u8, self.opts.host, "::0");
+        // init() returns by value: the token slice points into the
+        // constructor's stack copy. auth_cfg must pin THIS instance's
+        // token_buf — the token check reads it from the accept thread on
+        // every request, long after that stack frame is gone.
+        self.token = self.token_buf[0..32];
         self.auth_cfg = .{
-            .token = self.token,
+            .token = self.token_buf[0..32],
             .allowed_hosts = self.hosts_buf[0..n],
             .allowed_origins = self.opts.allow_origins,
             .remote = remote,
@@ -487,6 +594,24 @@ pub const GuiServer = struct {
             return self.serveRpc(req);
         }
 
+        // Web file panel: download a project file (p = project-relative
+        // path, tag = which tab's session/project). Upload is POST below.
+        if (std.mem.eql(u8, path, "/api/file")) {
+            if (method != .GET and method != .HEAD) {
+                try req.respond("{\"error\":\"method_not_allowed\"}", .{ .status = .method_not_allowed, .extra_headers = &common_headers });
+                return true;
+            }
+            return try self.serveFile(req, target);
+        }
+
+        if (std.mem.eql(u8, path, "/api/upload")) {
+            if (method != .POST) {
+                try req.respond("{\"error\":\"method_not_allowed\"}", .{ .status = .method_not_allowed, .extra_headers = &common_headers });
+                return true;
+            }
+            return try self.serveUpload(req);
+        }
+
         // Browsers request this on every navigation; answer 204 so the
         // console stays clean (no favicon shipped).
         if (std.mem.eql(u8, path, "/favicon.ico")) {
@@ -594,6 +719,233 @@ pub const GuiServer = struct {
     // ---- POST /api/rpc -----------------------------------------------------
 
     const MAX_BODY: usize = 1 << 20; // 1 MiB
+    const MAX_UPLOAD: usize = 256 << 20; // 256 MiB per file
+
+    /// The Rpc serving `tag` (0 = the boot engine), or null for an unknown
+    /// tab. The file panel routes everything by tag so each tab's panel
+    /// shows its OWN project's files.
+    fn rpcForTag(self: *GuiServer, tag: u32) ?*rpcmod.Rpc {
+        if (tag == 0) return self.rpc;
+        self.tags_mutex.lock(self.io) catch return null;
+        defer self.tags_mutex.unlock(self.io);
+        for (self.tags.items) |slot| {
+            if (slot.tag == tag) return slot.rpc;
+        }
+        return null;
+    }
+
+    /// Percent-decode a query component in place-ish (small inputs: stack
+    /// buffer via the caller). Returns the decoded length. '+' is NOT
+    /// treated as space (paths use %20).
+    fn pctDecode(out: []u8, src: []const u8) usize {
+        var n: usize = 0;
+        var i: usize = 0;
+        while (i < src.len and n < out.len) {
+            if (src[i] == '%' and i + 2 < src.len + 0 and i + 2 <= src.len - 1) {
+                const hi = std.fmt.charToDigit(src[i + 1], 16) catch {
+                    out[n] = src[i];
+                    n += 1;
+                    i += 1;
+                    continue;
+                };
+                const lo = std.fmt.charToDigit(src[i + 2], 16) catch {
+                    out[n] = src[i];
+                    n += 1;
+                    i += 1;
+                    continue;
+                };
+                out[n] = (hi << 4) | lo;
+                n += 1;
+                i += 3;
+            } else {
+                out[n] = src[i];
+                n += 1;
+                i += 1;
+            }
+        }
+        return n;
+    }
+
+    /// GET /api/file?tag=N&p=<url-encoded project-relative path>
+    /// Streams the file back. Text/image types inline (panel preview);
+    /// everything else downloads. Paths go through the SAME gate as the
+    /// RPC commands (resolveUnderRootPub): absolute, `..`, drive/UNC all
+    /// refused BEFORE any file is opened.
+    fn serveFile(self: *GuiServer, req: *std.http.Server.Request, raw_target: []const u8) !bool {
+        const rpc = self.filePanelRpc(raw_target) orelse {
+            try req.respond("{\"error\":\"bad_request\"}", .{ .status = .bad_request, .extra_headers = &common_headers });
+            return true;
+        };
+        const rel = self.filePanelPath(raw_target) orelse {
+            try req.respond("{\"error\":\"bad_request\"}", .{ .status = .bad_request, .extra_headers = &common_headers });
+            return true;
+        };
+        const root = if (rpc.session.store) |st| st.cwd else rpc.cwd_abs;
+        const abs = rpcmod.resolveUnderRootPub(self.alloc, root, rel) catch {
+            try req.respond("{\"error\":\"forbidden\"}", .{ .status = .forbidden, .extra_headers = &common_headers });
+            return true;
+        };
+        defer self.alloc.free(abs);
+        // Bounded slurp (256 MiB cap): projects' files are far below this;
+        // the panel only previews the first 64 KiB anyway, and respond()
+        // needs the whole body. openFile+stat first: directories answer
+        // 400 instead of a read error.
+        const st = std.Io.Dir.cwd().statFile(self.io, abs, .{}) catch {
+            try req.respond("{\"error\":\"not_found\"}", .{ .status = .not_found, .extra_headers = &common_headers });
+            return true;
+        };
+        if (st.kind == .directory) {
+            try req.respond("{\"error\":\"is_directory\"}", .{ .status = .bad_request, .extra_headers = &common_headers });
+            return true;
+        }
+        const data = std.Io.Dir.cwd().readFileAlloc(self.io, abs, self.alloc, .limited(MAX_UPLOAD)) catch {
+            try req.respond("{\"error\":\"io_error\"}", .{ .status = .internal_server_error, .extra_headers = &common_headers });
+            return true;
+        };
+        defer self.alloc.free(data);
+        const mime = mimeForPath(abs);
+        // Content-Disposition: inline for previewable types; attachment
+        // with an RFC 5987 filename* for downloads (the UTF-8 filename may
+        // be non-ASCII — download.attr(f).textContent decodes it).
+        const base = std.fs.path.basename(abs);
+        var disp_buf: [768]u8 = undefined;
+        const disposition: []const u8 = if (mime.inline_ok)
+            "inline"
+        else blk: {
+            const enc = urlEncodePathComponent(self.alloc, base) catch "file";
+            defer if (enc.len > 4) self.alloc.free(@constCast(enc));
+            break :blk std.fmt.bufPrint(&disp_buf, "attachment; filename*=UTF-8''{s}", .{enc}) catch "attachment";
+        };
+
+        // Bounded slurp cap lives above (the panel only previews 64 KiB;
+        // respond() needs the whole body).
+        var size_buf: [24]u8 = undefined;
+        try req.respond(data, .{
+            .extra_headers = &.{
+                .{ .name = "content-type", .value = mime.type },
+                .{ .name = "content-disposition", .value = disposition },
+                .{ .name = "cache-control", .value = "no-store" },
+                .{ .name = "x-content-type-options", .value = "nosniff" },
+                .{ .name = "content-length", .value = std.fmt.bufPrint(&size_buf, "{d}", .{data.len}) catch "0" },
+            },
+        });
+        return true;
+    }
+
+    /// POST /api/upload with headers X-Tag (tab) and X-File-Path (project-
+    /// relative destination; basename-only is enforced). Body = raw bytes.
+    /// A name collision auto-renames report.pdf → report(1).pdf. On success
+    /// a file_uploaded event rides the SSE stream so the panel refreshes
+    /// and the transcript notes the upload for the agent to see.
+    fn serveUpload(self: *GuiServer, req: *std.http.Server.Request) !bool {
+        var tag: u32 = 0;
+        var name_buf: [512]u8 = undefined;
+        var name_len: usize = 0;
+        var it = req.iterateHeaders();
+        while (it.next()) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "x-tag")) {
+                tag = std.fmt.parseInt(u32, std.mem.trim(u8, h.value, " "), 10) catch 0;
+            }
+            if (std.ascii.eqlIgnoreCase(h.name, "x-file-path")) {
+                // The browser sends encodeURIComponent(name): header values
+                // cannot carry non-ISO-8859-1 bytes (CJK names would throw
+                // in fetch() before the request even leaves the page).
+                const v = std.mem.trim(u8, h.value, " ");
+                const n = pctDecode(name_buf[0..], v);
+                name_len = n;
+            }
+        }
+        const rpc = self.rpcForTag(tag) orelse {
+            try req.respond("{\"error\":\"no_such_tab\"}", .{ .status = .bad_request, .extra_headers = &common_headers });
+            return true;
+        };
+        if (name_len == 0) {
+            try req.respond("{\"error\":\"missing_x_file_path\"}", .{ .status = .bad_request, .extra_headers = &common_headers });
+            return true;
+        }
+        // Only a basename: the panel uploads into the project ROOT. Strip
+        // any directory components the client might have sent. (indexOf
+        // returns null when absent → keep the WHOLE string; an `orelse 0`+1
+        // here sliced the first character off every plain name: "t.txt" →
+        // "txt".)
+        const raw_name = blk: {
+            const s = name_buf[0..name_len];
+            const cut1 = std.mem.lastIndexOfScalar(u8, s, '/');
+            const cut2 = std.mem.lastIndexOfScalar(u8, s, '\\');
+            const cut = if (cut1 == null and cut2 == null) 0 else @max(cut1 orelse 0, cut2 orelse 0) + 1;
+            break :blk s[cut..];
+        };
+        const clean = stripDangerousName(raw_name);
+        if (clean.len == 0) {
+            try req.respond("{\"error\":\"bad_file_name\"}", .{ .status = .bad_request, .extra_headers = &common_headers });
+            return true;
+        }
+        const root = if (rpc.session.store) |st| st.cwd else rpc.cwd_abs;
+        const abs = rpcmod.resolveUnderRootPub(self.alloc, root, clean) catch {
+            try req.respond("{\"error\":\"forbidden\"}", .{ .status = .forbidden, .extra_headers = &common_headers });
+            return true;
+        };
+        defer self.alloc.free(abs);
+        // Auto-rename on collision: report.pdf → report(1).pdf.
+        const final_abs = uniqueUploadPath(self.alloc, self.io, abs) catch abs;
+        defer self.alloc.free(final_abs);
+
+        const body_reader = req.readerExpectNone(&.{});
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(self.alloc);
+        body_reader.appendRemaining(self.alloc, &body, .limited(MAX_UPLOAD)) catch |e| switch (e) {
+            error.StreamTooLong => {
+                try req.respond("{\"error\":\"too_large\"}", .{ .status = .payload_too_large, .extra_headers = &common_headers });
+                return true;
+            },
+            else => return false,
+        };
+        std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = final_abs, .data = body.items }) catch {
+            try req.respond("{\"error\":\"write_failed\"}", .{ .status = .internal_server_error, .extra_headers = &common_headers });
+            return true;
+        };
+        // Report the FINAL name (collision may have renamed it).
+        const final_name = std.fs.path.basename(final_abs);
+        const path_esc = jsonEscapePtr(self.alloc, final_name) catch "\"\"";
+        defer if (path_esc.len > 2) self.alloc.free(path_esc);
+        const ev = try std.fmt.allocPrint(self.alloc, "{{\"type\":\"file_uploaded\",\"tag\":{d},\"path\":{s},\"size\":{d}}}", .{ tag, path_esc, body.items.len });
+        defer self.alloc.free(ev);
+        self.hub.publish(self.io, ev);
+        const resp = try std.fmt.allocPrint(self.alloc, "{{\"ok\":true,\"path\":{s},\"size\":{d}}}", .{ path_esc, body.items.len });
+        defer self.alloc.free(resp);
+        try req.respond(resp, .{ .extra_headers = &common_headers });
+        return true;
+    }
+
+    /// /api/file?query — pull tag + p out of the raw target's query string.
+    fn filePanelRpc(self: *GuiServer, raw_target: []const u8) ?*rpcmod.Rpc {
+        const q = std.mem.indexOfScalar(u8, raw_target, '?') orelse return null;
+        const query = raw_target[q + 1 ..];
+        var tag: u32 = 0;
+        var fit = std.mem.splitScalar(u8, query, '&');
+        while (fit.next()) |pair| {
+            if (std.mem.startsWith(u8, pair, "tag=")) {
+                tag = std.fmt.parseInt(u32, pair[4..], 10) catch 0;
+            }
+        }
+        return self.rpcForTag(tag);
+    }
+
+    /// The `p` query parameter, percent-decoded into an owned buffer.
+    fn filePanelPath(self: *GuiServer, raw_target: []const u8) ?[]u8 {
+        const q = std.mem.indexOfScalar(u8, raw_target, '?') orelse return null;
+        const query = raw_target[q + 1 ..];
+        var fit = std.mem.splitScalar(u8, query, '&');
+        while (fit.next()) |pair| {
+            if (std.mem.startsWith(u8, pair, "p=")) {
+                const enc = pair[2..];
+                var buf = self.alloc.alloc(u8, enc.len + 1) catch return null;
+                const n = pctDecode(buf, enc);
+                return buf[0..n];
+            }
+        }
+        return null;
+    }
 
     /// POST /api/approve {"callId":"…","allow":true|false} → 200, or 404
     /// when no such pending call (already decided / unknown id).

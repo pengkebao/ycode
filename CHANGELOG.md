@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **Web 端项目文件面板**（右栏新增「文件」tab，与「变更」并列）：浏览当前会话所属项目的文件（目录懒展开、面包屑导航、目录/文件图标、大小、按目录优先排序）；每个文件可**下载**（文本/图片/PDF 浏览器内预览，其余走 `Content-Disposition`，RFC 5987 支持中文文件名）和**改名**（目标名冲突时自动尝试 `名字(1).后缀`…）；**上传**到项目根目录（多选、同名自动改名），上传成功后会话里追加一条「已上传」系统消息（AI 下一轮可见，`@` 引用即可发给模型）。会话/tab 切换时面板跟随切换（tag 路由，各 tab 看到各自项目的文件）。实现：RPC 新增 `list_files`（单层目录、跳过 `.git`/`node_modules` 等噪音目录）与 `rename_file`；HTTP 新增 `GET /api/file`（下载）与 `POST /api/upload`（≤256 MiB，`X-Tag`/`X-File-Path` 头，后者经 `encodeURIComponent`——HTTP header 不允许非 ISO-8859-1 字节）。所有路径经同一个越狱门（`resolveUnderRootPub`）：绝对路径、`..`、Windows 盘符/UNC 一律拒绝（403）；上传文件名只取 basename、剥前后点/空格与控制字符；`.html`/`.svg` 不做 inline 预览（stored-XSS），全部响应带 `nosniff`。
+
+### 修复
 ### 修复
 
 - **GUI「token 只能用一次」**：两个叠加的 bug。① 访问 `?token=…` 成功后关掉页面，再访问**同一个 URL** 报 `net::ERR_INVALID_RESPONSE 404`——路由匹配用了含 query 的完整 target（`/?token=…` ≠ `/`），9 处路由全 miss；之前没暴露是因为无 cookie 时 auth 先拦下走 303 handoff，从没到路由，有 cookie 时 auth 放行就直接 404。现在 dispatch 剥掉 query 再匹配。② 无 cookie 裸访问干净 URL 时返回裸 `{"error":"unauthorized"}` JSON，用户不知道去哪拿 token——现在顶层导航返回 HTML 引导页（token 在服务端永不过期，cookie 是 session 级、随浏览器会话销毁；打开终端 banner 里带 `?token=` 的地址即可重设 cookie），API 路径保持 JSON。

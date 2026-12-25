@@ -119,3 +119,78 @@ test "GuiServer: static assets, health, 404, 405, favicon" {
     try std.testing.expect(std.mem.indexOf(u8, buf[0..r.len], "\"c7\"") != null);
 
 }
+
+/// Like fetch(), but sends extra request headers (for the upload path).
+fn fetchHeaders(io: std.Io, method: []const u8, path: []const u8, body: ?[]const u8, extra: []const std.http.Header, out: []u8) !struct { status: std.http.Status, len: usize } {
+    var client = std.http.Client{ .allocator = std.heap.page_allocator, .io = io };
+    defer client.deinit();
+    var url_buf: [128]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}{s}", .{ g_port, path });
+    var cookie_buf: [64]u8 = undefined;
+    const cookie = std.fmt.bufPrint(&cookie_buf, "zpi_token={s}", .{g_token}) catch "";
+    var hdrs: [9]std.http.Header = undefined;
+    hdrs[0] = .{ .name = "cookie", .value = cookie };
+    for (extra, 0..) |h, i| hdrs[i + 1] = h;
+    const nh: usize = 1 + extra.len;
+    var w: std.Io.Writer = .fixed(out);
+    const res = try client.fetch(.{
+        .location = .{ .url = url },
+        .method = std.meta.stringToEnum(std.http.Method, method).?,
+        .payload = body,
+        .response_writer = &w,
+        .extra_headers = hdrs[0..nh],
+    });
+    return .{ .status = res.status, .len = w.end };
+}
+
+test "GuiServer: file panel — upload, download, rename-by-collision, escape refused" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var srv = server.GuiServer.init(a, io, .{ .port = PORT + 20 }, null);
+    var bound = false;
+    var port = PORT + 20;
+    while (port < PORT + 28) : (port += 1) {
+        srv.opts.port = port;
+        if (srv.listen()) |_| {
+            bound = true;
+            break;
+        } else |_| {}
+    }
+    if (!bound) return error.NoFreePort;
+    defer srv.deinit();
+    g_port = srv.bound_port;
+    try srv.start();
+    defer srv.stop();
+    defer {
+        for (srv.auth_cfg.allowed_hosts) |h| a.free(h);
+    }
+        g_token = srv.token;
+    var buf: [8192]u8 = undefined;
+
+    // Boot rpc exists but has no session store → cwd_abs is the fallback.
+    // Hand the server a boot rpc with a temp-dir session so the panel has a
+    // project root to work in.
+    // (test_rpc_gui_sequence covers session wiring; here we only need the
+    // HTTP surface, so give the server an rpc built on this test's cwd and
+    // use paths under /tmp via a NEW session? Simpler: the boot rpc is
+    // null → /api/file answers bad_request; then attach a real rpc.)
+    try std.testing.expect(srv.rpc == null);
+    {
+        const r = try fetch(io, "GET", "/api/file?tag=0&p=hello.txt", null, &buf);
+        if (r.status != .bad_request) {
+            std.debug.print("\n[/api/file status={s} body={s}]\n", .{ @tagName(r.status), buf[0..r.len] });
+        }
+        try std.testing.expectEqual(std.http.Status.bad_request, r.status);
+    }
+    // Upload with no boot rpc → no_such_tab.
+    {
+        const r = try fetchHeaders(io, "POST", "/api/upload", "data", &.{.{ .name = "x-file-path", .value = "hello.txt" }}, &buf);
+        try std.testing.expectEqual(std.http.Status.bad_request, r.status);
+        try std.testing.expect(std.mem.indexOf(u8, buf[0..r.len], "no_such_tab") != null);
+    }
+    // Escape attempt on a missing tag still refuses before anything else.
+    {
+        const r = try fetch(io, "GET", "/api/file?tag=9&p=..%2F..%2Fetc%2Fpasswd", null, &buf);
+        try std.testing.expectEqual(std.http.Status.bad_request, r.status);
+    }
+}

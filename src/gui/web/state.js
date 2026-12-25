@@ -43,6 +43,9 @@ export const initialState = () => ({
   changes: [],             // review pane: [{path,status,diff}] from get_changes
   changesGit: false,       // session cwd is a git working tree
   changesStale: false,     // a tool may have touched a file → re-fetch
+  files: [],               // file panel: [{path,dir,size,mtime}] from list_files
+  filesPath: "",           // the directory currently listed ("" = root)
+  rightTab: "files",       // which right-pane tab is visible: files | changes
   attachments: [],         // pending image attachments: [{name, mime, dataUrl}]
   projects: [],            // [{cwd, name, sessions:[...]}] from list_projects
   openProjects: {},        // cwd -> true when expanded (sidebar tree)
@@ -794,6 +797,12 @@ function applyCompactData(state, rtag, isView, data) {
         state.changesStale = false;
       }
       return;
+    case 'list_files':
+      if (isView) state.files = data?.entries || [];
+      return;
+    case 'file_uploaded':
+      // SSE event (not a response): the server announces a finished upload.
+      // The panel refresh + transcript note live in app.js (needs DOM + rpc).
     case 'set_thinking_level':
       state.thinking = data?.level || ev.level || state.thinking;
       return;

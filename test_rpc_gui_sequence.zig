@@ -462,3 +462,131 @@ test "image-only prompt: empty message + images is legal" {
     }
     try std.testing.expect(has_image);
 }
+
+// ---- file panel (list_files / rename_file / resolveUnderRootPub) ---------
+
+test "resolveUnderRootPub: relative joins, escape attempts are refused" {
+    const alloc = std.testing.allocator;
+    // Relative path joins under the root.
+    {
+        const p = try rpcmod.resolveUnderRootPub(alloc, "/proj", "src/main.zig");
+        defer alloc.free(p);
+        try std.testing.expectEqualStrings("/proj/src/main.zig", p);
+    }
+    // Empty → the root itself.
+    {
+        const p = try rpcmod.resolveUnderRootPub(alloc, "/proj", "");
+        defer alloc.free(p);
+        try std.testing.expectEqualStrings("/proj", p);
+    }
+    // Every escape shape is refused.
+    for ([_][]const u8{ "/etc/passwd", "../outside", "a/../../outside", "a/../..", "C:\\win", "\\\\srv\\share" }) |bad| {
+        const r = rpcmod.resolveUnderRootPub(alloc, "/proj", bad);
+        try std.testing.expectError(error.PathEscape, r);
+    }
+    // `.` collapses.
+    {
+        const p = try rpcmod.resolveUnderRootPub(alloc, "/proj", "./src/./x.zig");
+        defer alloc.free(p);
+        try std.testing.expectEqualStrings("/proj/src/x.zig", p);
+    }
+}
+
+test "list_files: lists the project root, skipping noise dirs" {
+    const alloc = std.testing.allocator;
+    const f = try initFixture(alloc);
+    defer {
+        f.deinit();
+        alloc.destroy(f);
+    }
+    const io = f.io;
+    const cwd_dir = std.Io.Dir.cwd();
+    // Fixture project root (the session cwd): add a file, a subdir, and
+    // noise dirs that must NOT appear.
+    const root = f.rootPath();
+    const a_file = try std.fmt.allocPrint(alloc, "{s}/report.txt", .{root});
+    defer alloc.free(a_file);
+    try cwd_dir.writeFile(io, .{ .sub_path = a_file, .data = "hello" });
+    const sub = try std.fmt.allocPrint(alloc, "{s}/sub", .{root});
+    defer alloc.free(sub);
+    try cwd_dir.createDirPath(io, sub);
+    const git = try std.fmt.allocPrint(alloc, "{s}/.git", .{root});
+    defer alloc.free(git);
+    try cwd_dir.createDirPath(io, git);
+
+    // Capture the response (the fixture wires stdout; swap in a buffer
+    // sink like the GUI does).
+    var captured = std.array_list.Managed(u8).init(alloc);
+    defer captured.deinit();
+    const Cap = struct {
+        list: *std.array_list.Managed(u8),
+        fn write(ctx: ?*anyopaque, line: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.list.appendSlice(line) catch {};
+            self.list.appendSlice("\n") catch {};
+        }
+    };
+    var cap = Cap{ .list = &captured };
+    f.rpc.out_sink = .{ .ctx = &cap, .write = Cap.write };
+
+    // Root listing: report.txt + sub present, .git skipped, escape refused.
+    f.rpc.submit("{\"type\":\"list_files\",\"id\":\"1\",\"query\":\"\"}");
+    f.rpc.execJob();
+    f.rpc.submit("{\"type\":\"list_files\",\"id\":\"2\",\"query\":\"../..\"}");
+    f.rpc.execJob();
+    f.rpc.submit("{\"type\":\"list_files\",\"id\":\"3\",\"query\":\"sub\"}");
+    f.rpc.execJob();
+
+    const out = captured.items;
+    // id=1: root listed; .git is noise (never appears); report.txt + sub do.
+    if (std.mem.indexOf(u8, out, "\"id\":\"1\"")) |r1| {
+        const seg = out[r1..];
+        try std.testing.expect(std.mem.indexOf(u8, seg, "report.txt") != null);
+        try std.testing.expect(std.mem.indexOf(u8, seg, "\"path\":\"sub\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, seg, ".git") == null);
+    } else return error.TestUnexpectedResult;
+    // id=2: escape → "bad path" failure, NOT a listing of the parent.
+    if (std.mem.indexOf(u8, out, "\"id\":\"2\"")) |r2| {
+        try std.testing.expect(std.mem.indexOf(u8, out[r2..], "\"success\":false") != null);
+    } else return error.TestUnexpectedResult;
+    // id=3: subdir listed without crashing.
+    if (std.mem.indexOf(u8, out, "\"id\":\"3\"")) |r3| {
+        try std.testing.expect(std.mem.indexOf(u8, out[r3..], "\"success\":true") != null);
+    } else return error.TestUnexpectedResult;
+}
+
+test "rename_file: renames inside the project, refuses escape + target-exists" {
+    const alloc = std.testing.allocator;
+    const f = try initFixture(alloc);
+    defer {
+        f.deinit();
+        alloc.destroy(f);
+    }
+    const io = f.io;
+    const cwd_dir = std.Io.Dir.cwd();
+    const root = f.rootPath();
+    const src = try std.fmt.allocPrint(alloc, "{s}/old.txt", .{root});
+    defer alloc.free(src);
+    try cwd_dir.writeFile(io, .{ .sub_path = src, .data = "data" });
+    const dst = try std.fmt.allocPrint(alloc, "{s}/new.txt", .{root});
+    defer alloc.free(dst);
+    try cwd_dir.writeFile(io, .{ .sub_path = dst, .data = "existing" });
+    const dst2 = try std.fmt.allocPrint(alloc, "{s}/renamed.txt", .{root});
+    defer alloc.free(dst2);
+
+    // 1. target exists → refused (old.txt untouched, new.txt intact).
+    f.rpc.submit("{\"type\":\"rename_file\",\"id\":\"1\",\"name\":\"old.txt\",\"mode\":\"new.txt\"}");
+    f.rpc.execJob();
+    try cwd_dir.access(io, src, .{});
+    // 2. escape → refused (error response, no file created outside).
+    f.rpc.submit("{\"type\":\"rename_file\",\"id\":\"2\",\"name\":\"old.txt\",\"mode\":\"../evil.txt\"}");
+    f.rpc.execJob();
+    // 3. free target → renamed.
+    f.rpc.submit("{\"type\":\"rename_file\",\"id\":\"3\",\"name\":\"old.txt\",\"mode\":\"renamed.txt\"}");
+    f.rpc.execJob();
+    try std.testing.expectError(error.FileNotFound, cwd_dir.access(io, src, .{}));
+    try cwd_dir.access(io, dst2, .{});
+    const content = try cwd_dir.readFileAlloc(io, dst2, alloc, .limited(64));
+    defer alloc.free(content);
+    try std.testing.expectEqualStrings("data", content);
+}

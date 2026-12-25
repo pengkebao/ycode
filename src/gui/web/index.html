@@ -115,11 +115,20 @@
 
   </main>
 
-  <!-- ── right: review (issue #15) ─────────────────────────────── -->
+  <!-- ── right: files / review (issue #15 + web file panel) ──── -->
   <aside class="side right" id="side-right" hidden>
     <div class="resize-handle right" id="resize-right" title="拖动调整宽度"></div>
-    <header class="side-head"><span>变更审查</span></header>
-    <div class="changes" id="changes"></div>
+    <header class="side-head rtab-head">
+      <div class="rtabs">
+        <button class="rtab active" id="rtab-files" title="项目文件">文件</button>
+        <button class="rtab" id="rtab-changes" title="变更审查">变更</button>
+      </div>
+      <span class="spacer"></span>
+      <button class="btn ghost" id="upload-btn" title="上传到项目根目录">⬆ 上传</button>
+      <input type="file" id="upload-input" multiple hidden>
+    </header>
+    <div class="changes" id="files"></div>
+    <div class="changes" id="changes" hidden></div>
   </aside>
 </div>
 

@@ -53,6 +53,49 @@ const tool_registry = @import("../tools/registry.zig");
 const subagents = @import("subagents.zig");
 const subagent_tool = @import("../tools/subagent.zig");
 
+/// Resolve a user-supplied RELATIVE path under `root`, refusing everything
+/// that could escape the project directory. This is the SINGLE gate for the
+/// web file panel (rpc list_files/rename_file) and the HTTP surface
+/// (/api/file, /api/upload): every path a browser supplies flows through
+/// here.
+///
+/// Rules:
+/// - `rel` must be relative: a leading '/' or Windows drive/UNC prefix is
+///   rejected (the panel always sends project-relative paths).
+/// - Any `..` path component is rejected outright (no lexical walking —
+///   simpler to audit than resolving and re-checking the prefix).
+/// - `.` components are skipped; empty components collapse.
+/// - The result is `root + "/" + cleaned` — the caller opens/stats it. A
+///   SYMLINK inside the project pointing outside is NOT chased here (the
+///   panel's threat model is the trusted local user driving their own
+///   agent; remote-mode hardening is a separate concern).
+/// Returns the joined absolute path (owned).
+pub fn resolveUnderRootPub(alloc: std.mem.Allocator, root: []const u8, rel: []const u8) ![]u8 {
+    if (rel.len == 0) return alloc.dupe(u8, root);
+    if (rel[0] == '/') return error.PathEscape;
+    // Windows drive/UNC — rejected on EVERY platform (the panel must send
+    // project-relative POSIX paths; a drive prefix is never relative).
+    if (rel.len >= 2 and rel[1] == ':' and
+        ((rel[0] >= 'a' and rel[0] <= 'z') or (rel[0] >= 'A' and rel[0] <= 'Z'))) return error.PathEscape;
+    if (std.mem.startsWith(u8, rel, "\\\\")) return error.PathEscape;
+    var parts = std.array_list.Managed([]const u8).init(alloc);
+    defer parts.deinit();
+    var it = std.mem.splitAny(u8, rel, "/\\");
+    while (it.next()) |p| {
+        if (p.len == 0 or std.mem.eql(u8, p, ".")) continue;
+        if (std.mem.eql(u8, p, "..")) return error.PathEscape;
+        parts.append(p) catch return error.OutOfMemory;
+    }
+    var out = std.array_list.Managed(u8).init(alloc);
+    defer out.deinit();
+    out.appendSlice(root) catch return error.OutOfMemory;
+    for (parts.items) |p| {
+        out.append('/') catch return error.OutOfMemory;
+        out.appendSlice(p) catch return error.OutOfMemory;
+    }
+    return out.toOwnedSlice() catch error.OutOfMemory;
+}
+
 /// Commands that only READ session/context state. They bypass the job
 /// queue so they answer immediately while a prompt is mid-turn (a page
 /// reload or a session switch during streaming used to hang until the turn
@@ -72,6 +115,7 @@ fn isReadOnlyCommand(t: []const u8) bool {
         std.mem.eql(u8, t, "list_sessions") or
         std.mem.eql(u8, t, "list_projects") or
         std.mem.eql(u8, t, "search_files") or
+        std.mem.eql(u8, t, "list_files") or
         std.mem.eql(u8, t, "list_themes") or
         std.mem.eql(u8, t, "get_settings") or
         std.mem.eql(u8, t, "list_trash") or
@@ -921,6 +965,118 @@ pub const Rpc = struct {
         self.okData(job.id, "search_files", o.items) catch {};
     }
 
+    /// Resolve a user-supplied RELATIVE path inside the session's project
+    /// directory, refusing everything that could escape it: absolute paths,
+    /// any `..` component, and empty/`.`-only paths that resolve outside.
+    /// Returns the joined absolute path (owned). Shared by the file panel
+    /// (list_files / rename_file here) and the HTTP surface (/api/file
+    /// /api/upload in server.zig via resolveProjectPathPub).
+    fn resolveSessionPath(self: *Rpc, rel: []const u8) ![]u8 {
+        const root = self.sessionCwd();
+        return resolveUnderRootPub(self.alloc, root, rel);
+    }
+
+    /// list_files: one directory level of the session's project, for the
+    /// web file panel. Non-recursive (the frontend expands directories
+    /// lazily). Noise directories (.git, node_modules, …) are skipped.
+    /// `query` carries the relative directory prefix ("" = the root).
+    fn cmdListFiles(self: *Rpc, job: *const Job) !void {
+        const rel = job.text orelse "";
+        const dir_path = self.resolveSessionPath(rel) catch {
+            self.fail(job.id, "list_files", "bad path") catch {};
+            return;
+        };
+        defer self.alloc.free(dir_path);
+        var dir = std.Io.Dir.openDirAbsolute(self.io, dir_path, .{ .iterate = true }) catch {
+            self.fail(job.id, "list_files", "no such directory") catch {};
+            return;
+        };
+        defer dir.close(self.io);
+        var o = std.array_list.Managed(u8).init(self.alloc);
+        defer o.deinit();
+        o.appendSlice("{\"entries\":[") catch {};
+        var first = true;
+        // One buffer for name+metadata rows: entries are small, 4 KB is
+        // far beyond MAX_NAME_BYTES and keeps us off per-entry allocs.
+        var it = dir.iterateAssumeFirstIteration();
+        while (true) {
+            const e = it.next(self.io) catch break orelse break;
+            // Noise: VCS internals / dependency dumps the panel never needs.
+            if (std.mem.eql(u8, e.name, ".git") or std.mem.eql(u8, e.name, "node_modules") or
+                std.mem.eql(u8, e.name, ".ycode") or std.mem.eql(u8, e.name, ".zig-cache") or
+                std.mem.eql(u8, e.name, "__pycache__") or std.mem.eql(u8, e.name, ".venv")) continue;
+            const prefix = if (rel.len > 0 and !std.mem.endsWith(u8, rel, "/"))
+                try std.fmt.allocPrint(self.alloc, "{s}/", .{rel})
+            else
+                try self.alloc.dupe(u8, rel);
+            defer self.alloc.free(prefix);
+            const full = try std.fmt.allocPrint(self.alloc, "{s}{s}", .{ prefix, e.name });
+            defer self.alloc.free(full);
+            if (!first) o.appendSlice(",") catch {};
+            first = false;
+            o.appendSlice("{\"path\":") catch {};
+            try escape(&o, full);
+            const is_dir = e.kind == .directory;
+            o.appendSlice(",\"dir\":") catch {};
+            o.appendSlice(if (is_dir) "true" else "false") catch {};
+            if (!is_dir) {
+                const st = dir.statFile(self.io, e.name, .{}) catch null;
+                if (st) |s| {
+                    var nb: [24]u8 = undefined;
+                    o.appendSlice(",\"size\":") catch {};
+                    o.appendSlice(std.fmt.bufPrint(&nb, "{d}", .{s.size}) catch "0") catch {};
+                    o.appendSlice(",\"mtime\":") catch {};
+                    o.appendSlice(std.fmt.bufPrint(&nb, "{d}", .{@divTrunc(s.mtime.nanoseconds, std.time.ns_per_ms)}) catch "0") catch {};
+                }
+            }
+            o.appendSlice("}") catch {};
+        }
+        o.appendSlice("]}") catch {};
+        self.okData(job.id, "list_files", o.items) catch {};
+    }
+
+    /// rename_file: rename/move INSIDE the session's project. `name` = old
+    /// relative path, `mode` = new relative path (reuses the Job slots).
+    /// Refuses escapes like resolveProjectPath; refuses overwriting an
+    /// existing destination (the frontend offers auto-rename instead).
+    fn cmdRenameFile(self: *Rpc, job: *const Job) !void {
+        const old_rel = job.name orelse {
+            self.fail(job.id, "rename_file", "missing \"name\"") catch {};
+            return;
+        };
+        const new_rel = job.mode orelse {
+            self.fail(job.id, "rename_file", "missing \"mode\" (new path)") catch {};
+            return;
+        };
+        const old_abs = self.resolveSessionPath(old_rel) catch {
+            self.fail(job.id, "rename_file", "bad source path") catch {};
+            return;
+        };
+        defer self.alloc.free(old_abs);
+        const new_abs = self.resolveSessionPath(new_rel) catch {
+            self.fail(job.id, "rename_file", "bad target path") catch {};
+            return;
+        };
+        defer self.alloc.free(new_abs);
+        if (std.mem.eql(u8, old_abs, new_abs)) {
+            self.okData(job.id, "rename_file", "{\"renamed\":\"\"}") catch {};
+            return;
+        }
+        const cwd_dir = std.Io.Dir.cwd();
+        const dest_free = if (cwd_dir.access(self.io, new_abs, .{})) |_| false else |_| true;
+        if (!dest_free) {
+            // Destination exists → refuse; the frontend offers auto-rename.
+            self.fail(job.id, "rename_file", "target exists") catch {};
+            return;
+        }
+        std.Io.Dir.renameAbsolute(old_abs, new_abs, self.io) catch {
+            self.fail(job.id, "rename_file", "cannot rename") catch {};
+            return;
+        };
+        self.emit("{\"type\":\"files_changed\"}");
+        self.okData(job.id, "rename_file", "{\"renamed\":true}") catch {};
+    }
+
     /// Tell connected clients the change set changed (they re-fetch get_changes).
     fn emitChangesReverted(self: *Rpc) void {
         self.emit("{\"type\":\"changes_reverted\"}");
@@ -1299,6 +1455,15 @@ pub const Rpc = struct {
         if (std.mem.eql(u8, type_raw, "search_files")) {
             job.text = self.strField(v.value, "query") orelse job.text;
         }
+        // list_files: the relative directory prefix in `query` ("" = root);
+        // rename_file: old path in `name`. The NEW path rides `mode`, which
+        // the generic block below already parses from the "mode" field.
+        if (std.mem.eql(u8, type_raw, "list_files")) {
+            job.text = self.strField(v.value, "query") orelse job.text;
+        }
+        if (std.mem.eql(u8, type_raw, "rename_file")) {
+            job.name = self.strField(v.value, "name") orelse job.name;
+        }
         // set_theme carries the theme NAME in `theme` (pi settings key).
         if (std.mem.eql(u8, type_raw, "set_theme")) {
             job.text = self.strField(v.value, "theme") orelse job.text;
@@ -1487,6 +1652,8 @@ pub const Rpc = struct {
         get_changes,
         revert_file,
         search_files,
+        list_files,
+        rename_file,
         peek_messages,
         list_themes,
         set_theme,
@@ -1500,7 +1667,7 @@ pub const Rpc = struct {
         catalog_json,
         unknown,
     } {
-        return if (std.mem.eql(u8, t, "prompt")) .prompt else if (std.mem.eql(u8, t, "steer")) .steer else if (std.mem.eql(u8, t, "follow_up")) .follow_up else if (std.mem.eql(u8, t, "abort")) .abort else if (std.mem.eql(u8, t, "clear_queue")) .clear_queue else if (std.mem.eql(u8, t, "unqueue")) .unqueue else if (std.mem.eql(u8, t, "unqueue_one")) .unqueue_one else if (std.mem.eql(u8, t, "new_session")) .new_session else if (std.mem.eql(u8, t, "get_state")) .get_state else if (std.mem.eql(u8, t, "set_model")) .set_model else if (std.mem.eql(u8, t, "cycle_model")) .cycle_model else if (std.mem.eql(u8, t, "get_available_models")) .get_available_models else if (std.mem.eql(u8, t, "set_thinking_level")) .set_thinking_level else if (std.mem.eql(u8, t, "cycle_thinking_level")) .cycle_thinking_level else if (std.mem.eql(u8, t, "get_available_thinking_levels")) .get_available_thinking_levels else if (std.mem.eql(u8, t, "set_steering_mode")) .set_steering_mode else if (std.mem.eql(u8, t, "set_follow_up_mode")) .set_follow_up_mode else if (std.mem.eql(u8, t, "compact")) .compact else if (std.mem.eql(u8, t, "set_auto_compaction")) .set_auto_compaction else if (std.mem.eql(u8, t, "bash")) .bash else if (std.mem.eql(u8, t, "get_session_stats")) .get_session_stats else if (std.mem.eql(u8, t, "export_html")) .export_html else if (std.mem.eql(u8, t, "switch_session")) .switch_session else if (std.mem.eql(u8, t, "clone")) .clone else if (std.mem.eql(u8, t, "get_entries")) .get_entries else if (std.mem.eql(u8, t, "peek_messages")) .peek_messages else if (std.mem.eql(u8, t, "get_tree")) .get_tree else if (std.mem.eql(u8, t, "get_last_assistant_text")) .get_last_assistant_text else if (std.mem.eql(u8, t, "set_session_name")) .set_session_name else if (std.mem.eql(u8, t, "get_messages")) .get_messages else if (std.mem.eql(u8, t, "get_commands")) .get_commands else if (std.mem.eql(u8, t, "delete_session")) .delete_session else if (std.mem.eql(u8, t, "delete_project")) .delete_project else if (std.mem.eql(u8, t, "list_trash")) .list_trash else if (std.mem.eql(u8, t, "restore_trash")) .restore_trash else if (std.mem.eql(u8, t, "purge_trash")) .purge_trash else if (std.mem.eql(u8, t, "list_sessions")) .list_sessions else if (std.mem.eql(u8, t, "list_projects")) .list_projects else if (std.mem.eql(u8, t, "takeover_session")) .takeover_session else if (std.mem.eql(u8, t, "get_changes")) .get_changes else if (std.mem.eql(u8, t, "revert_file")) .revert_file else if (std.mem.eql(u8, t, "search_files")) .search_files else if (std.mem.eql(u8, t, "list_themes")) .list_themes else if (std.mem.eql(u8, t, "set_theme")) .set_theme else if (std.mem.eql(u8, t, "get_settings")) .get_settings else if (std.mem.eql(u8, t, "set_setting")) .set_setting else if (std.mem.eql(u8, t, "set_provider")) .set_provider else if (std.mem.eql(u8, t, "set_mcp")) .set_mcp else if (std.mem.eql(u8, t, "set_memory")) .set_memory else if (std.mem.eql(u8, t, "set_agent")) .set_agent else if (std.mem.eql(u8, t, "fetch_models")) .fetch_models else if (std.mem.eql(u8, t, "catalog_json")) .catalog_json else .unknown;
+        return if (std.mem.eql(u8, t, "prompt")) .prompt else if (std.mem.eql(u8, t, "steer")) .steer else if (std.mem.eql(u8, t, "follow_up")) .follow_up else if (std.mem.eql(u8, t, "abort")) .abort else if (std.mem.eql(u8, t, "clear_queue")) .clear_queue else if (std.mem.eql(u8, t, "unqueue")) .unqueue else if (std.mem.eql(u8, t, "unqueue_one")) .unqueue_one else if (std.mem.eql(u8, t, "new_session")) .new_session else if (std.mem.eql(u8, t, "get_state")) .get_state else if (std.mem.eql(u8, t, "set_model")) .set_model else if (std.mem.eql(u8, t, "cycle_model")) .cycle_model else if (std.mem.eql(u8, t, "get_available_models")) .get_available_models else if (std.mem.eql(u8, t, "set_thinking_level")) .set_thinking_level else if (std.mem.eql(u8, t, "cycle_thinking_level")) .cycle_thinking_level else if (std.mem.eql(u8, t, "get_available_thinking_levels")) .get_available_thinking_levels else if (std.mem.eql(u8, t, "set_steering_mode")) .set_steering_mode else if (std.mem.eql(u8, t, "set_follow_up_mode")) .set_follow_up_mode else if (std.mem.eql(u8, t, "compact")) .compact else if (std.mem.eql(u8, t, "set_auto_compaction")) .set_auto_compaction else if (std.mem.eql(u8, t, "bash")) .bash else if (std.mem.eql(u8, t, "get_session_stats")) .get_session_stats else if (std.mem.eql(u8, t, "export_html")) .export_html else if (std.mem.eql(u8, t, "switch_session")) .switch_session else if (std.mem.eql(u8, t, "clone")) .clone else if (std.mem.eql(u8, t, "get_entries")) .get_entries else if (std.mem.eql(u8, t, "peek_messages")) .peek_messages else if (std.mem.eql(u8, t, "get_tree")) .get_tree else if (std.mem.eql(u8, t, "get_last_assistant_text")) .get_last_assistant_text else if (std.mem.eql(u8, t, "set_session_name")) .set_session_name else if (std.mem.eql(u8, t, "get_messages")) .get_messages else if (std.mem.eql(u8, t, "get_commands")) .get_commands else if (std.mem.eql(u8, t, "delete_session")) .delete_session else if (std.mem.eql(u8, t, "delete_project")) .delete_project else if (std.mem.eql(u8, t, "list_trash")) .list_trash else if (std.mem.eql(u8, t, "restore_trash")) .restore_trash else if (std.mem.eql(u8, t, "purge_trash")) .purge_trash else if (std.mem.eql(u8, t, "list_sessions")) .list_sessions else if (std.mem.eql(u8, t, "list_projects")) .list_projects else if (std.mem.eql(u8, t, "takeover_session")) .takeover_session else if (std.mem.eql(u8, t, "get_changes")) .get_changes else if (std.mem.eql(u8, t, "revert_file")) .revert_file else if (std.mem.eql(u8, t, "search_files")) .search_files else if (std.mem.eql(u8, t, "list_files")) .list_files else if (std.mem.eql(u8, t, "rename_file")) .rename_file else if (std.mem.eql(u8, t, "list_themes")) .list_themes else if (std.mem.eql(u8, t, "set_theme")) .set_theme else if (std.mem.eql(u8, t, "get_settings")) .get_settings else if (std.mem.eql(u8, t, "set_setting")) .set_setting else if (std.mem.eql(u8, t, "set_provider")) .set_provider else if (std.mem.eql(u8, t, "set_mcp")) .set_mcp else if (std.mem.eql(u8, t, "set_memory")) .set_memory else if (std.mem.eql(u8, t, "set_agent")) .set_agent else if (std.mem.eql(u8, t, "fetch_models")) .fetch_models else if (std.mem.eql(u8, t, "catalog_json")) .catalog_json else .unknown;
     }
 
     /// The full command dispatch, shared by the queued path (execJob) and the
@@ -1690,6 +1857,12 @@ pub const Rpc = struct {
             },
             .search_files => {
                 self.cmdSearchFiles(job) catch {};
+            },
+            .list_files => {
+                self.cmdListFiles(job) catch {};
+            },
+            .rename_file => {
+                self.cmdRenameFile(job) catch {};
             },
             .list_themes => {
                 self.cmdListThemes(job) catch {};
