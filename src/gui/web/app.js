@@ -811,8 +811,7 @@ r.onRemoveAttachment = (i) => {
 // time; the last reply wins.
 function refreshChanges() {
   if (!state.session) return;
-  const right = document.getElementById('side-right');
-  if (right.hidden) return;
+  if (!rightPaneOpen()) return;
   rpc('get_changes');
 }
 
@@ -823,8 +822,7 @@ function refreshChanges() {
 // why spend it).
 function refreshFiles() {
   if (!state.session) return;
-  const right = document.getElementById('side-right');
-  if (right.hidden) return;
+  if (!rightPaneOpen()) return;
   if (state.rightTab !== 'files') return;
   rpc('list_files', { query: state.filesPath });
 }
@@ -1318,14 +1316,36 @@ function closeNsm() { nsm.hidden = true; nsmList.textContent = ''; }
 document.getElementById('model').addEventListener('change', (e) => setModel(e.target.value));
 document.getElementById('thinking').addEventListener('change', (e) => rpc('set_thinking_level', { level: e.target.value }));
 document.getElementById('approval').addEventListener('change', (e) => rpc('set_approval', { enabled: e.target.checked }));
-document.getElementById('toggle-right').addEventListener('click', () => {
+// Right pane open/close. Desktop: grid column toggle (hidden + no-right).
+// Mobile (<=900px): fixed drawer — hidden stays false once opened, the
+// `open` class slides it in/out (see .side.right in the @media block);
+// closing on mobile only removes the class so the drawer animates out.
+function setRightPane(show) {
   const right = document.getElementById('side-right');
-  right.hidden = !right.hidden;
-  document.querySelector('.shell').classList.toggle('no-right', right.hidden);
-  if (!right.hidden) {
-    if (state.rightTab === 'files') refreshFiles(); else refreshChanges();
+  const mobile = window.innerWidth <= 900;
+  if (mobile) {
+    right.hidden = false; // the drawer always exists; transform hides it
+    right.classList.toggle('open', show);
+    // Page load adds .no-right to the shell (desktop default); its
+    // `.shell.no-right .side.right { display:none }` would keep the
+    // drawer invisible even when open — drop it on narrow screens.
+    document.querySelector('.shell').classList.remove('no-right');
+    if (show && (state.rightTab === 'files')) refreshFiles();
+  } else {
+    right.hidden = !show;
+    right.classList.remove('open');
+    document.querySelector('.shell').classList.toggle('no-right', !show);
+    if (show) {
+      if (state.rightTab === 'files') refreshFiles(); else refreshChanges();
+    }
   }
-});
+}
+function rightPaneOpen() {
+  const right = document.getElementById('side-right');
+  return window.innerWidth <= 900 ? right.classList.contains('open') : !right.hidden;
+}
+document.getElementById('toggle-right').addEventListener('click', () => setRightPane(!rightPaneOpen()));
+document.getElementById('side-close').addEventListener('click', () => setRightPane(false));
 
 // ---- right-pane tabs (files / changes) ------------------------------------
 
@@ -1339,6 +1359,7 @@ function showRightTab(tab) {
   if (tab === 'files') refreshFiles(); else refreshChanges();
   paint();
 }
+
 document.getElementById('rtab-files').addEventListener('click', () => showRightTab('files'));
 document.getElementById('rtab-changes').addEventListener('click', () => showRightTab('changes'));
 

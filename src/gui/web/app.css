@@ -696,6 +696,11 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 4p
 }
 
 
+/* Close × in the right drawer: desktop hides it (the pane sits beside the
+   chat; nothing to close back to). The @media block below re-enables it —
+   source order matters: this must come FIRST. */
+.side-close { display: none; }
+
 /* ---- responsive ---- */
 @media (max-width: 900px) {
   :root { --side-w: 0px; --right-w: 0px; }
@@ -716,6 +721,33 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 4p
   .msg.assistant, .tool, .thinking { margin-left: 12px; margin-right: 12px; }
   .msg.user { padding-left: 12px; padding-right: 12px; }
   .composer-wrap { padding-left: 12px; padding-right: 12px; }
+  /* Right pane (files/changes): a fixed drawer like the left one — the
+     3-col-to-1fr grid squeeze stacked it UNDER the chat (transcript shrank
+     to ~400px and the panel got a 250px strip), unusable for a file tree.
+     Overlay instead: full-height over the chat, slide-in, close ×. */
+  .side.right {
+    position: fixed; right: 0; top: 0; bottom: 0;
+    width: min(340px, 92vw); z-index: 20;
+    transform: translateX(100%); transition: transform .2s;
+    background: var(--bg-side);
+    box-shadow: var(--shadow-pop);
+  }
+  .side.right.open { transform: translateX(0); }
+  /* The hidden attribute must not fight the drawer: when "open", hidden is
+     cleared by JS; the transform hides it while closed. */
+  .side.right[hidden] { display: flex; }
+  /* Close affordance: the chat-head toggle (▤) flips state, but a visible
+     × inside the drawer is faster (thumb zone). */
+  .side-close {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 30px; height: 30px; margin-left: 4px;
+    background: none; border: 0; color: var(--ink-dim); font-size: 16px;
+    cursor: pointer; border-radius: 6px;
+  }
+  .side-close:hover { background: var(--bg-hover); color: var(--ink); }
+  /* File rows: full-width tap targets, actions stay reachable. */
+  .file-row { padding: 9px 12px; }
+  .file-row .act { padding: 4px 10px; }
 }
 
 /* Compaction in progress (state.compacting): the ≡ button pulses and is
@@ -756,6 +788,8 @@ body.resizing iframe, body.resizing textarea { pointer-events: none; }
 .modal[open] { animation: ycode-modal-in .16s ease-out; }
 @keyframes ycode-modal-in { from { opacity: 0; transform: translateY(6px) scale(.98); } to { opacity: 1; transform: none; } }
 .modal-card { display: flex; flex-direction: column; gap: 10px; padding: 20px 22px 18px; margin: 0; }
+/* Close × in the right drawer: desktop hides it (the pane sits beside the
+   chat; there is nothing to close back to). */
 .modal-icon {
   width: 36px; height: 36px; border-radius: 10px; display: grid; place-items: center;
   font-size: 18px; line-height: 1; margin-bottom: 2px;
