@@ -394,11 +394,13 @@ pub const GuiServer = struct {
                 .unauthorized => {
                     // Top-level navigations get a small HTML page explaining
                     // where the token lives instead of a bare 401 JSON blob:
-                    // with a session cookie the token died with the browser
-                    // (fixed by Max-Age), but the user can also arrive at the
-                    // clean URL in a fresh browser/profile — the page points
-                    // them back to the terminal banner. API calls keep the
-                    // JSON body (the front-end handles failures itself).
+                    // the user can arrive at the clean URL in a fresh
+                    // browser/profile, or after the session cookie died with
+                    // the previous browser session — the page points them
+                    // back to the terminal banner (opening that URL again
+                    // re-sets the cookie via the 303 handoff). API calls
+                    // keep the JSON body (the front-end handles failures
+                    // itself).
                     const ar = parseAuthRequest(req);
                     const is_navigation = ar.method.len > 0 and ar.method[0] == 'G' and
                         !std.mem.eql(u8, ar.path, "/api/rpc") and
