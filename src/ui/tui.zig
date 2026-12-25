@@ -327,7 +327,6 @@ pub const TUI = struct {
         terminal_progress,
         steering_mode,
         follow_up_mode,
-        transport,
         http_idle_timeout,
         retry_attempts,
         cache_warming,
@@ -340,8 +339,6 @@ pub const TUI = struct {
         default_project_trust,
         double_escape,
         tree_filter,
-        warnings,
-        notices,
         model_thinking,
         tui_mode,
         fs_exit_output,
@@ -372,7 +369,6 @@ pub const TUI = struct {
         .{ .kind = .terminal_progress, .label = "Terminal progress", .desc = "Show OSC 9;4 progress indicators in the terminal tab bar", .values = &.{ "true", "false" } },
         .{ .kind = .steering_mode, .label = "Steering mode", .desc = "Enter while streaming queues steering messages. 'one-at-a-time': deliver one, wait for response. 'all': deliver all at once.", .values = &.{ "one-at-a-time", "all" } },
         .{ .kind = .follow_up_mode, .label = "Follow-up mode", .desc = "alt+enter queues follow-up messages until agent stops. 'one-at-a-time': deliver one, wait for response. 'all': deliver all at once.", .values = &.{ "one-at-a-time", "all" } },
-        .{ .kind = .transport, .label = "Transport", .desc = "Preferred transport for providers that support multiple transports", .values = &.{ "sse", "websocket", "websocket-cached", "auto" } },
         .{ .kind = .http_idle_timeout, .label = "HTTP idle timeout", .desc = "Maximum idle gap while waiting for HTTP headers or body chunks. Disable for local models that pause longer than five minutes.", .values = &.{ "30 sec", "1 min", "2 min", "5 min", "disabled" } },
         .{ .kind = .retry_attempts, .label = "Auto retry", .desc = "Retries of a turn that failed with a transient provider error (overload, 429, 5xx, stream drop), exponential backoff 2s/4s/8s. Quota and billing errors never retry.", .values = &.{ "off", "1", "2", "3", "5" } },
         .{ .kind = .web_search, .label = "Web search", .desc = "web_search tool switch and provider. 'off' disables the tool; a pinned provider uses only its key (set via webSearch.apiKey in settings.json or the provider's env: TAVILY_API_KEY / BRAVE_API_KEY / BOCHA_API_KEY). 'bing'/'so' are key-free engines (cn.bing.com / 360 Search) — pin one, or leave 'auto' to try the key'd providers first and fall back to the free ones. fetch_content needs no key and stays available.", .values = &.{ "off", "auto", "tavily", "brave", "bocha", "bing", "so" } },
@@ -387,8 +383,6 @@ pub const TUI = struct {
         .{ .kind = .default_project_trust, .label = "Default project trust", .desc = "Fallback behavior when no extension or saved trust decision decides project trust", .values = &.{ "Ask", "Always trust", "Never trust" } },
         .{ .kind = .double_escape, .label = "Double-escape action", .desc = "Action when pressing Escape twice with empty editor", .values = &.{ "tree", "fork", "none" } },
         .{ .kind = .tree_filter, .label = "Tree filter mode", .desc = "Default filter when opening /tree", .values = &.{ "default", "no-tools", "user-only", "labeled-only", "all" } },
-        .{ .kind = .warnings, .label = "Warnings", .desc = "Enable or disable individual warnings", .values = &.{"configure"} },
-        .{ .kind = .notices, .label = "Notices", .desc = "Notices about cache misses, cache warming, compaction costs and dropped reasoning", .values = &.{"configure"} },
         .{ .kind = .model_thinking, .label = "Default thinking level per model", .desc = "Override the default thinking level for specific models. shift+tab cycles in-session.", .values = &.{"none"} },
         .{ .kind = .tui_mode, .label = "TUI mode", .desc = "Interface layout; regular mode uses the terminal's normal scrollback; auto picks regular on terminals without an alt screen", .values = &.{ "auto", "regular", "fullscreen" } },
         .{ .kind = .fs_exit_output, .label = "Fullscreen exit output", .desc = "Print the transcript or only a session resume hint when exiting fullscreen mode", .values = &.{ "transcript", "resume-hint" } },
@@ -400,24 +394,6 @@ pub const TUI = struct {
     /// Sub-menu rows (pi ToggleSettingsSubmenu / the model step of the
     /// thinking SteppedSubmenu). Rendered through the same .settings list
     /// machinery with `settings_sub` selecting the row source.
-    const SubKind = enum {
-        warn_anthropic_extra_usage,
-        notice_cache_misses,
-        notice_cache_warming,
-        notice_compaction_costs,
-        notice_reasoning_drops,
-        model_thinking_pick,
-    };
-    const SubDef = struct { kind: SubKind, label: []const u8, desc: []const u8 };
-    const WARNING_DEFS = [_]SubDef{
-        .{ .kind = .warn_anthropic_extra_usage, .label = "Anthropic extra usage", .desc = "Warn when Anthropic subscription auth may use paid extra usage" },
-    };
-    const NOTICE_DEFS = [_]SubDef{
-        .{ .kind = .notice_cache_misses, .label = "Cache misses", .desc = "Show a notice when a response re-bills a significant part of the prompt cache" },
-        .{ .kind = .notice_cache_warming, .label = "Cache warming", .desc = "Show the cost of cache warming requests" },
-        .{ .kind = .notice_compaction_costs, .label = "Compaction costs", .desc = "Show the cost of compactions and branch summaries" },
-        .{ .kind = .notice_reasoning_drops, .label = "Reasoning drops", .desc = "Show a notice when a provider drops reasoning items from a request" },
-    };
     /// Selector row capacity (sessions/tree/fork pickers).
     // Modal picker capacity (sessions/tree/fork/trust). pi has no cap; 256
     // covers large session directories (the old 64 silently truncated the
@@ -1251,6 +1227,9 @@ pub const TUI = struct {
                 self.alloc.free(desc);
             };
         }
+        // Settings "Skill commands": when off, /skill:name entries are not
+        // registered (the setting flips live — the menu apply re-runs this).
+        if (!self.skill_commands) return;
         var skills_result = skills.discover(self.alloc, self.io, agent_dir, self.cwd_abs, self.home_dir, self.project_trusted) catch return;
         defer skills_result.deinit(self.alloc);
         const skills_list = skills_result.skills;
@@ -4069,8 +4048,6 @@ pub const TUI = struct {
     /// the open sub-menu's toggle rows (pi ToggleSettingsSubmenu items).
     fn settingsRowCount(self: *const TUI) usize {
         return switch (self.settings_sub orelse return SETTING_DEFS.len) {
-            .warnings => WARNING_DEFS.len,
-            .notices => NOTICE_DEFS.len,
             // model step: every configured model + "(clear override)" when
             // the picked model has one
             .model_thinking => blk: {
@@ -4084,8 +4061,6 @@ pub const TUI = struct {
     fn settingsRowLabel(self: *const TUI, row: usize) []const u8 {
         if (self.settings_sub) |sub| {
             switch (sub) {
-                .warnings => return WARNING_DEFS[row].label,
-                .notices => return NOTICE_DEFS[row].label,
                 .model_thinking => {
                     const cfg = self.cfg orelse return "";
                     const m = cfg.models.items[row];
@@ -4100,8 +4075,6 @@ pub const TUI = struct {
     fn settingsRowDesc(self: *const TUI, row: usize) []const u8 {
         if (self.settings_sub) |sub| {
             switch (sub) {
-                .warnings => return WARNING_DEFS[row].desc,
-                .notices => return NOTICE_DEFS[row].desc,
                 .model_thinking => {
                     const cfg = self.cfg orelse return "";
                     if (row < cfg.models.items.len) {
@@ -4122,13 +4095,6 @@ pub const TUI = struct {
         const cfg = self.cfg;
         if (self.settings_sub) |sub| {
             const b: bool = switch (sub) {
-                .warnings => if (cfg) |c| c.warn_anthropic_extra_usage else true,
-                .notices => switch (row) {
-                    0 => if (cfg) |c| c.notice_cache_misses else false,
-                    1 => if (cfg) |c| c.notice_cache_warming else false,
-                    2 => if (cfg) |c| c.notice_compaction_costs else false,
-                    else => if (cfg) |c| c.notice_reasoning_drops else false,
-                },
                 .model_thinking => {
                     if (cfg) |c| {
                         if (row < c.models.items.len) {
@@ -4149,8 +4115,6 @@ pub const TUI = struct {
     /// item.submenu). Caller holds render_mutex.
     fn openSettingsSubmenu(self: *TUI, kind: SettingKind) void {
         self.settings_sub = switch (kind) {
-            .warnings => .warnings,
-            .notices => .notices,
             .model_thinking => .model_thinking,
             else => return,
         };
@@ -4197,13 +4161,6 @@ pub const TUI = struct {
     fn settingsSubApplyNext(self: *TUI, row: usize) bool {
         const cfg = self.cfg orelse return false;
         switch (self.settings_sub orelse return false) {
-            .warnings => cfg.warn_anthropic_extra_usage = !cfg.warn_anthropic_extra_usage,
-            .notices => switch (row) {
-                0 => cfg.notice_cache_misses = !cfg.notice_cache_misses,
-                1 => cfg.notice_cache_warming = !cfg.notice_cache_warming,
-                2 => cfg.notice_compaction_costs = !cfg.notice_compaction_costs,
-                else => cfg.notice_reasoning_drops = !cfg.notice_reasoning_drops,
-            },
             .model_thinking => {
                 // Step 2 (pi SteppedSubmenu "level"): cycle this model's
                 // override through off..max then back to "default" (clear).
@@ -4279,12 +4236,6 @@ pub const TUI = struct {
             .terminal_progress => if (cfg) |c| (if (c.show_terminal_progress) "true" else "false") else "false",
             .steering_mode => if (cfg) |c| (if (c.steering_mode_all) "all" else "one-at-a-time") else "one-at-a-time",
             .follow_up_mode => if (cfg) |c| (if (c.follow_up_mode_all) "all" else "one-at-a-time") else "one-at-a-time",
-            .transport => if (cfg) |c| switch (c.transport) {
-                .sse => "sse",
-                .websocket => "websocket",
-                .websocket_cached => "websocket-cached",
-                .auto => "auto",
-            } else "auto",
             .http_idle_timeout => config.httpIdleLabel(if (cfg) |c| c.http_idle_timeout_ms else 300_000),
             .retry_attempts => blk: {
                 const c = cfg orelse break :blk "3";
@@ -4333,8 +4284,6 @@ pub const TUI = struct {
                 .labeled_only => "labeled-only",
                 .all => "all",
             } else "default",
-            .warnings => "configure",
-            .notices => "configure",
             .model_thinking => blk: {
                 var n: usize = 0;
                 for (cfg.?.models.items) |m| {
@@ -4414,6 +4363,7 @@ pub const TUI = struct {
             },
             .skill_commands => {
                 cfg.skill_commands = std.mem.eql(u8, next, "true");
+                self.skill_commands = cfg.skill_commands;
                 // Re-register (or drop) the /skill:name commands now.
                 self.refreshSlashExtras();
             },
@@ -4430,14 +4380,6 @@ pub const TUI = struct {
                 cfg.follow_up_mode_all = std.mem.eql(u8, next, "all");
                 self.session.follow_up_mode_all = cfg.follow_up_mode_all;
             },
-            .transport => cfg.transport = if (std.mem.eql(u8, next, "sse"))
-                .sse
-            else if (std.mem.eql(u8, next, "websocket"))
-                .websocket
-            else if (std.mem.eql(u8, next, "websocket-cached"))
-                .websocket_cached
-            else
-                .auto,
             .http_idle_timeout => {
                 // Live: the SSE watchdog reads stream_guard.idle_timeout_ms
                 // at the start of every request.
@@ -4548,10 +4490,9 @@ pub const TUI = struct {
                 .labeled_only
             else
                 .all,
-            .warnings, .notices, .model_thinking => {
-                // Submenus (pi ToggleSettingsSubmenu / SteppedSubmenu):
-                // opened by Enter in the key handler; Space on the row is
-                // a no-op.
+            .model_thinking => {
+                // Submenu (pi SteppedSubmenu): opened by Enter in the key
+                // handler; Space on the row is a no-op.
                 self.openSettingsSubmenu(def.kind);
                 return true;
             },
@@ -9176,6 +9117,7 @@ pub const TUI = struct {
         // vertical shift candidate from the change since the previous frame.
         self.frame_scroll_top = self.sv.scroll_top;
         const start = self.sv.scroll_top;
+        const out_pad: usize = if (self.cfg) |c| c.output_pad else 1;
         var idx = start;
         while (idx < self.doc_lines.items.len and frame.items.len < transcript_h) : (idx += 1) {
             // A Kitty image line is ONE model row but N visual rows and its
@@ -9188,7 +9130,7 @@ pub const TUI = struct {
                 frame.append(self.alloc, dup) catch self.alloc.free(dup);
                 continue;
             }
-            const truncated = truncateToWidth(self.alloc, line, self.width) catch return error.OutOfMemory;
+            const truncated = padMargin(self.alloc, line, self.width, out_pad) catch return error.OutOfMemory;
             frame.append(self.alloc, truncated) catch return error.OutOfMemory;
         }
         // The window may start INSIDE the live block (committed rows shorter
@@ -9200,8 +9142,13 @@ pub const TUI = struct {
         if (live_skip < live.len) {
             for (live[live_skip..]) |l| {
                 if (frame.items.len >= transcript_h) break;
-                const dup = self.alloc.dupe(u8, l) catch continue;
-                frame.append(self.alloc, dup) catch self.alloc.free(dup);
+                if (image.isImageLine(l)) {
+                    const dup = self.alloc.dupe(u8, l) catch continue;
+                    frame.append(self.alloc, dup) catch self.alloc.free(dup);
+                    continue;
+                }
+                const padded = padMargin(self.alloc, l, self.width, out_pad) catch continue;
+                frame.append(self.alloc, padded) catch self.alloc.free(padded);
             }
         }
         while (frame.items.len < transcript_h) {
@@ -9931,6 +9878,45 @@ pub const TUI = struct {
                 swept = true;
             }
         }
+        // Settings "Clear on shrink" (pi clearOnShrink): when the content
+        // SHRANK — a row that had text in the previous frame is now blank —
+        // the tail clear below would paint each blanked row one by one (the
+        // "may cause flicker" the setting warns about). With the setting ON,
+        // force a full repaint instead (one hard clear, no per-row flicker);
+        // with it OFF (default) the incremental per-row clear stands.
+        if (self.cfg != null and self.cfg.?.clear_on_shrink and first_changed != null) {
+            var shrink_row = first_changed.?;
+            var shrank = false;
+            while (shrink_row < n) : (shrink_row += 1) {
+                if (shrink_row < self.prev_lines.items.len and
+                    self.prev_lines.items[shrink_row].len > 0 and
+                    new_lines[shrink_row].len == 0)
+                {
+                    shrank = true;
+                    break;
+                }
+            }
+            if (shrank) {
+                // Hard-clear path (same as force_full_repaint): drop the diff
+                // base, wipe the screen, and let the next frame repaint.
+                for (self.prev_lines.items) |l| self.alloc.free(l);
+                self.prev_lines.clearRetainingCapacity();
+                self.prev_transcript_h = 0;
+                for (new_lines) |l| self.alloc.free(l);
+                frame.clearRetainingCapacity();
+                {
+                    var dab3: [32]u8 = undefined;
+                    const das3 = image.deleteAllPlacementsInto(&dab3);
+                    if (das3.len > 0) self.writeRaw(das3);
+                }
+                self.kitty_ids.clearRetainingCapacity();
+                _ = self.writeRaw("\x1b[2J");
+                self.force_full_repaint = true;
+                self.parkCursorHidden(&frame_out, cursor_row, cursor_col, cursor_hidden);
+                return;
+            }
+        }
+
         var shifted = false;
         var reveal_from: usize = 0;
         var reveal_to: usize = 0; // exclusive
@@ -15577,7 +15563,7 @@ pub const TUI = struct {
                         } else {
                             const def = SETTING_DEFS[idx];
                             switch (def.kind) {
-                                .warnings, .notices, .model_thinking => self.openSettingsSubmenu(def.kind),
+                                .model_thinking => self.openSettingsSubmenu(def.kind),
                                 else => {
                                     if (!self.settingsApplyNext(def)) {
                                         self.note("{s}: not implemented yet", .{def.label});
@@ -16003,6 +15989,40 @@ pub const TUI = struct {
                 self.redraw();
             }
         }
+
+        // Settings "Fullscreen exit output" (pi fullscreenExitOutput): what
+        // lands on the terminal when the TUI leaves the alt screen. Only
+        // fullscreen mode has something to leave — regular mode's content is
+        // already in the native scrollback. `transcript` (pi default) prints
+        // the session text so it survives in the scrollback; `resume-hint`
+        // prints just the resume command.
+        if (!self.regular) self.printExitOutput();
+    }
+
+    /// Print the exit output per the "Fullscreen exit output" setting.
+    fn printExitOutput(self: *TUI) void {
+        const mode = if (self.cfg) |c| c.fullscreen_exit_output else .transcript;
+        const stdout = std.Io.File.stdout();
+        switch (mode) {
+            .resume_hint => {
+                const hint = if (self.session.store) |st|
+                    std.fmt.allocPrint(self.alloc, "Resume this session: ycode --resume {s}\n", .{st.id}) catch null
+                else
+                    null;
+                defer if (hint) |h| self.alloc.free(h);
+                stdout.writeStreamingAll(self.io, hint orelse "Resume this session: ycode --resume\n") catch {};
+            },
+            .transcript => {
+                // Every scrollback block, ANSI-stripped, one block per line
+                // group (blocks are already line-joined strings).
+                for (self.scrollback.items) |block| {
+                    const plain = overlay.stripSequences(self.alloc, block) catch continue;
+                    defer self.alloc.free(plain);
+                    stdout.writeStreamingAll(self.io, plain) catch {};
+                    stdout.writeStreamingAll(self.io, "\n") catch {};
+                }
+            },
+        }
     }
 };
 
@@ -16019,6 +16039,59 @@ pub fn countLines(block: []const u8) usize {
 /// Truncate a (possibly ANSI) line to at most `width` visible columns. Returns
 /// an owned `[]u8`. If cut mid-line, appends a color reset. Columns are
 /// counted per character, so a wide (CJK) character takes two.
+/// Settings "Output padding" (pi outputPad): a left margin for transcript
+/// rows. Returns the line prefixed with `pad` spaces, truncated to `width`
+/// (escape sequences survive; the margin is plain spaces so it never tears
+/// an ANSI sequence). pad == 0 returns the line unchanged.
+fn padMargin(alloc: std.mem.Allocator, line: []const u8, width: usize, pad: usize) ![]u8 {
+    if (pad == 0) return truncateToWidth(alloc, line, width);
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendNTimes(alloc, ' ', pad);
+    // Truncate the body to width - pad so the margin + body fit the screen.
+    var col: usize = 0;
+    var i: usize = 0;
+    var cut = false;
+    while (i < line.len) {
+        if (line[i] == 0x1b) {
+            var k = i + 1;
+            if (k < line.len and line[k] == '[') {
+                k += 1;
+                while (k < line.len and !(line[k] >= 0x40 and line[k] <= 0x7E)) k += 1;
+                k = @min(k + 1, line.len);
+            } else if (k < line.len and (line[k] == ']' or line[k] == 'P' or line[k] == '_' or line[k] == '^')) {
+                k += 1;
+                while (k < line.len) : (k += 1) {
+                    if (line[k] == 0x07) {
+                        k += 1;
+                        break;
+                    }
+                    if (line[k] == 0x1b and k + 1 < line.len and line[k + 1] == '\\') {
+                        k += 2;
+                        break;
+                    }
+                }
+            } else if (k < line.len) {
+                k += 1;
+            }
+            out.appendSlice(alloc, line[i..k]) catch return error.OutOfMemory;
+            i = k;
+            continue;
+        }
+        const end = wmod.nextCharEnd(line, i);
+        const w = wmod.visualWidth(line[i..end]);
+        if (col + w > width - pad) {
+            cut = true;
+            break;
+        }
+        out.appendSlice(alloc, line[i..end]) catch return error.OutOfMemory;
+        col += w;
+        i = end;
+    }
+    if (cut) out.appendSlice(alloc, "\x1b[0m") catch return error.OutOfMemory;
+    return out.toOwnedSlice(alloc);
+}
+
 fn truncateToWidth(alloc: std.mem.Allocator, line: []const u8, width: usize) ![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(alloc);
@@ -16069,6 +16142,43 @@ fn truncateToWidth(alloc: std.mem.Allocator, line: []const u8, width: usize) ![]
         out.appendSlice(alloc, "\x1b[0m") catch return error.OutOfMemory;
     }
     return out.toOwnedSlice(alloc);
+}
+
+test "padMargin pad=0 behaves like truncateToWidth" {
+    const alloc = std.heap.page_allocator;
+    const r = padMargin(alloc, "hello", 80, 0) catch unreachable;
+    defer alloc.free(r);
+    try std.testing.expectEqualStrings("hello", r);
+}
+
+test "padMargin prefixes spaces and keeps width" {
+    const alloc = std.heap.page_allocator;
+    const r = padMargin(alloc, "hello", 80, 2) catch unreachable;
+    defer alloc.free(r);
+    try std.testing.expectEqualStrings("  hello", r);
+}
+
+test "padMargin truncates body to width - pad" {
+    const alloc = std.heap.page_allocator;
+    const r = padMargin(alloc, "abcdefghij", 6, 2) catch unreachable;
+    defer alloc.free(r);
+    // 2 spaces + 4 body columns = 6 wide; the 5th body char is cut.
+    try std.testing.expectEqualStrings("  abcd\x1b[0m", r);
+}
+
+test "padMargin preserves ANSI sequences" {
+    const alloc = std.heap.page_allocator;
+    const r = padMargin(alloc, "\x1b[1mbold\x1b[0m", 80, 1) catch unreachable;
+    defer alloc.free(r);
+    try std.testing.expectEqualStrings(" \x1b[1mbold\x1b[0m", r);
+}
+
+test "padMargin counts CJK as two columns" {
+    const alloc = std.heap.page_allocator;
+    const r = padMargin(alloc, "\xe4\xb8\xad\xe6\x96\x87", 6, 1) catch unreachable;
+    defer alloc.free(r);
+    // 1 space + 2 CJK chars (4 columns) = 5 wide; fits in 6.
+    try std.testing.expectEqualStrings(" \xe4\xb8\xad\xe6\x96\x87", r);
 }
 
 test "truncateToWidth short line unchanged" {

@@ -444,9 +444,6 @@ pub const Config = struct {
     fullscreen_copy_on_select: bool = true,
     /// "fullscreenExitOutput": "transcript" (pi default) | "resume-hint".
     fullscreen_exit_output: enum { transcript, resume_hint } = .transcript,
-    /// "transport": "sse" | "websocket" | "websocket-cached" | "auto"
-    /// (pi default "auto"). ycode only speaks SSE; stored for pi.
-    transport: enum { sse, websocket, websocket_cached, auto } = .auto,
     /// "cacheWarming": "off" | "streaming" | "idle" (pi default "idle").
     cache_warming: enum { off, streaming, idle } = .idle,
     /// "markdown.mermaid": "off" | "final" | "streaming" (pi default streaming).
@@ -459,13 +456,6 @@ pub const Config = struct {
     /// "images.blockImages" (pi default false): strip image blocks before
     /// they reach the provider (attachments + read results still render).
     block_images: bool = false,
-    /// "warnings.anthropicExtraUsage" (pi default true).
-    warn_anthropic_extra_usage: bool = true,
-    /// "notices.*" (pi default all false).
-    notice_cache_misses: bool = false,
-    notice_cache_warming: bool = false,
-    notice_compaction_costs: bool = false,
-    notice_reasoning_drops: bool = false,
 
     pub fn deinitCommandTools(self: *Config, alloc: std.mem.Allocator) void {
         command_tools.freeAll(alloc, self.command_tools);
@@ -839,12 +829,6 @@ pub const Config = struct {
             if (std.mem.eql(u8, m, "resume-hint")) self.fullscreen_exit_output = .resume_hint;
             if (std.mem.eql(u8, m, "transcript")) self.fullscreen_exit_output = .transcript;
         }
-        if (strIn(root, "transport")) |m| {
-            if (std.mem.eql(u8, m, "sse")) self.transport = .sse;
-            if (std.mem.eql(u8, m, "websocket")) self.transport = .websocket;
-            if (std.mem.eql(u8, m, "websocket-cached")) self.transport = .websocket_cached;
-            if (std.mem.eql(u8, m, "auto")) self.transport = .auto;
-        }
         if (strIn(root, "cacheWarming")) |m| {
             if (std.mem.eql(u8, m, "off")) self.cache_warming = .off;
             if (std.mem.eql(u8, m, "streaming")) self.cache_warming = .streaming;
@@ -869,29 +853,6 @@ pub const Config = struct {
                 }
                 if (iv.object.get("blockImages")) |v| {
                     if (v == .bool) self.block_images = v.bool;
-                }
-            }
-        }
-        if (root.get("warnings")) |wv| {
-            if (wv == .object) {
-                if (wv.object.get("anthropicExtraUsage")) |v| {
-                    if (v == .bool) self.warn_anthropic_extra_usage = v.bool;
-                }
-            }
-        }
-        if (root.get("notices")) |nv| {
-            if (nv == .object) {
-                if (nv.object.get("cacheMisses")) |v| {
-                    if (v == .bool) self.notice_cache_misses = v.bool;
-                }
-                if (nv.object.get("cacheWarming")) |v| {
-                    if (v == .bool) self.notice_cache_warming = v.bool;
-                }
-                if (nv.object.get("compactionCosts")) |v| {
-                    if (v == .bool) self.notice_compaction_costs = v.bool;
-                }
-                if (nv.object.get("reasoningDrops")) |v| {
-                    if (v == .bool) self.notice_reasoning_drops = v.bool;
                 }
             }
         }
@@ -1454,12 +1415,6 @@ pub const Config = struct {
         }
         if (!self.fullscreen_copy_on_select) try root.object.put(arena, "fullscreenCopyOnSelect", .{ .bool = false });
         if (self.fullscreen_exit_output == .resume_hint) try root.object.put(arena, "fullscreenExitOutput", .{ .string = "resume-hint" });
-        if (self.transport != .auto) try root.object.put(arena, "transport", .{ .string = switch (self.transport) {
-            .sse => "sse",
-            .websocket => "websocket",
-            .websocket_cached => "websocket-cached",
-            .auto => "auto",
-        } });
         if (self.cache_warming != .idle) try root.object.put(arena, "cacheWarming", .{ .string = switch (self.cache_warming) {
             .off => "off",
             .streaming => "streaming",
@@ -1489,19 +1444,6 @@ pub const Config = struct {
             if (!self.auto_resize_images) try imgs.put(arena, "autoResize", .{ .bool = false });
             if (self.block_images) try imgs.put(arena, "blockImages", .{ .bool = true });
             try root.object.put(arena, "images", .{ .object = imgs });
-        }
-        if (!self.warn_anthropic_extra_usage) {
-            var w = std.json.ObjectMap.empty;
-            try w.put(arena, "anthropicExtraUsage", .{ .bool = false });
-            try root.object.put(arena, "warnings", .{ .object = w });
-        }
-        if (self.notice_cache_misses or self.notice_cache_warming or self.notice_compaction_costs or self.notice_reasoning_drops) {
-            var n = std.json.ObjectMap.empty;
-            if (self.notice_cache_misses) try n.put(arena, "cacheMisses", .{ .bool = true });
-            if (self.notice_cache_warming) try n.put(arena, "cacheWarming", .{ .bool = true });
-            if (self.notice_compaction_costs) try n.put(arena, "compactionCosts", .{ .bool = true });
-            if (self.notice_reasoning_drops) try n.put(arena, "reasoningDrops", .{ .bool = true });
-            try root.object.put(arena, "notices", .{ .object = n });
         }
 
         const json_text = try std.json.Stringify.valueAlloc(arena, root, .{});
