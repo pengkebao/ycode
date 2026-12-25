@@ -84,7 +84,11 @@ test "GuiServer: static assets, health, 404, 405, favicon" {
     g_token = t;
     r0 = try fetch(io, "GET", "/", null, &buf);
     try std.testing.expectEqual(std.http.Status.ok, r0.status);
-    _ = redir;
+    // Regression: the SAME ?token= URL opened a second time while the cookie
+    // is already set (auth passes) must still route to "/" — not 404. Route
+    // matching used the raw target (query attached) and missed every route.
+    r0 = try fetch(io, "GET", redir, null, &buf);
+    try std.testing.expectEqual(std.http.Status.ok, r0.status);
 
     // health
     var r = try fetch(io, "GET", "/api/health", null, &buf);

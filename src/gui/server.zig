@@ -369,6 +369,14 @@ pub const GuiServer = struct {
     fn dispatch(self: *GuiServer, req: *std.http.Server.Request, stream: std.Io.net.Stream, writer: *std.Io.Writer) !bool {
         const target = req.head.target;
         const method = req.head.method;
+        // Route matching must use the PATH, not the raw target: a request
+        // like /?token=… carries the query on the target, and every route
+        // below compares the target exactly — with the query attached the
+        // comparison misses and the request falls through to 404. (Reproduced
+        // as "open the ?token= URL a second time while the cookie is already
+        // set": auth passes, then no route matches.) The 303 handoff only
+        // worked before because auth short-circuited it first.
+        const path = if (std.mem.indexOfScalar(u8, target, '?')) |q| target[0..q] else target;
 
         // Auth (spec §7): Host always; Origin in remote mode; token for
         // everything except /api/health and the PWA shell files; `?token=` on
@@ -378,9 +386,9 @@ pub const GuiServer = struct {
         // token-exempt — they contain no secrets (just an icon cache manifest
         // and a cache script), matching /api/health's public treatment.
         if (!self.opts.no_auth) {
-            const needs_auth = !std.mem.eql(u8, target, "/api/health") and
-                !std.mem.eql(u8, target, "/sw.js") and
-                !std.mem.eql(u8, target, "/manifest.webmanifest");
+            const needs_auth = !std.mem.eql(u8, path, "/api/health") and
+                !std.mem.eql(u8, path, "/sw.js") and
+                !std.mem.eql(u8, path, "/manifest.webmanifest");
             switch (auth.decide(self.auth_cfg, parseAuthRequest(req), needs_auth)) {
                 .allow => {},
                 .unauthorized => {
@@ -433,7 +441,7 @@ pub const GuiServer = struct {
             }
         }
 
-        if (std.mem.eql(u8, target, "/api/health")) {
+        if (std.mem.eql(u8, path, "/api/health")) {
             if (method != .GET and method != .HEAD) {
                 try req.respond("{\"error\":\"method_not_allowed\"}", .{ .status = .method_not_allowed, .extra_headers = &common_headers });
                 return true;
@@ -452,7 +460,7 @@ pub const GuiServer = struct {
             return true;
         }
 
-        if (std.mem.eql(u8, target, "/api/events")) {
+        if (std.mem.eql(u8, path, "/api/events")) {
             if (method != .GET) {
                 try req.respond("{\"error\":\"method_not_allowed\"}", .{ .status = .method_not_allowed, .extra_headers = &common_headers });
                 return true;
@@ -461,7 +469,7 @@ pub const GuiServer = struct {
             return false; // stream consumed
         }
 
-        if (std.mem.eql(u8, target, "/api/approve")) {
+        if (std.mem.eql(u8, path, "/api/approve")) {
             if (method != .POST) {
                 try req.respond("{\"error\":\"method_not_allowed\"}", .{ .status = .method_not_allowed, .extra_headers = &common_headers });
                 return true;
@@ -469,7 +477,7 @@ pub const GuiServer = struct {
             return self.serveApprove(req);
         }
 
-        if (std.mem.eql(u8, target, "/api/rpc")) {
+        if (std.mem.eql(u8, path, "/api/rpc")) {
             if (method != .POST) {
                 try req.respond("{\"error\":\"method_not_allowed\"}", .{ .status = .method_not_allowed, .extra_headers = &common_headers });
                 return true;
@@ -479,13 +487,13 @@ pub const GuiServer = struct {
 
         // Browsers request this on every navigation; answer 204 so the
         // console stays clean (no favicon shipped).
-        if (std.mem.eql(u8, target, "/favicon.ico")) {
+        if (std.mem.eql(u8, path, "/favicon.ico")) {
             try req.respond("", .{ .status = .no_content, .extra_headers = &common_headers });
             return true;
         }
 
         for (assets) |a| {
-            if (std.mem.eql(u8, target, a.path)) {
+            if (std.mem.eql(u8, path, a.path)) {
                 if (method != .GET and method != .HEAD) {
                     try req.respond("{\"error\":\"method_not_allowed\"}", .{ .status = .method_not_allowed, .extra_headers = &common_headers });
                     return true;
