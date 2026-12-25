@@ -4,11 +4,23 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
-## [Unreleased]
+## [0.5.9] - 2026-12-25
+
+两个 v0.5.8 回归修复（都是用户可感知的 TUI 体验问题）。
 
 ### 修复
 
+- **`/settings` 里光标移到某些行整个屏幕变空白、只剩光标**（v0.5.8 回归，`clearOnShrink` 开启时）：「Clear on shrink」的消费逻辑把**布局变化**误判成内容收缩——描述变长的设置项（Web search / Cache warming / Memory credentials 等）让列表区变高、transcript 区缩小、整个画面上移，底部行由有内容变空，被当成「收缩」；随后硬清屏并**丢掉本帧**等下一帧重画，但菜单光标移动是单帧事件，不按键就没有下一帧 → 屏幕只剩 `2J` 后的空白 + 光标，鼠标点一下（触发新帧）才恢复。小终端不触发是因为 transcript 区只有 1 行、无可收缩；只影响开了该开关的 profile（默认关）。修法：① 收缩判定排除 `transcript_h` 变化的帧（布局位移 ≠ 内容收缩）；② 硬清后**当帧**全量重画，绝不丢帧。PTY 实证（`clearOnShrink: true`、50×120、/settings ↓ 18 行）：修复前黑屏 7 次（第 2/6/8/12/14/16/19 行，屏幕 0/50 行），修复后 0 次。
+
 - **全屏退出时对话内容闪一下往上滚就没了**（v0.5.8 回归）：`fullscreen_exit_output` 的 transcript 打印位置错了——写在 `run()` 尾部，此时还在备用屏（alt-screen）里，`restoreTerminal` 紧接着发 `?1049l` 切回主屏，备用屏连同刚写的 transcript 一起丢弃；用户看到的就是备用屏被灌入纯文本、快速滚屏的那一瞬间。对齐 pi `TuiAltScreen.afterTerminalStop`（`preserveScreen=false`）：① 挪到 `?1049l` **之后**（落在主屏、进真正的 scrollback）；② 只输出**视口**（最后 `height` 行）而不是整个 scrollback，行内容经 `padMargin` 与帧渲染一致；③ **保留 ANSI 颜色**（旧代码 `stripSequences` 剥光）；④ 整块包在 `?2026h…?2026l` **同步输出**里原子呈现，行间 `?7l` 关自动换行防止超宽行折叠错位；⑤ `restoreTerminal` 在 watcher join 后持 `render_mutex` 刷一次 `doc_lines` 缓存，避免退出时读到过时文档。PTY 实证（`tools/tui_exit_output_pty.py`）：`?1049l` 在 transcript 前、同步块完整、15 行 ≤ 24 高、颜色保留、resume-hint 同样在 `?1049l` 后。
+
+### 变更
+
+- **帧渲染对齐 pi 的 alt-screen 画法**（防御性，随上面两个修复一起）：① `paintRow` 每行都用绝对 CUP 定位（`\x1b[行;1H`），不再用 `\r\n` 链推进行——`\r\n` 链只在该行真实占宽与模型计数完全一致时才正确，任何一列偏差都会让光标停在 autowrap-pending 态、下一个 `\r\n` 推两行；② 一帧里 ≥80% 的行变化且无原生滚动时先 `\x1b[2J` 再全量重画（pi 的 fullRedraw 路径），而不是逐行 EL 几十行。
+
+### 测试
+
+- 新增 `tools/tui_exit_output_pty.py`（退出输出时序：`?1049l` 在 transcript 前、同步块完整、行数 = 视口、颜色保留、resume-hint）；`clearOnShrink` 黑屏 PTY 复现（修复前 7 次黑 / 修复后 0 次）。test_ui 532/532、test_rpc 200/200。
 
 ## [0.5.8] - 2026-12-25
 

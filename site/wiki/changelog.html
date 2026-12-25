@@ -40,6 +40,21 @@
 <p class="lede">每个版本的变更摘要。完整提交历史见 <a href="https://github.com/pengkebao/ycode/commits/main">GitHub</a>；本页由仓库根的 CHANGELOG.md 自动生成。</p>
 <p>所有显著变更都会记录在本文件。格式基于 <a href="https://keepachangelog.com/zh-CN/1.1.0/">Keep a Changelog</a>，</p>
 <p>版本号遵循 <a href="https://semver.org/lang/zh-CN/">语义化版本</a>。</p>
+<h2 id="0.5.9">[0.5.9] - 2026-12-25</h2>
+<p>两个 v0.5.8 回归修复（都是用户可感知的 TUI 体验问题）。</p>
+<h3>修复</h3>
+<ul>
+<li><strong><code>/settings</code> 里光标移到某些行整个屏幕变空白、只剩光标</strong>（v0.5.8 回归，<code>clearOnShrink</code> 开启时）：「Clear on shrink」的消费逻辑把<strong>布局变化</strong>误判成内容收缩——描述变长的设置项（Web search / Cache warming / Memory credentials 等）让列表区变高、transcript 区缩小、整个画面上移，底部行由有内容变空，被当成「收缩」；随后硬清屏并<strong>丢掉本帧</strong>等下一帧重画，但菜单光标移动是单帧事件，不按键就没有下一帧 → 屏幕只剩 <code>2J</code> 后的空白 + 光标，鼠标点一下（触发新帧）才恢复。小终端不触发是因为 transcript 区只有 1 行、无可收缩；只影响开了该开关的 profile（默认关）。修法：① 收缩判定排除 <code>transcript_h</code> 变化的帧（布局位移 ≠ 内容收缩）；② 硬清后<strong>当帧</strong>全量重画，绝不丢帧。PTY 实证（<code>clearOnShrink: true</code>、50×120、/settings ↓ 18 行）：修复前黑屏 7 次（第 2/6/8/12/14/16/19 行，屏幕 0/50 行），修复后 0 次。</li>
+<li><strong>全屏退出时对话内容闪一下往上滚就没了</strong>（v0.5.8 回归）：<code>fullscreen_exit_output</code> 的 transcript 打印位置错了——写在 <code>run()</code> 尾部，此时还在备用屏（alt-screen）里，<code>restoreTerminal</code> 紧接着发 <code>?1049l</code> 切回主屏，备用屏连同刚写的 transcript 一起丢弃；用户看到的就是备用屏被灌入纯文本、快速滚屏的那一瞬间。对齐 pi <code>TuiAltScreen.afterTerminalStop</code>（<code>preserveScreen=false</code>）：① 挪到 <code>?1049l</code> <strong>之后</strong>（落在主屏、进真正的 scrollback）；② 只输出<strong>视口</strong>（最后 <code>height</code> 行）而不是整个 scrollback，行内容经 <code>padMargin</code> 与帧渲染一致；③ <strong>保留 ANSI 颜色</strong>（旧代码 <code>stripSequences</code> 剥光）；④ 整块包在 <code>?2026h…?2026l</code> <strong>同步输出</strong>里原子呈现，行间 <code>?7l</code> 关自动换行防止超宽行折叠错位；⑤ <code>restoreTerminal</code> 在 watcher join 后持 <code>render_mutex</code> 刷一次 <code>doc_lines</code> 缓存，避免退出时读到过时文档。PTY 实证（<code>tools/tui_exit_output_pty.py</code>）：<code>?1049l</code> 在 transcript 前、同步块完整、15 行 ≤ 24 高、颜色保留、resume-hint 同样在 <code>?1049l</code> 后。</li>
+</ul>
+<h3>变更</h3>
+<ul>
+<li><strong>帧渲染对齐 pi 的 alt-screen 画法</strong>（防御性，随上面两个修复一起）：① <code>paintRow</code> 每行都用绝对 CUP 定位（<code>\x1b[行;1H</code>），不再用 <code>\r\n</code> 链推进行——<code>\r\n</code> 链只在该行真实占宽与模型计数完全一致时才正确，任何一列偏差都会让光标停在 autowrap-pending 态、下一个 <code>\r\n</code> 推两行；② 一帧里 ≥80% 的行变化且无原生滚动时先 <code>\x1b[2J</code> 再全量重画（pi 的 fullRedraw 路径），而不是逐行 EL 几十行。</li>
+</ul>
+<h3>测试</h3>
+<ul>
+<li>新增 <code>tools/tui_exit_output_pty.py</code>（退出输出时序：<code>?1049l</code> 在 transcript 前、同步块完整、行数 = 视口、颜色保留、resume-hint）；<code>clearOnShrink</code> 黑屏 PTY 复现（修复前 7 次黑 / 修复后 0 次）。test_ui 532/532、test_rpc 200/200。</li>
+</ul>
 <h2 id="0.5.8">[0.5.8] - 2026-12-25</h2>
 <h3>新增</h3>
 <ul>

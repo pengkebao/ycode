@@ -9948,6 +9948,21 @@ pub const TUI = struct {
     /// Paint one row: move to it, clear it, write it. `pending_newline` lets
     /// consecutive rows chain with `\r\n` instead of a full absolute move
     /// (pi chains relative moves the same way).
+    /// Paint one screen row. ALWAYS positions with an absolute CUP — never
+    /// chains rows with `\r\n`. `pending_newline` is accepted for the
+    /// callers' bookkeeping but ignored: a `\r\n` chain is only correct while
+    /// every painted row occupies exactly the width the model thinks it does.
+    /// One row whose real cell width is a column wider than the model's count
+    /// (ambiguous-width / CJK / box-drawing glyphs, a terminal that measures
+    /// differently) leaves the cursor in the autowrap-pending state, and the
+    /// next `\r\n` then advances TWO rows — every following row lands one row
+    /// low, the frame overruns the bottom, the terminal scrolls, and the
+    /// screen is left blank with just the cursor (reproduced on large
+    /// terminals where the transcript region is tall and the frame chains
+    /// 40+ rows; a mouse click repaints and it comes back). pi's alt-screen
+    /// painter positions every row (`\x1b[row;1H\x1b[2K`) for exactly this
+    /// reason; the per-row CUP costs a few bytes and makes the chain hazard
+    /// impossible.
     fn paintRow(
         self: *TUI,
         out: *std.ArrayListUnmanaged(u8),
@@ -9955,13 +9970,10 @@ pub const TUI = struct {
         line: []const u8,
         pending_newline: bool,
     ) void {
-        if (pending_newline) {
-            out.appendSlice(self.alloc, "\r\n") catch return;
-        } else {
-            var mv: [16]u8 = undefined;
-            const ml = ansi.moveTo(&mv, @intCast(row + 1), 1);
-            out.appendSlice(self.alloc, mv[0..ml]) catch return;
-        }
+        _ = pending_newline;
+        var mv: [16]u8 = undefined;
+        const ml = ansi.moveTo(&mv, @intCast(row + 1), 1);
+        out.appendSlice(self.alloc, mv[0..ml]) catch return;
         out.appendSlice(self.alloc, ansi.CLEAR_EOL) catch return;
         // Belt-and-braces: a painted row starts from a clean SGR state. A
         // content row that ends with an open style (or an OSC 8 link) would
@@ -10088,13 +10100,28 @@ pub const TUI = struct {
                 swept = true;
             }
         }
+        // Set when the frame cleared the whole screen (\x1b[2J / d=a sweep)
+        // before painting: every row must then be repainted, not just the
+        // ones the text diff reports as changed.
+        var full_clear = false;
         // Settings "Clear on shrink" (pi clearOnShrink): when the content
         // SHRANK — a row that had text in the previous frame is now blank —
         // the tail clear below would paint each blanked row one by one (the
         // "may cause flicker" the setting warns about). With the setting ON,
-        // force a full repaint instead (one hard clear, no per-row flicker);
-        // with it OFF (default) the incremental per-row clear stands.
-        if (self.cfg != null and self.cfg.?.clear_on_shrink and first_changed != null) {
+        // clear the screen and repaint every row in the same frame; with it
+        // OFF (default) the incremental per-row clear stands.
+        //
+        // NOT a shrink: a layout change (the transcript region grew or shrank
+        // because a menu/description changed height) moves the rows, and rows
+        // that used to hold text legitimately become blank. Treating that as
+        // a shrink — and worse, dropping the frame after the clear on the
+        // assumption that another one follows — blanked the whole screen on
+        // every /settings cursor step that changed the description height
+        // (nothing repaints until the next key or mouse click). Only a frame
+        // whose transcript height is unchanged qualifies.
+        if (self.cfg != null and self.cfg.?.clear_on_shrink and first_changed != null and
+            th == self.prev_transcript_h)
+        {
             var shrink_row = first_changed.?;
             var shrank = false;
             while (shrink_row < n) : (shrink_row += 1) {
@@ -10107,23 +10134,21 @@ pub const TUI = struct {
                 }
             }
             if (shrank) {
-                // Hard-clear path (same as force_full_repaint): drop the diff
-                // base, wipe the screen, and let the next frame repaint.
+                // One hard clear, then THIS frame paints every row (the
+                // per-row loop below, with full_clear forcing unchanged rows
+                // too). Never drop the frame: a single-event frame (a menu
+                // cursor step) has no successor to repaint for it.
                 for (self.prev_lines.items) |l| self.alloc.free(l);
                 self.prev_lines.clearRetainingCapacity();
-                self.prev_transcript_h = 0;
-                for (new_lines) |l| self.alloc.free(l);
-                frame.clearRetainingCapacity();
-                {
+                if (self.kitty_ids.items.len > 0) {
                     var dab3: [32]u8 = undefined;
                     const das3 = image.deleteAllPlacementsInto(&dab3);
-                    if (das3.len > 0) self.writeRaw(das3);
+                    if (das3.len > 0) frame_out.appendSlice(self.alloc, das3) catch return;
+                    swept = true;
+                } else {
+                    frame_out.appendSlice(self.alloc, "\x1b[2J") catch return;
                 }
-                self.kitty_ids.clearRetainingCapacity();
-                _ = self.writeRaw("\x1b[2J");
-                self.force_full_repaint = true;
-                self.parkCursorHidden(&frame_out, cursor_row, cursor_col, cursor_hidden);
-                return;
+                full_clear = true;
             }
         }
 
@@ -10221,6 +10246,35 @@ pub const TUI = struct {
             }
         }
 
+        // Near-full repaint (>= 80% of the screen changed and nothing
+        // scrolled): clear the screen first, like pi's fullRedraw path
+        // (`\x1b[2J`, then every row by absolute position). Layout-driven
+        // repaints land here — the /settings description growing shrinks
+        // the transcript region and every row of the frame moves. Kitty
+        // placements: a 2J frees image data, so the sweep uses d=a (data
+        // survives) when any are uploaded.
+        if (!shifted and first_changed != null and self.height > 0) {
+            var changed: usize = 0;
+            var cr: usize = 0;
+            while (cr < paint_limit) : (cr += 1) {
+                const old_line = if (cr < self.prev_lines.items.len) self.prev_lines.items[cr] else "";
+                if (!std.mem.eql(u8, old_line, new_lines[cr])) changed += 1;
+            }
+            if (changed * 10 >= self.height * 8) {
+                if (self.kitty_ids.items.len > 0) {
+                    var dab: [32]u8 = undefined;
+                    const das = image.deleteAllPlacementsInto(&dab);
+                    if (das.len > 0) frame_out.appendSlice(self.alloc, das) catch return;
+                    swept = true;
+                } else {
+                    frame_out.appendSlice(self.alloc, "\x1b[2J") catch return;
+                }
+                // The clear wiped EVERY row, including the ones the diff
+                // would skip as unchanged: repaint all of them.
+                full_clear = true;
+            }
+        }
+
         var last_painted: ?usize = null;
         row = 0;
         while (row < paint_limit) : (row += 1) {
@@ -10242,7 +10296,9 @@ pub const TUI = struct {
             // below the transcript is on-screen garbage now and must be
             // repainted (the text diff sees "unchanged" and would skip it,
             // leaving the chrome stranded mid-screen or off-screen).
-            const need = if (shifted and row < th)
+            const need = if (full_clear)
+                true
+            else if (shifted and row < th)
                 (in_reveal or is_outlier)
             else if (shifted)
                 true
