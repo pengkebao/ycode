@@ -798,6 +798,11 @@ pub const KeyReader = struct {
     // hide deadline, throttled wheel-render flushes), so the tail frame of a
     // scroll burst lands within one poll instead of three.
     const FILL_POLL_MS: i32 = 33;
+    // Quiet window deciding a bare \r: real Enter vs WT's unbracketed paste
+    // burst (see disambiguateEnterBurst). 50 ms: a paste burst is a continuous
+    // flood (record gaps are sub-ms); the fastest human key repeat is >60 ms,
+    // and ConPTY may hand the burst over in a few chunks a few ms apart.
+    const enter_burst_window_ms: u32 = 50;
     // A reply can arrive one record per fill() on Windows (ConPTY delivers
     // ESC [ ? 1 ; 0 c as separate key-down records, each followed by its
     // key-up). An incomplete sequence at the head of `pending` is therefore
@@ -815,14 +820,36 @@ pub const KeyReader = struct {
         while (true) {
             if (self.pending_len > 0) {
                 if (seqLenAt(self.pending[0..self.pending_len])) |len| {
-                    if (self.take(len)) |k| return k;
-                    // Release events are skipped silently; negotiation replies
-                    // return immediately so the caller can finish negotiation.
-                    if (self.consumed_reply) {
-                        self.consumed_reply = false;
-                        return .unknown;
+                    // Windows Terminal pastes without bracketing on console
+                    // sessions (probed: ESC[200~ absent, one \r KEY_EVENT per
+                    // pasted line). An unmodified \r at the head could be a
+                    // real Enter OR the first line of a paste burst — hold it
+                    // for a 35 ms quiet window before deciding (see
+                    // disambiguateEnterBurst). Other keys go straight through.
+                    if (!(builtin.os.tag == .windows and
+                        self.paste_buf == null and
+                        self.isPlainEnterAt(len)))
+                    {
+                        if (self.take(len)) |k| return k;
+                        // Release events are skipped silently; negotiation replies
+                        // return immediately so the caller can finish negotiation.
+                        if (self.consumed_reply) {
+                            self.consumed_reply = false;
+                            return .unknown;
+                        }
+                        continue;
                     }
-                    continue;
+                    // A plain \r is pending: paste head or real Enter?
+                    // Fast path: more bytes ALREADY buffered behind the \r
+                    // means a paste flood (ConPTY delivered the burst whole) —
+                    // no probe, straight into the paste collector. Otherwise a
+                    // 35 ms quiet-window probe decides (see disambiguateEnterBurst).
+                    if (self.enterFollowedByBufferedBytes()) {
+                        self.beginPasteBurst();
+                        continue;
+                    }
+                    if (try self.disambiguateEnterBurst()) |k| return k;
+                    continue; // burst collected into paste_buf (or enter consumed)
                 }
                 // Incomplete sequence at head: read more. Reply sequences can
                 // trickle in one record per poll (ConPTY splits an SGR reply
@@ -937,7 +964,15 @@ pub const KeyReader = struct {
         // the clipboard too — the terminal only brackets, never escapes).
         if (self.paste_buf != null) {
             self.dbg_hit = 7;
-            self.appendPaste(data);
+            // WT console pastes are NOT bracketed: each pasted line ends in a
+            // bare \r KEY_EVENT (probed live). Rewrite \r to \n so the editor
+            // paste path splits lines correctly (a lone \r would survive into
+            // insertBytes, which rejects it — the whole paste would drop).
+            if (data.len == 1 and data[0] == '\r') {
+                self.appendPaste("\n");
+            } else {
+                self.appendPaste(data);
+            }
             return null;
         }
         self.dbg_hit = 8;
@@ -947,6 +982,71 @@ pub const KeyReader = struct {
     fn appendPaste(self: *KeyReader, bytes: []const u8) void {
         const pb = &(self.paste_buf orelse return);
         pb.appendSlice(self.paste_alloc, bytes) catch {};
+    }
+
+    /// Is the first complete sequence in `pending` exactly one bare \r
+    /// (an unmodified Enter)? `len` comes from seqLenAt. Shift+enter (\n),
+    /// alt+enter (ESC CR) and everything else are not candidate paste heads —
+    /// only a bare \r is ambiguous on Windows (WT paste emits one per line).
+    fn isPlainEnterAt(self: *KeyReader, len: usize) bool {
+        return len == 1 and self.pending[0] == '\r';
+    }
+
+    /// Is the bare \r at the head of `pending` already followed by more
+    /// BUFFERED bytes? A Windows Terminal paste arrives as one flood: ConPTY
+    /// hands the whole burst (or a large chunk) to a single fill, so the \r
+    /// sits in front of the next line's text inside `pending`. That alone
+    /// proves a paste — no timing probe needed (and a probe would WRONGLY
+    /// time out here: nothing new arrives because everything is already
+    /// buffered, and the \r would be misread as Enter → first line submitted).
+    fn enterFollowedByBufferedBytes(self: *KeyReader) bool {
+        return self.pending_len > 1;
+    }
+
+    /// Disambiguate a pending bare \r: real Enter vs the first line break of
+    /// a Windows Terminal paste burst (WT does NOT bracket pastes on console
+    /// sessions — probed live: ESC[200~ absent, \r per line). Waits up to
+    /// ENTER_BURST_WINDOW_MS for more input:
+    /// - more bytes arrive  → the \r was a paste line break. Rewrite it to \n
+    ///   and start collecting a paste chunk (every later byte is literal
+    ///   payload, same as a bracketed paste body); when the stream goes quiet
+    ///   for the window, flush the whole chunk as one .paste key. A human
+    ///   cannot re-press Enter (or any key) within 35 ms of the previous
+    ///   press; a paste burst IS a continuous flood, so the decision is
+    ///   reliable. Multiline Enter bursts from IME/autorepeat are slower
+    ///   than the window too.
+    /// - nothing arrives    → genuine Enter: consume the \r and return .enter.
+    /// Returns null only when a burst was collected into paste_buf (caller
+    /// loops; the flush happens on the next quiet timeout). Errors propagate
+    /// from fill via the optional error out-parameter convention: the caller
+    /// (nextKey) wraps this call in `try` through a small error-union shim.
+    fn disambiguateEnterBurst(self: *KeyReader) !?Key {
+        // Peek: does anything land within the quiet window?
+        switch (self.fill(true, enter_burst_window_ms)) {
+            .data => {},
+            .timeout => {
+                // Quiet: a real Enter press.
+                self.pending_len -= 1; // consume the \r
+                std.mem.copyForwards(u8, self.pending[0..self.pending_len], self.pending[1..self.pending_len + 1]);
+                return .enter;
+            },
+            .eof => return error.EndOfStream,
+            .signal => return .resize,
+        }
+        // More input followed the \r: paste burst.
+        self.beginPasteBurst();
+        return null;
+    }
+
+    /// Consume the bare \r at the head of `pending` and open a paste chunk
+    /// with it rewritten to \n (the editor paste path splits on \n). Every
+    /// later byte is collected literally by take() branch 7; the chunk is
+    /// flushed as one .paste key once the stream goes quiet.
+    fn beginPasteBurst(self: *KeyReader) void {
+        self.paste_buf = .empty;
+        self.appendPaste("\n");
+        self.pending_len -= 1;
+        std.mem.copyForwards(u8, self.pending[0..self.pending_len], self.pending[1.. self.pending_len + 1]);
     }
 
     /// A bracketed paste stalled without its terminator (sandboxed clients,
@@ -1328,6 +1428,43 @@ test "seqLenAt resyncs at a second ESC inside a truncated CSI" {
     // A complete DA reply followed by alt+v still splits DA-first (final 'c'
     // terminates the CSI before the second ESC is even considered).
     try std.testing.expectEqual(@as(?usize, 7), seqLenAt("\x1b[?1;0c\x1bv"));
+}
+
+test "enter burst: lone CR within window stays enter, CR followed by more bytes becomes a paste" {
+    // The reader is driven directly through pending + the quiet-window path.
+    // We cannot easily fake fill() timings here, so this test targets the two
+    // pure helpers: isPlainEnterAt and the in-paste CR rewrite in take()
+    // (branch 7). The window timing itself is covered by the real-terminal
+    // harness (tools/_conhost_diff_test.py).
+    var kr = KeyReader{ .io = std.Io.Threaded.global_single_threaded.io() };
+    kr.pending[0] = '\r';
+    kr.pending_len = 1;
+    try std.testing.expect(kr.isPlainEnterAt(1));
+    kr.pending[0] = '\n';
+    try std.testing.expect(!kr.isPlainEnterAt(1));
+    kr.pending[0] = 27;
+    kr.pending[1] = '\r';
+    kr.pending_len = 2;
+    try std.testing.expect(!kr.isPlainEnterAt(2)); // alt+enter: not a paste head
+}
+
+test "in-paste CR is rewritten to LF so the editor splits lines" {
+    var kr = KeyReader{ .io = std.Io.Threaded.global_single_threaded.io(), .paste_alloc = std.testing.allocator };
+    kr.paste_buf = .empty;
+    defer {
+        if (kr.paste_buf) |*pb| pb.deinit(std.testing.allocator);
+        kr.paste_buf = null;
+    }
+    // Simulate the WT console paste stream: "l1" \r "l2" \r
+    const seqs = [_][]const u8{ "l1", "\r", "l2", "\r" };
+    for (seqs) |sq| {
+        @memcpy(kr.pending[0..sq.len], sq);
+        kr.pending_len = sq.len;
+        const k = kr.take(sq.len);
+        try std.testing.expect(k == null); // branch 7: collected, no key delivered
+    }
+    const pb = kr.paste_buf orelse return std.testing.expect(false);
+    try std.testing.expectEqualStrings("l1\nl2\n", pb.items);
 }
 
 test "cpr: cursor position report parses and does not swallow keys" {

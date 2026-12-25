@@ -6123,6 +6123,29 @@ pub const TUI = struct {
     /// Minimum spacing between watcher-initiated frames (see watchMain).
     const watch_redraw_min_ms: i64 = 50;
 
+    /// Windows Terminal console pastes are NOT bracketed (probed live:
+    /// ESC[200~ absent; one bare \r KEY_EVENT per pasted line). Once a \r is
+    /// known to be a paste line break (bytes follow it), drain the already
+    /// buffered tail (`buffered`, consumed via `pos`) plus everything that
+    /// keeps arriving on the console (\r rewritten to \n) into one editor
+    /// paste — instead of steering/submitting line by line.
+    fn collectPasteBurst(self: *TUI, buffered: []const u8, pos: *usize) void {
+        var chunk: std.ArrayListUnmanaged(u8) = .empty;
+        defer chunk.deinit(self.alloc);
+        chunk.appendSlice(self.alloc, "\n") catch return; // the leading \r
+        for (buffered) |c| chunk.append(self.alloc, if (c == '\r') '\n' else c) catch break;
+        pos.* += buffered.len;
+        var tail: [4096]u8 = undefined;
+        while (chunk.items.len <= 64 * 1024) {
+            const tn = keys_windows.timedRead(tail[0..], 50);
+            if (tn == 0) break;
+            for (tail[0..tn]) |c| chunk.append(self.alloc, if (c == '\r') '\n' else c) catch break;
+        }
+        self.render_mutex.lockUncancelable(self.io);
+        self.editor.pasteText(chunk.items) catch {};
+        self.render_mutex.unlock(self.io);
+    }
+
     /// Input bytes are reassembled into complete escape sequences before
     /// dispatch — a mouse press split across reads must never be mistaken
     /// for a lone ESC (which aborts the turn).
@@ -6285,6 +6308,31 @@ pub const TUI = struct {
                     self.render_mutex.unlock(self.io);
                     acted = true;
                     continue;
+                }
+                // Windows Terminal console pastes are NOT bracketed (probed:
+                // ESC[200~ absent; one bare \r KEY_EVENT per pasted line). A
+                // bare \r here could be a steering Enter OR a paste line —
+                // same 35 ms quiet-window probe as KeyReader.nextKey: if more
+                // bytes follow, collect the whole burst (\r → \n) as one
+                // paste; a quiet \r is a genuine Enter (steer/submit).
+                if (seq.len == 1 and seq[0] == '\r') {
+                    // Fast path: bytes ALREADY buffered behind this \r (the
+                    // burst landed in one watchRead) prove a paste — no probe.
+                    // Otherwise probe the console for 50 ms: the rest of the
+                    // burst may still be in flight. Quiet → a real Enter.
+                    if (pos < pend_len) {
+                        self.collectPasteBurst(pend[pos..pend_len], &pos);
+                        acted = true;
+                        continue;
+                    }
+                    var probe: [1]u8 = undefined;
+                    if (keys_windows.timedRead(probe[0..], 50) > 0) {
+                        self.collectPasteBurst(probe[0..1], &pos);
+                        acted = true;
+                        continue;
+                    }
+                    // Quiet: a real Enter. Fall through to the normal key
+                    // handling below (steering/compaction/submit paths).
                 }
                 // Ctrl+V (pi app.clipboard.pasteImage): clipboard image →
                 // temp-file path at the cursor, or text fallback. Spawned on
