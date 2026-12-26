@@ -862,7 +862,12 @@ let composing = false;
 let paletteIdx = 0;
 
 input.addEventListener('compositionstart', () => { composing = true; });
-input.addEventListener('compositionend', () => { composing = false; });
+input.addEventListener('compositionend', () => {
+  composing = false;
+  // Mid-IME autosize skipped the height update (composing guard) — now
+  // that the text is committed, size the box for it.
+  autosize();
+});
 input.addEventListener('input', () => {
   autosize();
   // `@` at the start of the line → file-mention palette (issue #16).
@@ -922,9 +927,50 @@ queueFuBtn.addEventListener('click', () => {
   send(v, 'follow_up');
 });
 
+// Text-measurement canvas (autosize's line-count fallback). Created lazily,
+// kept module-level so per-keystroke autosize doesn't re-allocate.
+let _measureCanvas = null;
 function autosize() {
+  // IME composing: the browser does NOT count the in-flight (uncommitted)
+  // line in scrollHeight, so a mid-IME autosize SHRINKS the box and the
+  // next keystroke's committed text lands in a too-short textarea — the
+  // classic mobile "只露出一行 + 内部滚动条" (user report: text wrapped
+  // but only one line visible, scroll up to see the second). Don't touch
+  // the height while composing; the compositionend handler re-runs autosize.
+  if (composing) return;
   input.style.height = 'auto';
-  input.style.height = Math.min(input.scrollHeight, window.innerHeight * 0.4) + 'px';
+  let h = input.scrollHeight;
+  // scrollHeight alone under-measures on mobile (webfont fallback line box,
+  // IME uncommitted text, browser-specific scrollHeight rounding): the box
+  // ends up 1-2 lines short and the content scrolls INSIDE it instead of
+  // growing the box. Ground truth = wrap the text ourselves: measure every
+  // character's real width and count rendered lines, then take the LARGER
+  // of the two measurements.
+  const cs = getComputedStyle(input);
+  const lineH = parseFloat(cs.lineHeight) || 20.25;
+  const padY = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom);
+  const w = input.clientWidth;
+  if (w > 0 && input.value) {
+    if (!_measureCanvas) _measureCanvas = document.createElement('canvas');
+    const ctx = _measureCanvas.getContext('2d');
+    ctx.font = `${cs.fontSize} ${cs.fontFamily}`;
+    let lines = 0;
+    for (const l of input.value.split('\n')) {
+      if (!l) { lines++; continue; }
+      let cur = 0,
+        count = 1;
+      for (const ch of l) {
+        const cw = ctx.measureText(ch).width;
+        if (cur + cw > w && cur > 0) {
+          count++;
+          cur = cw;
+        } else cur += cw;
+      }
+      lines += count;
+    }
+    h = Math.max(h, lines * lineH + padY);
+  }
+  input.style.height = Math.min(h, window.innerHeight * 0.45) + 'px';
 }
 
 // ---- @file mention palette (issue #16) ------------------------------------
