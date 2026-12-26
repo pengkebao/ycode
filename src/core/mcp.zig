@@ -395,6 +395,228 @@ pub const Server = struct {
     }
 };
 
+/// Per-call options for the stdio request loop.
+const RequestOpts = struct {
+    /// Deadline in absolute ms (monotonic); 0 = no deadline. A hung server
+    /// that never answers (playwright-mcp wedged on a stale tab) would park
+    /// the tool worker here forever — the deadline kills the child (EOF
+    /// unblocks the read) and reports error.Timeout. mcp.json `timeout`.
+    deadline_ms: i64 = 0,
+    /// Esc/interrupt check (Session.abortCheckCtx pattern); polled each
+    /// 10ms while waiting for the response. Killing the child on abort is
+    /// safe: a wedged server is a dead server anyway (next call reconnects).
+    abort_check: ?*const fn (?*anyopaque) bool = null,
+    abort_ctx: ?*anyopaque = null,
+};
+
+pub fn requestOpts(self: *Server, method: []const u8, params_json: []const u8, opts: RequestOpts) ![]u8 {
+    const stdin = self.stdin orelse return error.Disconnected;
+    const stdout = self.stdout orelse return error.Disconnected;
+
+    const id = self.next_id;
+    self.next_id += 1;
+    const req = std.fmt.allocPrint(self.alloc,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}",
+        .{ id, method, params_json }) catch return error.OutOfMemory;
+    defer self.alloc.free(req);
+
+    File.writeStreamingAll(stdin, self.io, req) catch return error.WriteFailed;
+    File.writeStreamingAll(stdin, self.io, "\n") catch return error.WriteFailed;
+
+    // Read lines until we get a response whose id matches. A plain blocking
+    // readLine parked the worker forever when the server stopped answering
+    // (the 6-minute browser_evaluate wedge); the deadline/abort poll makes
+    // the wait bounded like shell.zig's tool loop.
+    var deadline_ns: ?i96 = null;
+    var watchdog: ?std.Thread = null;
+    var watchdog_stop: ?*std.atomic.Value(bool) = null;
+    if (opts.deadline_ms > 0) {
+        const now = std.Io.Timestamp.now(self.io, .awake).nanoseconds;
+        deadline_ns = now + opts.deadline_ms * 1_000_000;
+        // readStreaming blocks in read(2) — a deadline that passes while the
+        // read is parked does NOT wake it (the 6-minute wedge). A watchdog
+        // thread kills the child once the deadline passes, so the blocked
+        // read sees EOF and returns; the stop flag keeps it from firing
+        // after a normal response arrives.
+        const stop = self.alloc.create(std.atomic.Value(bool)) catch null;
+        if (stop) |s| {
+            s.store(false, .release);
+            watchdog_stop = s;
+            watchdog = std.Thread.spawn(.{}, requestWatchdog, .{ self, s, deadline_ns.? }) catch null;
+        }
+    }
+    defer {
+        if (watchdog_stop) |s| {
+            s.store(true, .release);
+            if (watchdog) |t| t.join();
+            self.alloc.destroy(s);
+        }
+    }
+    while (true) {
+        const line = readLinePoll(self, stdout, deadline_ns, opts) orelse {
+            // Deadline / abort / EOF: a wedged child must die so its pipes
+            // close (the blocked read returns EOF and we report the reason).
+            if (deadline_ns) |dl| {
+                const now = std.Io.Timestamp.now(self.io, .awake).nanoseconds;
+                if (now >= dl) {
+                    teardownProcess(self);
+                    return error.Timeout;
+                }
+            }
+            if (opts.abort_check) |f| {
+                if (f(opts.abort_ctx)) {
+                    teardownProcess(self);
+                    return error.Aborted;
+                }
+            }
+            return error.Eof;
+        };
+        defer self.alloc.free(line);
+        if (line.len == 0) continue;
+        var p = std.json.parseFromSlice(std.json.Value, self.alloc, line, .{}) catch continue;
+        defer p.deinit();
+        const obj = switch (p.value) {
+            .object => |o| o,
+            else => continue,
+        };
+        const resp_id = switch (obj.get("id") orelse continue) {
+            .integer => |n| n,
+            .float => |n| @as(i64, @intFromFloat(n)),
+            else => continue,
+        };
+        if (@as(i64, @intCast(id)) != resp_id) continue;
+        if (obj.get("error")) |errv| {
+            const msg = extractString(errv, "message") orelse "unknown MCP error";
+            self.setLastError(self.alloc.dupe(u8, msg) catch "unknown MCP error");
+            return error.McpError;
+        }
+        const result = obj.get("result") orelse return error.NoResult;
+        return std.json.Stringify.valueAlloc(self.alloc, result, .{});
+    }
+}
+
+/// readLine with a bounded wait: poll abort/deadline every 10ms while the
+/// pipe has no data, so Esc/interrupt and the request deadline can fire
+/// even when the server goes silent (a blocking readLine cannot be
+/// interrupted — it parks in read(2) until a byte or EOF arrives).
+fn readLinePoll(self: *Server, stdout: File, deadline_ns: ?i96, opts: RequestOpts) ?[]const u8 {
+    while (true) {
+        const cur = self.line_buf orelse &[_]u8{};
+        if (std.mem.indexOfScalar(u8, cur, '\n')) |idx| {
+            const line_owned = self.alloc.dupe(u8, cur[0..idx]) catch return null;
+            if (self.line_buf) |b| self.alloc.free(b);
+            const tail_len = cur.len - idx - 1;
+            self.line_buf = self.alloc.alloc(u8, tail_len) catch {
+                self.alloc.free(line_owned);
+                return null;
+            };
+            @memcpy(self.line_buf.?, cur[idx + 1 ..]);
+            return line_owned;
+        }
+        // Poll conditions FIRST, then a bounded read: readStreaming blocks
+        // until a byte or EOF, so checking after it would never run when the
+        // server goes silent (the 6-minute wedge). Sleep 10ms, re-check
+        // deadline/abort, then read — the loop re-polls until data arrives,
+        // the deadline passes, or the child dies (EOF).
+        var chunk: [8192]u8 = undefined;
+        if (deadline_ns) |dl| {
+            const now = std.Io.Timestamp.now(self.io, .awake).nanoseconds;
+            if (now >= dl) return null;
+        }
+        if (opts.abort_check) |f| {
+            if (f(opts.abort_ctx)) return null;
+        }
+        std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(10), .real) catch return null;
+        const n = stdout.readStreaming(self.io, &.{ &chunk }) catch return null;
+        if (n == 0) {
+            if (cur.len > 0) {
+                const line_owned = self.alloc.dupe(u8, cur) catch return null;
+                if (self.line_buf) |b| self.alloc.free(b);
+                self.line_buf = null;
+                return line_owned;
+            }
+            return null;
+        }
+        const newbuf = self.alloc.alloc(u8, cur.len + n) catch return null;
+        @memcpy(newbuf[0..cur.len], cur);
+        @memcpy(newbuf[cur.len ..], chunk[0..n]);
+        if (self.line_buf) |b| self.alloc.free(b);
+        self.line_buf = newbuf;
+    }
+}
+
+/// Deadline watchdog for one request: once `deadline_ns` passes, kill the
+/// child so the blocked read(2) sees EOF and unblocks. `stop` lets the
+/// caller cancel it the moment a response arrives (a normal response is
+/// fast; the watchdog only matters when the server goes silent).
+fn requestWatchdog(self: *Server, stop: *std.atomic.Value(bool), deadline_ns: i96) void {
+    while (!stop.load(.acquire)) {
+        std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(10), .real) catch return;
+        if (std.Io.Timestamp.now(self.io, .awake).nanoseconds >= deadline_ns) {
+            // Send SIGTERM to the child WITHOUT reaping: the pipes close so
+            // the blocked read returns EOF, and the main thread's
+            // teardownProcess does the kill+wait (a zombie tolerates kill,
+            // and wait4 then reaps it — no double-reap panic).
+            if (self.child) |*c| {
+                if (c.id) |pid| {
+                    std.posix.kill(@intCast(pid), .TERM) catch {};
+                }
+            }
+            return;
+        }
+    }
+}
+
+/// Send a JSON-RPC notification (no id, no response expected).
+fn notify(self: *Server, method: []const u8, params_json: []const u8) !void {
+    if (self.kind == .http) return httpNotify(self, method, params_json);
+    const stdin = self.stdin orelse return error.Disconnected;
+    const req = std.fmt.allocPrint(self.alloc,
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"{s}\",\"params\":{s}}}",
+        .{ method, params_json }) catch return error.OutOfMemory;
+    defer self.alloc.free(req);
+    File.writeStreamingAll(stdin, self.io, req) catch return error.WriteFailed;
+    File.writeStreamingAll(stdin, self.io, "\n") catch return error.WriteFailed;
+}
+
+/// Read the next complete newline-terminated line from `stdout` (without the
+/// newline). Returns an owned copy (caller frees) or null at EOF.
+fn readLine(self: *Server, stdout: File) ?[]const u8 {
+    while (true) {
+        const cur = self.line_buf orelse &[_]u8{};
+        if (std.mem.indexOfScalar(u8, cur, '\n')) |idx| {
+            const line_owned = self.alloc.dupe(u8, cur[0..idx]) catch return null;
+            // Compact: free the current buffer, allocate one holding the tail
+            // after the newline.
+            if (self.line_buf) |b| self.alloc.free(b);
+            const tail_len = cur.len - idx - 1;
+            self.line_buf = self.alloc.alloc(u8, tail_len) catch {
+                self.alloc.free(line_owned);
+                return null;
+            };
+            @memcpy(self.line_buf.?, cur[idx + 1 ..]);
+            return line_owned;
+        }
+        var chunk: [8192]u8 = undefined;
+        const n = stdout.readStreaming(self.io, &.{ &chunk }) catch return null;
+        if (n == 0) {
+            if (cur.len > 0) {
+                const line_owned = self.alloc.dupe(u8, cur) catch return null;
+                if (self.line_buf) |b| self.alloc.free(b);
+                self.line_buf = null;
+                return line_owned;
+            }
+            return null;
+        }
+        // Grow the carry buffer to hold the existing tail plus the new chunk.
+        const newbuf = self.alloc.alloc(u8, cur.len + n) catch return null;
+        @memcpy(newbuf[0..cur.len], cur);
+        @memcpy(newbuf[cur.len ..], chunk[0..n]);
+        if (self.line_buf) |b| self.alloc.free(b);
+        self.line_buf = newbuf;
+    }
+}
+
 /// Owns all configured servers.
 pub const Manager = struct {
     alloc: std.mem.Allocator,
@@ -652,6 +874,10 @@ fn connectStdioSpawn(self: *Server, cfg: ServerConfig) !void {
     self.stdin = stdin;
     self.stdout = stdout;
     self.stderr = stderr;
+}
+
+pub fn testConnectStdio(self: *Server, cfg: ServerConfig) !void {
+    try connectStdio(self, cfg);
 }
 
 fn connectStdio(self: *Server, cfg: ServerConfig) !void {
@@ -1209,94 +1435,7 @@ fn parseMcpResponse(self: *Server, candidate: []const u8, id: u64) !?[]u8 {
 /// Returns the `result` field re-serialized as a JSON string (owned).
 fn request(self: *Server, method: []const u8, params_json: []const u8) ![]u8 {
     if (self.kind == .http) return httpRequest(self, method, params_json);
-    const stdin = self.stdin orelse return error.Disconnected;
-    const stdout = self.stdout orelse return error.Disconnected;
-
-    const id = self.next_id;
-    self.next_id += 1;
-    const req = std.fmt.allocPrint(self.alloc,
-        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}",
-        .{ id, method, params_json }) catch return error.OutOfMemory;
-    defer self.alloc.free(req);
-
-    File.writeStreamingAll(stdin, self.io, req) catch return error.WriteFailed;
-    File.writeStreamingAll(stdin, self.io, "\n") catch return error.WriteFailed;
-
-    // Read lines until we get a response whose id matches.
-    while (true) {
-        const line = readLine(self, stdout) orelse return error.Eof;
-        defer self.alloc.free(line);
-        if (line.len == 0) continue;
-        var p = std.json.parseFromSlice(std.json.Value, self.alloc, line, .{}) catch continue;
-        defer p.deinit();
-        const obj = switch (p.value) {
-            .object => |o| o,
-            else => continue,
-        };
-        const resp_id = switch (obj.get("id") orelse continue) {
-            .integer => |n| n,
-            .float => |n| @as(i64, @intFromFloat(n)),
-            else => continue,
-        };
-        if (@as(i64, @intCast(id)) != resp_id) continue;
-        if (obj.get("error")) |errv| {
-            const msg = extractString(errv, "message") orelse "unknown MCP error";
-            self.setLastError(self.alloc.dupe(u8, msg) catch "unknown MCP error");
-            return error.McpError;
-        }
-        const result = obj.get("result") orelse return error.NoResult;
-        return std.json.Stringify.valueAlloc(self.alloc, result, .{});
-    }
-}
-
-/// Send a JSON-RPC notification (no id, no response expected).
-fn notify(self: *Server, method: []const u8, params_json: []const u8) !void {
-    if (self.kind == .http) return httpNotify(self, method, params_json);
-    const stdin = self.stdin orelse return error.Disconnected;
-    const req = std.fmt.allocPrint(self.alloc,
-        "{{\"jsonrpc\":\"2.0\",\"method\":\"{s}\",\"params\":{s}}}",
-        .{ method, params_json }) catch return error.OutOfMemory;
-    defer self.alloc.free(req);
-    File.writeStreamingAll(stdin, self.io, req) catch return error.WriteFailed;
-    File.writeStreamingAll(stdin, self.io, "\n") catch return error.WriteFailed;
-}
-
-/// Read the next complete newline-terminated line from `stdout` (without the
-/// newline). Returns an owned copy (caller frees) or null at EOF.
-fn readLine(self: *Server, stdout: File) ?[]const u8 {
-    while (true) {
-        const cur = self.line_buf orelse &[_]u8{};
-        if (std.mem.indexOfScalar(u8, cur, '\n')) |idx| {
-            const line_owned = self.alloc.dupe(u8, cur[0..idx]) catch return null;
-            // Compact: free the current buffer, allocate one holding the tail
-            // after the newline.
-            if (self.line_buf) |b| self.alloc.free(b);
-            const tail_len = cur.len - idx - 1;
-            self.line_buf = self.alloc.alloc(u8, tail_len) catch {
-                self.alloc.free(line_owned);
-                return null;
-            };
-            @memcpy(self.line_buf.?, cur[idx + 1 ..]);
-            return line_owned;
-        }
-        var chunk: [8192]u8 = undefined;
-        const n = stdout.readStreaming(self.io, &.{ &chunk }) catch return null;
-        if (n == 0) {
-            if (cur.len > 0) {
-                const line_owned = self.alloc.dupe(u8, cur) catch return null;
-                if (self.line_buf) |b| self.alloc.free(b);
-                self.line_buf = null;
-                return line_owned;
-            }
-            return null;
-        }
-        // Grow the carry buffer to hold the existing tail plus the new chunk.
-        const newbuf = self.alloc.alloc(u8, cur.len + n) catch return null;
-        @memcpy(newbuf[0..cur.len], cur);
-        @memcpy(newbuf[cur.len ..], chunk[0..n]);
-        if (self.line_buf) |b| self.alloc.free(b);
-        self.line_buf = newbuf;
-    }
+    return requestOpts(self, method, params_json, .{});
 }
 
 // ── JSON helpers ─────────────────────────────────────────────────────
@@ -1468,7 +1607,16 @@ fn executeMcpTool(tool: *const tools.Tool, args_json: []const u8, ctx: *tools.Ex
         .{ escaped, args_json }) catch return err0(ctx.alloc, "error: oom");
     defer ctx.alloc.free(params);
 
-    const result_json = request(srv, "tools/call", params) catch |e| {
+    // Per-request deadline (mcp.json `timeout`, pi default 60s) + the
+    // session's Esc/interrupt check, so a wedged server (playwright-mcp
+    // parked on a stale tab) cannot freeze the tool worker forever — the
+    // read is killed, the child torn down, and the model gets a clean error.
+    const timeout_ms: i64 = @as(i64, srv.timeout_s orelse 60) * 1000;
+    const result_json = requestOpts(srv, "tools/call", params, .{
+        .deadline_ms = timeout_ms,
+        .abort_check = ctx.abort_check,
+        .abort_ctx = ctx.abort_ctx,
+    }) catch |e| {
         const detail = if (e == error.McpError) srv.last_error orelse "tool error" else @errorName(e);
         return err(ctx.alloc, "error: MCP call failed: {s}", .{detail});
     };
