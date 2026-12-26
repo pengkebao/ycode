@@ -72,7 +72,7 @@
   // The bottom (Working border / input box / cwd / status line) is the
   // persistent .term-foot in index.html, not part of the playback.
   var script = [
-    { t: 0,    s: 'YCODE  v0.5.12\n', c: 'g' },
+    { t: 0,    s: 'YCODE  v0.5.13\n', c: 'g' },
     { t: 0,    s: 'esc interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more\n\n', c: 'k' },
 
     // pi user block: blank row, text rows, blank row — all on userMessageBg.

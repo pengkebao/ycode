@@ -41,6 +41,16 @@
 <p>所有显著变更都会记录在本文件。格式基于 <a href="https://keepachangelog.com/zh-CN/1.1.0/">Keep a Changelog</a>，</p>
 <p>版本号遵循 <a href="https://semver.org/lang/zh-CN/">语义化版本</a>。</p>
 <h2 id="Unreleased">[Unreleased]</h2>
+<h2 id="0.5.13">[0.5.13] - 2026-12-26</h2>
+<h3>修复</h3>
+<ul>
+<li><strong>MCP 工具调用卡死 6 分钟、Esc 无法中断</strong>：<code>request()</code> 的 <code>readLine</code> 是纯阻塞 <code>read(2)</code>，server 不响应 <code>tools/call</code> 时永久 park（<code>mcp.json</code> 的 <code>timeout</code> 只约束 connect 握手，工具调用完全不设防）。修法：<code>requestOpts</code> 加 per-request deadline（<code>timeout</code>，默认 60s）+ <code>abort_check</code> 轮询（Esc/中断）；<code>readLinePoll</code> 每轮先查 deadline/abort 再 sleep 再 read；<code>requestWatchdog</code> 线程在 deadline 到期时只发 SIGTERM 不 reap——子进程死、管道关、阻塞 read 返回 EOF，主线程 <code>teardownProcess</code> 正常 kill+wait4（zombie 容忍 kill，无 double-reap panic）。真实验证：hang stub + 真模型 → 3s 超时 → 模型收到 <code>MCP call failed: Timeout</code> 正常收尾（不再 6 分钟）。</li>
+</ul>
+<h3>改进（官网）</h3>
+<ul>
+<li><strong>hero 演示框高保真对齐 TUI</strong>：用户消息块 <code>userMessageBg #213b49</code> 全宽背景、tool 块 <code>toolSuccessBg #254131</code> 绿块（头部 bold + 输出 muted）、Took 行块外；底部区常驻（Working 边框 → 输入框 → cwd 行 → 状态行）；Working spinner braille 10 帧 80ms/帧（与 TUI <code>spinnerLoop</code> 同速）；内容区固定高度滚动跟随。</li>
+<li><strong>Working 边框定稿</strong>：文字嵌在线的垂直中线（<code>── ⠋ Working ──</code>），线从文字两侧延伸、左短右长（左线 0.8em）；模型信息靠右（statusLine 的 padding 对齐）。</li>
+</ul>
 <h2 id="0.5.12">[0.5.12] - 2026-12-26</h2>
 <h3>修复</h3>
 <ul>

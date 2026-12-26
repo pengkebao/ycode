@@ -5,6 +5,18 @@
 
 ## [Unreleased]
 
+## [0.5.13] - 2026-12-26
+
+### 修复
+
+- **MCP 工具调用卡死 6 分钟、Esc 无法中断**：`request()` 的 `readLine` 是纯阻塞 `read(2)`，server 不响应 `tools/call` 时永久 park（`mcp.json` 的 `timeout` 只约束 connect 握手，工具调用完全不设防）。修法：`requestOpts` 加 per-request deadline（`timeout`，默认 60s）+ `abort_check` 轮询（Esc/中断）；`readLinePoll` 每轮先查 deadline/abort 再 sleep 再 read；`requestWatchdog` 线程在 deadline 到期时只发 SIGTERM 不 reap——子进程死、管道关、阻塞 read 返回 EOF，主线程 `teardownProcess` 正常 kill+wait4（zombie 容忍 kill，无 double-reap panic）。真实验证：hang stub + 真模型 → 3s 超时 → 模型收到 `MCP call failed: Timeout` 正常收尾（不再 6 分钟）。
+
+### 改进（官网）
+
+- **hero 演示框高保真对齐 TUI**：用户消息块 `userMessageBg #213b49` 全宽背景、tool 块 `toolSuccessBg #254131` 绿块（头部 bold + 输出 muted）、Took 行块外；底部区常驻（Working 边框 → 输入框 → cwd 行 → 状态行）；Working spinner braille 10 帧 80ms/帧（与 TUI `spinnerLoop` 同速）；内容区固定高度滚动跟随。
+- **Working 边框定稿**：文字嵌在线的垂直中线（`── ⠋ Working ──`），线从文字两侧延伸、左短右长（左线 0.8em）；模型信息靠右（statusLine 的 padding 对齐）。
+
+
 ## [0.5.12] - 2026-12-26
 
 ### 修复
