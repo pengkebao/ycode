@@ -111,6 +111,9 @@ pub fn build(b: *std.Build) void {
         // user32 (SendMessageTimeoutW to broadcast WM_SETTINGCHANGE after).
         root.linkSystemLibrary("advapi32", .{});
         root.linkSystemLibrary("user32", .{});
+        // ws2_32: GetAdaptersAddresses (platform.lanIPv4s — the gui banner's
+        // LAN URL list). Zig does NOT auto-link this one.
+        root.linkSystemLibrary("ws2_32", .{});
     }
     const exe = b.addExecutable(.{
         .name = "ycode",
