@@ -8,6 +8,8 @@
 
 ### 修复
 
+- **移动端会话内容区去掉横向滚动**：内容本身没有超宽（全部 pre-wrap + break-word），横向条来自子像素/负 margin 伪溢出——手机浏览器对 1px 溢出也显示滚动条。`.transcript` 加 `overflow-x: hidden` 一刀切断（代码块自身的横向滚动不受影响，那是在块内部）；`.welcome` 的 `max-width: 72ch` 在窄屏（72ch ≈ 700px > 390px 视口）会撑出真溢出，改成 `min(72ch, calc(100% - 48px))`。
+
 - **下载保存名变成 file.txt**：下载按钮原来走 inline 类型的响应（text/*、pdf 等浏览器直接在标签页**渲染**而不是保存），移动浏览器此时的「另存」用 URL 末段猜名字——`/api/file?tag=…&p=…` 的末段就是字面 `file.txt`。修法：下载按钮的请求带 `&dl=1`，服务端强制 `Content-Disposition: attachment`（带 RFC 5987 中文文件名）；不带 `dl=1` 的预览行为保留（`.html`/`.svg` 仍不 inline 防 stored-XSS）。
 
 - **移动端长按改名后列表滚动锁死**：`<dialog>` showModal→close 后 iOS Safari 的触摸路由不自动恢复（长按还可能唤起系统菜单加剧）。修法：dialog 关闭时 blur 活动元素并把焦点归还 `<body>`（重新锚定触摸）；长按 `pointerdown` 触发改名时 `preventDefault` + 行级 `contextmenu` 阻止（系统菜单不再和弹窗打架）；`touch-action: pan-y` + `overscroll-behavior: contain` 显式声明纵向滚动语义。另修长按改名后紧跟着的 `click` 会误触下载（加 longPressFired 抑制）。

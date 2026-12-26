@@ -322,11 +322,17 @@ button, select, textarea, input { font: inherit; color: inherit; }
 .theme-item.active .ck { visibility: visible; }
 .theme-item.active .tname { color: var(--accent); font-weight: 600; }
 
-.transcript { flex: 1; overflow-y: auto; padding: 16px 0 24px; scroll-behavior: smooth; }
+.transcript { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 16px 0 24px; scroll-behavior: smooth; }
+/* overflow-x: hidden: the transcript is a vertical stream — everything in it
+   already wraps (pre-wrap + break-word), so horizontal overflow is always a
+   sub-pixel/negative-margin artifact, never real content. Without this, a
+   1px overhang puts a horizontal scrollbar under the whole chat on phones
+   (mobile shows it even when nothing visibly sticks out). Code blocks keep
+   their own overflow-x: auto — that scrolls INSIDE the block, unaffected. */
 @media (prefers-reduced-motion: reduce) { .transcript { scroll-behavior: auto; } }
 
 /* welcome */
-.welcome { max-width: 72ch; margin: 8vh 24px 0; text-align: left; }
+.welcome { max-width: min(72ch, calc(100% - 48px)); margin: 8vh 24px 0; text-align: left; }
 .welcome-logo { display: inline-flex; line-height: 0; }
 .welcome-logo svg, .welcome-logo img { display: block; }
 :root[data-theme="light"] .welcome-logo img {
