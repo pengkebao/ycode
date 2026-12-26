@@ -90,10 +90,8 @@
     { t: 0,    s: '90 个 .zig 文件', c: 'g', type: 14 },
     { t: 0,    s: '，是一个纯 Zig 从零实现的终端编码智能体。特点是零第三方依赖、单二进制、跨平台，内置跨会话记忆、子代理、目标循环与检查点回滚。', c: 'a', type: 10 },
 
-    { t: 1400, s: '\n\n── ⠋ Working ──────────────────────────────────────────────\n', c: 'k' },
-    { t: 1200, s: '\n~/Projects/rpi-zig (main)\n', c: 'k' },
-    { t: 0,    s: '↑5.5k ↓162 R8.7k CH90.8% 0.5%/1.0M (auto)        (GLM) glm-5.3-flash • thinking off\n', c: 'k' },
-    { t: 1800, s: '▊', c: 'c', cursor: true }
+    // 底部状态条（cwd/token/模型）是固定的 .term-foot，不属于播放内容。
+    { t: 1400, s: '▊', c: 'c', cursor: true }
   ];
 
   // Render: build the final DOM once as spans, then reveal characters.
@@ -116,8 +114,10 @@
   }
 
   // Playback clock: each event has a delay from the previous one; typed
-  // segments then reveal at ~type chars per 100ms.
+  // segments then reveal at ~type chars per 100ms. Content scrolls with
+  // the newest line (fixed-height body + persistent footer).
   var i = 0, timer = null;
+  function scrollToEnd() { body.scrollTop = body.scrollHeight; }
   function schedule() {
     if (i >= script.length) {
       // Hold the final frame for a while, then restart.
@@ -137,11 +137,13 @@
         (function tick() {
           n = Math.min(full.length, n + Math.max(1, Math.round(ev.type / 6)));
           sp.textContent = full.slice(0, n);
+          scrollToEnd();
           if (n < full.length) { timer = setTimeout(tick, 40); } else { sp.dataset.full = full; schedule(); }
         })();
       } else {
         sp.textContent = ev.s;
         if (ev.cursor) sp.style.display = '';
+        scrollToEnd();
         schedule();
       }
     }, ev.t);

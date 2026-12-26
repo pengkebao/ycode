@@ -133,11 +133,22 @@ p a, li a { color: var(--border); }
 .dot { width: 11px; height: 11px; border-radius: 50%; background: var(--line); }
 .term-title { margin-left: 0.6rem; color: var(--dim); font-family: var(--mono); font-size: 0.75rem; }
 .term-body {
-  margin: 0; padding: 0.9rem 1.1rem 1.1rem;
-  min-height: 26em;
+  margin: 0; padding: 0.9rem 1.1rem 0;
+  height: 19em;
+  overflow-y: auto; overflow-x: hidden;
+  scrollbar-width: none;          /* demo 自控滚动，不显示滚动条 */
   white-space: pre-wrap; word-break: break-all;
   font-family: var(--mono);
   color: var(--text);
+}
+/* 底部状态条：cwd / token / 模型常驻（仿 TUI 底部），固定高度不随内容跳 */
+.term-foot {
+  height: 3.2em; padding: 0.35rem 1.1rem 0.45rem;
+  border-top: 1px solid var(--line);
+  white-space: pre-wrap; word-break: break-all;
+  font-family: var(--mono); color: var(--dim);
+  font-size: 0.95em; line-height: 1.35;
+  background: var(--bg-term);
   overflow: hidden;
 }
 .term-body .u { color: var(--text); background: #213b49; display: inline-block; width: 100%; }  /* pi userMessageBg, full-width rows */
@@ -149,6 +160,11 @@ p a, li a { color: var(--border); }
 .term-body .c { display: inline-block; width: 0.6em; height: 1.1em; background: var(--accent); vertical-align: -0.2em; animation: blink 1s steps(1) infinite; }
 @keyframes blink { 50% { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .term-body .c { animation: none; } }
+
+@media (max-width: 640px) {
+  .term-body { height: 15em; }
+  .term-foot { height: 5.2em; font-size: 0.85em; }
+}
 
 /* ---- why ---- */
 .why-grid, .feat-grid, .install-grid { display: grid; gap: 2rem 2.5rem; }
