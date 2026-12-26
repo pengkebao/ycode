@@ -6,7 +6,7 @@
 
 > 一个用纯 Zig 写的终端编程智能体 —— YCODE（御码网络）的自研 Agent
 
-![Zig](https://img.shields.io/badge/zig-0.17.0-orange) ![License](https://img.shields.io/badge/license-MIT-blue) ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey) ![Tests](https://img.shields.io/badge/tests-1379-brightgreen)
+![Zig](https://img.shields.io/badge/zig-0.17-orange) ![License](https://img.shields.io/badge/license-MIT-blue) ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey) ![Tests](https://img.shields.io/badge/tests-1379-brightgreen)
 
 **零第三方依赖 · 单二进制 · 配置在 `~/.ycode`**
 
@@ -126,7 +126,7 @@ Windows：`ycode.exe` 在 conhost（需 VT 模式，程序自动开启）和 Win
 
 ### 第一次使用
 
-不需要任何初始化。ycode 启动时会自动创建 `~/.ycode/`，内置 34 个 provider / 1295 个模型的目录，**只显示已配置凭据的 provider**。
+不需要任何初始化。ycode 启动时会自动创建 `~/.ycode/`，内置 35 个 provider / 1295 个模型的目录，**只显示已配置凭据的 provider**。
 
 - **已有 API key 环境变量**（`OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `DEEPSEEK_API_KEY` / `GEMINI_API_KEY` …）：直接可用，模型自动出现
 - **什么都没有**：TUI 照常启动，footer 显示 `unknown`；输入 `/login` 选 provider → 粘贴 key → 自动写入 `auth.json` 并切到该 provider 的默认模型，立刻可以对话
@@ -364,7 +364,7 @@ zig run -lc bench_markdown.zig   # markdown 渲染器微基准
 
 ## 发布
 
-`tools/release.sh` 一键构建 8 个目标（macOS arm64/x64、Linux x64/arm64 各 glibc 静态 + musl、Windows x64/arm64；32 位 x86 因 Zig 0.17 链接问题刻意不出），每个 4.4–5.7MB，产出 `dist/<version>/` + `SHA256SUMS` + `version.txt`；`--github` 同时发布到 GitHub Releases（需 `GITHUB_TOKEN`）。`deploy/deploy.sh --dl` rsync 到服务器并原子切换 `dl/latest`。版本号通过 `-Dversion=` 注入，`ycode --version` 输出 `ycode v0.1.0 (commit, date)`。
+`tools/release.sh` 一键构建 8 个目标（macOS arm64/x64、Linux x64/arm64 各 glibc 静态 + musl、Windows x64/arm64；32 位 x86 因 Zig 0.17 链接问题刻意不出），每个 5.0–6.3MB，产出 `dist/<version>/` + `SHA256SUMS` + `version.txt`；`--github` 同时发布到 GitHub Releases（需 `GITHUB_TOKEN`）。`deploy/deploy.sh --dl` rsync 到服务器并原子切换 `dl/latest`。版本号通过 `-Dversion=` 注入，`ycode --version` 输出 `ycode v0.1.0 (commit, date)`。
 
 ## License
 

@@ -99,7 +99,7 @@ zig build                                        <span class="cm"># Zig 0.17，�
 ./zig-out/bin/ycode</code></pre>
 
 <h2>第一次使用</h2>
-<p>不需要任何初始化。启动时自动创建 <code>~/.ycode/</code>，内置 34 个 provider / 1295 个模型的目录，<strong>只显示已配置凭据的 provider</strong>：</p>
+<p>不需要任何初始化。启动时自动创建 <code>~/.ycode/</code>，内置 35 个 provider / 1295 个模型的目录，<strong>只显示已配置凭据的 provider</strong>：</p>
 <ul>
   <li><strong>已有 API key 环境变量</strong>（<code>OPENAI_API_KEY</code> / <code>ANTHROPIC_API_KEY</code> / <code>DEEPSEEK_API_KEY</code> / <code>GEMINI_API_KEY</code> …）：直接可用，模型自动出现。</li>
   <li><strong>什么都没有</strong>：TUI 照常启动；输入 <code>/login</code> 选 provider → 粘贴 key → 写入 <code>auth.json</code> 并切到该 provider 的默认模型，立刻能对话。</li>
