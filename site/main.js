@@ -64,33 +64,42 @@
   if (!body) return;
   var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-  // Script: sequence of {t: cumulative ms, s: text, c: class}. Reproduces
-  // the actual TUI: user bubble, tool block with elapsed timer, assistant
-  // reply, status line, footer. Classes match style.css (.u .a .t .o .g .k).
-  var COLS = 86;
+  // Script: sequence of {t: ms delay from previous, s: text, c: class,
+  // type: chars-per-tick for typed segments}. Faithful to the TUI:
+  //   · user message — pi userMessageBg #213b49, every row full-width bg
+  //   · tool block  — pi toolSuccessBg #254131, padded header/output rows
+  //   · Took line   — muted, outside the block
+  // The bottom (Working border / input box / cwd / status line) is the
+  // persistent .term-foot in index.html, not part of the playback.
   var script = [
     { t: 0,    s: 'YCODE  v0.5.12\n', c: 'g' },
     { t: 0,    s: 'esc interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more\n\n', c: 'k' },
 
-    // pi's user block: no border — a blank row, the text rows, a blank
-    // row, every row on the user background, full width.
+    // pi user block: blank row, text rows, blank row — all on userMessageBg.
     { t: 600,  s: '\n', c: 'u' },
     { t: 0,    s: ' 看看这个项目有几个 .zig 文件，一句话总结', c: 'u', type: 22 },
     { t: 0,    s: '\n\n', c: 'u' },
 
-    { t: 900,  s: ' $ find . -name \'*.zig\' -not -path \'./.zig-cache/*\' | wc -l\n', c: 't' },
-    { t: 1200, s: ' 90\n', c: 'o' },
-    { t: 0,    s: ' Took 0.0s\n\n', c: 'g' },
+    // Tool 1 — green block (header + output rows), Took outside.
+    { t: 900,  s: ' ', c: 'tb' },
+    { t: 0,    s: ' $ find . -name \'*.zig\' -not -path \'./.zig-cache/*\' | wc -l', c: 'tb', cls: 'tt' },
+    { t: 300,  s: ' 90', c: 'tb', cls: 'to' },
+    { t: 0,    s: ' ', c: 'tb' },
+    { t: 100,  s: ' Took 0.0s\n\n', c: 'tg' },
 
-    { t: 700,  s: ' $ ls src\n', c: 't' },
-    { t: 1000, s: ' ai  core  platform.zig  tools  ui\n', c: 'o' },
-    { t: 0,    s: ' Took 0.0s\n\n', c: 'g' },
+    // Tool 2.
+    { t: 700,  s: ' ', c: 'tb' },
+    { t: 0,    s: ' $ ls src', c: 'tb', cls: 'tt' },
+    { t: 400,  s: ' ai  core  platform.zig  tools  ui', c: 'tb', cls: 'to' },
+    { t: 0,    s: ' ', c: 'tb' },
+    { t: 100,  s: ' Took 0.0s\n\n', c: 'tg' },
 
+    // Assistant reply (typed), then a blinking cursor where the model is
+    // still writing — the Working spinner in the foot keeps turning.
     { t: 800,  s: '这个仓库有 ', c: 'a', type: 14 },
     { t: 0,    s: '90 个 .zig 文件', c: 'g', type: 14 },
     { t: 0,    s: '，是一个纯 Zig 从零实现的终端编码智能体。特点是零第三方依赖、单二进制、跨平台，内置跨会话记忆、子代理、目标循环与检查点回滚。', c: 'a', type: 10 },
 
-    // 底部状态条（cwd/token/模型）是固定的 .term-foot，不属于播放内容。
     { t: 1400, s: '▊', c: 'c', cursor: true }
   ];
 
@@ -98,7 +107,7 @@
   var spans = [];
   script.forEach(function (ev) {
     var sp = document.createElement('span');
-    if (ev.c) sp.className = ev.c;
+    sp.className = ev.c + (ev.cls ? ' ' + ev.cls : '');
     if (ev.cursor) { sp.className = 'c'; sp.textContent = ' '; spans.push(sp); return; }
     sp.textContent = ev.s;
     sp.dataset.full = ev.s;
@@ -149,9 +158,24 @@
     }, ev.t);
   }
 
+  // Working spinner: the TUI advances a frame every 80ms (spinnerLoop) —
+  // same cadence here so the border feels identical.
+  var SPIN = ['\u280b', '\u2819', '\u2839', '\u2838', '\u283c', '\u2834', '\u2826', '\u2827', '\u2807', '\u280f'];
+  var spinEl = document.getElementById('demo-spin');
+  var spinTimer = null;
+  function spinStart() {
+    if (!spinEl || spinTimer) return;
+    var f = 0;
+    spinTimer = setInterval(function () {
+      f = (f + 1) % SPIN.length;
+      spinEl.textContent = SPIN[f];
+    }, 80);
+  }
+  function spinStop() { clearInterval(spinTimer); spinTimer = null; if (spinEl) spinEl.textContent = SPIN[0]; }
+
   // Start when the terminal scrolls into view (or immediately if visible).
   var started = false;
-  function start() { if (started) return; started = true; schedule(); }
+  function start() { if (started) return; started = true; spinStart(); schedule(); }
   if ('IntersectionObserver' in window) {
     var io = new IntersectionObserver(function (entries) {
       entries.forEach(function (e) { if (e.isIntersecting) { start(); io.disconnect(); } });
@@ -162,6 +186,7 @@
   }
   // Pause while the tab is hidden so the loop never races.
   document.addEventListener('visibilitychange', function () {
-    if (document.hidden) { clearTimeout(timer); } else if (started) { schedule(); }
+    if (document.hidden) { clearTimeout(timer); spinStop(); }
+    else if (started) { spinStart(); schedule(); }
   });
 })();

@@ -141,29 +141,45 @@ p a, li a { color: var(--border); }
   font-family: var(--mono);
   color: var(--text);
 }
-/* 底部状态条：cwd / token / 模型常驻（仿 TUI 底部），固定高度不随内容跳 */
-.term-foot {
-  height: 3.2em; padding: 0.35rem 1.1rem 0.45rem;
-  border-top: 1px solid var(--line);
-  white-space: pre-wrap; word-break: break-all;
-  font-family: var(--mono); color: var(--dim);
-  font-size: 0.95em; line-height: 1.35;
-  background: var(--bg-term);
-  overflow: hidden;
+/* 底部区：Working 边框（固定高，spinner 逐帧转）→ 输入框（2 行边框）→
+   cwd / 状态行——全部常驻，仿 TUI 底部固定布局 */
+.term-foot { display: flex; flex-direction: column; background: var(--bg-term); }
+/* Working 边框：固定高度防转帧跳动；spinner 色 accent、label muted */
+.term-work {
+  height: 1.6em; padding: 0 1.1rem;
+  font-family: var(--mono); font-size: 0.95em; line-height: 1.6;
+  color: var(--muted); white-space: nowrap; overflow: hidden;
+  border-bottom: 1px solid var(--line);
 }
-.term-body .u { color: var(--text); background: #213b49; display: inline-block; width: 100%; }  /* pi userMessageBg, full-width rows */
-.term-body .a { color: var(--text); }                            /* assistant text */
-.term-body .t { color: var(--muted); }                           /* tool cmd */
-.term-body .o { color: var(--dim); }                             /* tool output */
-.term-body .g { color: var(--ok); }                              /* took / ok */
-.term-body .k { color: var(--dim); }                             /* footer */
-.term-body .c { display: inline-block; width: 0.6em; height: 1.1em; background: var(--accent); vertical-align: -0.2em; animation: blink 1s steps(1) infinite; }
+.term-work .spin { color: var(--accent); }
+/* 输入框：上下边框 + 两行内容（与 TUI 编辑器同构） */
+.term-editor {
+  border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
+  padding: 0.25rem 1.1rem; height: 3.4em;
+  font-family: var(--mono); font-size: 0.95em; line-height: 1.45;
+  color: var(--text); white-space: pre-wrap; word-break: break-all; overflow: hidden;
+}
+.term-foot .foot-line {
+  padding: 0.15rem 1.1rem;
+  font-family: var(--mono); font-size: 0.9em; line-height: 1.4;
+  color: var(--dim); white-space: pre-wrap; word-break: break-all; overflow: hidden;
+}
+/* 用户消息块：pi userMessageBg #213b49，每行全宽背景 */
+.term-body .u { color: var(--text); background: #213b49; display: block; width: 100%; }
+/* tool 块：pi toolSuccessBg #254131，上下 padding 行（与头部同背景） */
+.term-body .tb { background: #254131; display: block; width: 100%; }
+.term-body .tb .tt { font-weight: bold; }
+.term-body .tb .to { color: var(--muted); }
+/* 工具耗时行（块外，muted） */
+.term-body .tg { color: var(--muted); }
+.term-body .a { color: var(--text); }      /* assistant text */
+.term-body .g { color: var(--ok); }        /* 回复中的强调 */
 @keyframes blink { 50% { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .term-body .c { animation: none; } }
 
 @media (max-width: 640px) {
   .term-body { height: 15em; }
-  .term-foot { height: 5.2em; font-size: 0.85em; }
+  .term-foot { font-size: 0.85em; }
 }
 
 /* ---- why ---- */
