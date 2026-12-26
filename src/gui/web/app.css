@@ -165,7 +165,11 @@ button, select, textarea, input { font: inherit; color: inherit; }
 .banner-x:hover { opacity: 1; background: rgba(0,0,0,.12); }
 
 /* ---- shell ---- */
-.shell { display: grid; grid-template-columns: var(--side-w) 1fr var(--right-w); height: 100vh; }
+/* 小屏用 dvh：100vh 是 URL 栏收起后的最大视口，手机 Chrome 首屏（URL 栏
+   展开）实际可视高度更小，底部输入框会被推出屏外；微信内置浏览器没有
+   可收起 URL 栏所以正常。不支持 dvh 的老浏览器回落 100vh。 */
+.shell { display: grid; grid-template-columns: var(--side-w) 1fr var(--right-w); height: 100vh; height: 100dvh; }
+.banner:not([hidden]) ~ .shell { height: calc(100vh - 32px); height: calc(100dvh - 32px); }
 .banner:not([hidden]) ~ .shell { height: calc(100vh - 32px); }
 
 /* session lock — read-only banner over the transcript (spec §5.3) */
