@@ -82,6 +82,14 @@ export function promptDialog(opts) {
       done = true;
       input.remove();
       dlg.close();
+      // iOS Safari quirk: after showModal()+close(), touch scrolling on the
+      // page can stay dead until something re-anchors the interaction.
+      // Blurring the (now-detached) input and returning focus to <body>
+      // re-arms the touch router — the file list scrolled fine again.
+      if (document.activeElement && document.activeElement !== document.body) {
+        document.activeElement.blur();
+      }
+      document.body.focus();
       resolve(val);
     };
     ok.onclick = () => finish(input.value.trim() || null);

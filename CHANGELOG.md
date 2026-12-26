@@ -8,6 +8,9 @@
 
 ### 修复
 
+- **移动端长按改名后列表滚动锁死**：`<dialog>` showModal→close 后 iOS Safari 的触摸路由不自动恢复（长按还可能唤起系统菜单加剧）。修法：dialog 关闭时 blur 活动元素并把焦点归还 `<body>`（重新锚定触摸）；长按 `pointerdown` 触发改名时 `preventDefault` + 行级 `contextmenu` 阻止（系统菜单不再和弹窗打架）；`touch-action: pan-y` + `overscroll-behavior: contain` 显式声明纵向滚动语义。另修长按改名后紧跟着的 `click` 会误触下载（加 longPressFired 抑制）。
+- **文件面板面包屑固定不滚**：「项目根 / 子目录」那行原来在滚动容器里，列表一长就被滚走。改成 sticky 顶部（`position: sticky; top: 0` + 背景色），滚动时目录切换始终可达。
+
 - **文件行操作按钮换成小图标**：`下载`/`改名` 文字按钮（各占一块）换成 24px 幽灵图标 `⬇`/`✎`——平时淡化（桌面 hover/聚焦该行才完全显现，触屏设备常显 55% 透明度保证可点），行高从 44px 缩到 37px，文件名拿回大部分行宽；title/aria-label 保留语义。
 
 - **工具块的 `Took X.Xs` 挪到区块内容下方**：原来挤在标题行右侧（`.tool-head` 里），长命令在手机上换行后被时间戳偷走宽度、视觉上也挤。现在是一行右对齐的小字 footer（`.tfoot`），running 中（无时长）不占行。

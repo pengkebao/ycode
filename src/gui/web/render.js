@@ -918,6 +918,20 @@ export class Renderer {
       const name = f.path.split('/').pop();
       const row = this.doc.createElement('div');
       row.className = 'file-row';
+      // Size span: declared OUTSIDE the dir/file branches — the re-append
+      // below references it unconditionally, and a const declared inside the
+      // file branch is a ReferenceError for dir rows (TDZ), which aborted
+      // the whole render loop: files vanished, only folders stayed.
+      const sizeEl = this.doc.createElement('span');
+      sizeEl.className = 'size';
+      if (!f.dir) sizeEl.textContent = f.size != null ? humanSize(f.size) : '';
+      // Interaction model (desktop vs touch), per user feedback:
+      // - Desktop: icons (⬇ download / ✎ rename) CENTERED in the row, dim
+      //   until hover; size pinned to the right edge (margin-left auto).
+      // - Touch (hover:none): NO icons — CSS hides them; size hidden too.
+      //   Tapping the row downloads (files) / enters (dirs), long-pressing
+      //   opens rename (pointer timers wired below).
+      const isTouchRow = window.matchMedia && window.matchMedia('(hover: none)').matches;
       if (f.dir) {
         const btn = this.doc.createElement('button');
         btn.className = 'file-tree-btn';
@@ -933,31 +947,76 @@ export class Renderer {
         nm.className = 'name';
         nm.textContent = name;
         nm.title = f.path;
-        nm.addEventListener('click', () => this.onDownload && this.onDownload(f.path));
-        const size = this.doc.createElement('span');
-        size.className = 'size';
-        size.textContent = f.size != null ? humanSize(f.size) : '';
+        // Touch: the ROW is the download (icons are hidden there).
+        nm.addEventListener('click', () => { if (isTouchRow) this.onDownload && this.onDownload(f.path); });
         row.appendChild(icon);
         row.appendChild(nm);
-        row.appendChild(size);
+        if (!isTouchRow) row.appendChild(sizeEl);
       }
-      // Actions as compact icon buttons (⬇ 下载 / ✎ 改名): the labelled
-      // buttons stole a third of the row and shouted on every line — icons
-      // appear dim and light up on row hover, like the sidebar's 删除 ×.
+      // Icon actions (desktop only — CSS hides .ficon on touch). Inserted
+      // BEFORE the size span so the DOM order is: name … icons … size,
+      // with size pinned right (margin-left auto on it is moot — name's
+      // flex:1 absorbs the slack; the order alone puts size last).
       const dl = this.doc.createElement('button');
-      dl.className = 'ficon';
-      dl.title = '下载';
-      dl.setAttribute('aria-label', '下载 ' + name);
-      dl.textContent = '⬇';
-      dl.addEventListener('click', (e) => { e.stopPropagation(); this.onDownload && this.onDownload(f.path); });
-      row.appendChild(dl);
       const rn = this.doc.createElement('button');
       rn.className = 'ficon';
       rn.title = '改名';
       rn.setAttribute('aria-label', '改名 ' + name);
       rn.textContent = '✎';
       rn.addEventListener('click', (e) => { e.stopPropagation(); this.onRename && this.onRename(f.path, f.dir); });
+      if (!f.dir) {
+        dl.className = 'ficon';
+        dl.title = '下载';
+        dl.setAttribute('aria-label', '下载 ' + name);
+        dl.textContent = '⬇';
+        dl.addEventListener('click', (e) => { e.stopPropagation(); this.onDownload && this.onDownload(f.path); });
+        row.appendChild(dl);
+      }
       row.appendChild(rn);
+      if (!f.dir && !isTouchRow) {
+        // Re-append size AFTER the icons: it must be the LAST child so it
+        // hugs the row's right edge.
+        row.appendChild(sizeEl);
+      }
+      // Touch gestures on the WHOLE row: tap = download (files) / enter
+      // (dirs happens via the tree button), long-press = rename. 550ms
+      // hold, cancelled by movement/scroll/second finger.
+      if (isTouchRow) {
+        let pressTimer = null;
+        let startX = 0, startY = 0;
+        let longPressFired = false;
+        const cancel = () => { if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; } };
+        row.addEventListener('pointerdown', (e) => {
+          if (e.pointerType === 'mouse') return;
+          startX = e.clientX; startY = e.clientY;
+          longPressFired = false;
+          pressTimer = setTimeout(() => {
+            pressTimer = null;
+            longPressFired = true;
+            // Suppress the long-press aftermath: the system context menu and
+            // the text-selection sweep both fire around now, and either can
+            // leave the row in a state where touch scrolling stays broken
+            // after the dialog closes.
+            e.preventDefault && e.preventDefault();
+            this.onRename && this.onRename(f.path, f.dir);
+          }, 550);
+        });
+        // The system long-press menu must never appear (it fights the dialog).
+        row.addEventListener('contextmenu', (e) => { e.preventDefault(); });
+        row.addEventListener('pointermove', (e) => {
+          if (pressTimer && (Math.abs(e.clientX - startX) > 10 || Math.abs(e.clientY - startY) > 10)) cancel();
+        });
+        row.addEventListener('pointerup', cancel);
+        row.addEventListener('pointercancel', cancel);
+        // Tap-to-download for FILES (dirs keep their tree button click);
+        // a long-press that just opened the dialog must NOT also download.
+        if (!f.dir) {
+          row.addEventListener('click', () => {
+            if (longPressFired) { longPressFired = false; return; }
+            this.onDownload && this.onDownload(f.path);
+          });
+        }
+      }
       host.appendChild(row);
     }
   }
