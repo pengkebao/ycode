@@ -869,20 +869,10 @@ input.addEventListener('compositionend', () => {
   autosize();
 });
 
-// Placeholder text follows the viewport: the full hint wraps to 2-3 lines
-// on a phone (302px content box) while the textarea is only ~1 line tall
-// (min-height 34px) — the wrapped hint lines get CLIPPED and the box looks
-// broken ("提示文字换行只露出一行多一点"). index.html ships the SHORT hint
-// as the static default (correct on phones even before this module runs /
-// behind a stale service-worker cache); desktop re-enables the full one.
-// Threshold matches the ≤900px mobile breakpoint used by the drawer CSS.
-const PH_FULL = '输入消息…  @ 引用文件 · / 调用 skill · Shift+Enter 换行';
-const phMq = window.matchMedia('(min-width: 901px)');
-function applyPlaceholder() {
-  input.placeholder = phMq.matches ? PH_FULL : '输入消息…';
-}
-applyPlaceholder();
-phMq.addEventListener('change', applyPlaceholder);
+// Placeholder + title are set statically in index.html (network-only
+// document — always the running binary's version, unlike app.js which a
+// stale service-worker cache can serve): short hint in the box, the
+// @/slash/shift+enter hints in the hover tooltip.
 input.addEventListener('input', () => {
   autosize();
   // `@` at the start of the line → file-mention palette (issue #16).
