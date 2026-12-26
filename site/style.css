@@ -141,20 +141,20 @@ p a, li a { color: var(--border); }
   font-family: var(--mono);
   color: var(--text);
 }
-/* 底部区：Working 边框（固定高，spinner 逐帧转）→ 输入框（2 行边框）→
-   cwd / 状态行——全部常驻，仿 TUI 底部固定布局 */
+/* 底部区：编辑器顶边框（Working）→ 输入框 → cwd 行 → 状态行——全部常驻，
+   仿 TUI 底部固定布局（tui.zig 渲染顺序：top_border → editor → cwd → status） */
 .term-foot { display: flex; flex-direction: column; background: var(--bg-term); }
-/* Working 边框：固定高度防转帧跳动；spinner 色 accent、label muted */
+/* 编辑器顶边框：左对齐「── ⠋ Working ──…」；色同 TUI thinking-off 边框 #68747b，
+   spinner 帧同速 80ms 转；固定高度防跳动 */
 .term-work {
-  height: 1.6em; padding: 0 1.1rem;
-  font-family: var(--mono); font-size: 0.95em; line-height: 1.6;
-  color: var(--muted); white-space: nowrap; overflow: hidden;
-  border-bottom: 1px solid var(--line);
+  height: 1.5em; padding: 0 1.1rem;
+  font-family: var(--mono); font-size: 0.95em; line-height: 1.5;
+  color: #68747b; white-space: nowrap; overflow: hidden;
 }
-.term-work .spin { color: var(--accent); }
+.term-work .spin { color: #68747b; }
 /* 输入框：上下边框 + 两行内容（与 TUI 编辑器同构） */
 .term-editor {
-  border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
+  border-top: 1px solid #68747b; border-bottom: 1px solid #68747b;
   padding: 0.25rem 1.1rem; height: 3.4em;
   font-family: var(--mono); font-size: 0.95em; line-height: 1.45;
   color: var(--text); white-space: pre-wrap; word-break: break-all; overflow: hidden;
@@ -164,6 +164,9 @@ p a, li a { color: var(--border); }
   font-family: var(--mono); font-size: 0.9em; line-height: 1.4;
   color: var(--dim); white-space: pre-wrap; word-break: break-all; overflow: hidden;
 }
+/* 状态行：左 stats + 右模型（TUI statusLine 的 padding 对齐） */
+.term-foot .foot-status { display: flex; justify-content: space-between; gap: 1rem; }
+.term-foot .foot-status .model { white-space: nowrap; }
 /* 用户消息块：pi userMessageBg #213b49，每行全宽背景 */
 .term-body .u { color: var(--text); background: #213b49; display: block; width: 100%; }
 /* tool 块：pi toolSuccessBg #254131，上下 padding 行（与头部同背景） */
