@@ -618,7 +618,11 @@ export class Renderer {
     const locked = !!s.lock;
     this.el.composer.classList.toggle('disabled', locked || s.zeroModel);
     this.el.input.disabled = locked || s.zeroModel;
-    this.el.input.placeholder = locked ? '此会话正在其它窗口中使用' : (s.zeroModel ? '还没有配置模型' : (s.streaming ? '流式中：Enter 插队(steer) · Alt+Enter 排队(follow-up) · Shift+Enter 换行' : '输入消息…  @ 引用文件 · / 调用 skill · Shift+Enter 换行'));
+    // Short hint in the box (phones clip the long wrapped hint — user
+    // report); the @/slash/shift+enter hints live in the static title
+    // tooltip (index.html) instead. Streaming keeps its operational hint
+    // (it tells the user how to queue mid-turn) but stays one line.
+    this.el.input.placeholder = locked ? '此会话正在其它窗口中使用' : (s.zeroModel ? '还没有配置模型' : (s.streaming ? '流式中：Enter 插队 · Alt+Enter 排队' : '输入消息…'));
     // The follow-up queue button only makes sense while a turn is running.
     const qfu = this.doc.getElementById('queue-fu');
     if (qfu) qfu.hidden = !s.streaming || locked;
