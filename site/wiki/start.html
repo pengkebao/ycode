@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>快速开始 · YCODE Wiki</title>
-<meta name="description" content="ycode 安装、第一次使用、命令行参数、非交互模式。">
+<meta name="description" content="ycode 安装、第一次使用、四种运行模式、命令行参数、非交互模式。">
 <link rel="icon" type="image/svg+xml" href="/icons/favicon.svg">
 <link rel="stylesheet" href="wiki.css">
 </head>
@@ -70,10 +70,11 @@ zig build                                        <span class="cm"># Zig 0.17，�
 </ul>
 <p>首次在某个目录使用会提示<strong>信任确认</strong>——这是安全门，不是报错（<a href="security.html">信任与安全模型</a>）。</p>
 
-<h2>三种运行模式</h2>
+<h2>四种运行模式</h2>
 <table>
 <tr><th>模式</th><th>命令</th><th>用途</th></tr>
 <tr><td>交互 TUI</td><td><code>ycode</code></td><td>日常使用，全屏终端界面</td></tr>
+<tr><td>浏览器 GUI</td><td><code>ycode gui</code></td><td>网页界面（<a href="gui.html">浏览器 GUI</a>）：三栏布局、文件面板、审批 Gate、远程访问</td></tr>
 <tr><td>单条模式</td><td><code>ycode -p "问题"</code></td><td>脚本/CI 里跑一次，输出到 stdout</td></tr>
 <tr><td>JSON / RPC</td><td><code>ycode --mode json|rpc</code></td><td>程序化集成（事件流 / 双向控制）</td></tr>
 </table>
