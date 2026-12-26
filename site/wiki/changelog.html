@@ -40,6 +40,12 @@
 <p class="lede">每个版本的变更摘要。完整提交历史见 <a href="https://github.com/pengkebao/ycode/commits/main">GitHub</a>；本页由仓库根的 CHANGELOG.md 自动生成。</p>
 <p>所有显著变更都会记录在本文件。格式基于 <a href="https://keepachangelog.com/zh-CN/1.1.0/">Keep a Changelog</a>，</p>
 <p>版本号遵循 <a href="https://semver.org/lang/zh-CN/">语义化版本</a>。</p>
+<h2 id="Unreleased">[Unreleased]</h2>
+<h2 id="0.5.11">[0.5.11] - 2026-12-26</h2>
+<h3>修复</h3>
+<ul>
+<li><strong>手机浏览器输入框被推出屏外</strong>：<code>.shell</code> 高度从 <code>100vh</code> 改为 <code>100dvh</code>（保留 100vh 回落）——<code>100vh</code> 恒等于 URL 栏收起后的最大视口高度，手机 Chrome 首屏 URL 栏展开时实际可视高度更小，底部输入框落在可视区外只露一条边（微信内置浏览器无可收起 URL 栏所以正常）。<code>dvh</code> 跟随 URL 栏伸缩，输入框始终在屏内。</li>
+</ul>
 <h2 id="0.5.10">[0.5.10] - 2026-12-26</h2>
 <h3>修复</h3>
 <ul>
