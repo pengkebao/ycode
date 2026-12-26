@@ -144,18 +144,29 @@ p a, li a { color: var(--border); }
 /* 底部区：编辑器顶边框（Working）→ 输入框 → cwd 行 → 状态行——全部常驻，
    仿 TUI 底部固定布局（tui.zig 渲染顺序：top_border → editor → cwd → status） */
 .term-foot { display: flex; flex-direction: column; background: var(--bg-term); }
-/* 编辑器顶边框：左对齐「── ⠋ Working ──…」；色同 TUI thinking-off 边框 #68747b，
-   spinner 帧同速 80ms 转；固定高度防跳动 */
+/* 编辑器顶边框：TUI 的 top_border 是「── ⠋ Working ──…」——线从文字两侧
+   延伸、文字嵌在线的垂直中线上（不是线在文字下面）。色同 TUI thinking-off
+   边框 #68747b，spinner 帧同速 80ms 转。 */
 .term-work {
   height: 1.5em; padding: 0 1.1rem;
-  font-family: var(--mono); font-size: 0.95em; line-height: 1.5;
+  display: flex; align-items: center; gap: 0.4em;
+  font-family: var(--mono); font-size: 0.95em; line-height: 1;
   color: #68747b; white-space: nowrap; overflow: hidden;
+  position: relative;
 }
-.term-work .spin { color: #68747b; }
-/* 输入框：上下边框 + 两行内容（与 TUI 编辑器同构） */
+/* 线在文字中线高度（::before 横线贯穿，文字盖在线上） */
+.term-work::before {
+  content: ''; position: absolute; left: 0; right: 0; top: 50%;
+  border-top: 1px solid #68747b;
+}
+.term-work > * { position: relative; z-index: 1; }
+.term-work .spin { color: #68747b; padding: 0 0.2em; background: var(--bg-term); }
+.term-work .label { padding: 0 0.2em; background: var(--bg-term); }
+.term-work .line { display: block; flex: 1 1 40%; min-width: 3em; height: 0; border-top: 1px solid #68747b; align-self: center; }
+/* 输入框：下边框 + 两行内容（上边框由 Working 线充当，文字再往下留一点） */
 .term-editor {
-  border-top: 1px solid #68747b; border-bottom: 1px solid #68747b;
-  padding: 0.25rem 1.1rem; height: 3.4em;
+  border-bottom: 1px solid #68747b;
+  padding: 0.5rem 1.1rem 0.35rem; height: 3.6em;
   font-family: var(--mono); font-size: 0.95em; line-height: 1.45;
   color: var(--text); white-space: pre-wrap; word-break: break-all; overflow: hidden;
 }
