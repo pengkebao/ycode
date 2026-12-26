@@ -4,7 +4,7 @@
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
 
-## [Unreleased]
+## [0.5.10] - 2026-12-26
 
 ### 修复
 
@@ -34,7 +34,6 @@
 - **GUI「token 只能用一次」**：两个叠加的 bug。① 访问 `?token=…` 成功后关掉页面，再访问**同一个 URL** 报 `net::ERR_INVALID_RESPONSE 404`——路由匹配用了含 query 的完整 target（`/?token=…` ≠ `/`），9 处路由全 miss；之前没暴露是因为无 cookie 时 auth 先拦下走 303 handoff，从没到路由，有 cookie 时 auth 放行就直接 404。现在 dispatch 剥掉 query 再匹配。② 无 cookie 裸访问干净 URL 时返回裸 `{"error":"unauthorized"}` JSON，用户不知道去哪拿 token——现在顶层导航返回 HTML 引导页（token 在服务端永不过期，cookie 是 session 级、随浏览器会话销毁；打开终端 banner 里带 `?token=` 的地址即可重设 cookie），API 路径保持 JSON。
 - **`test_rpc_gui_sequence` 从 ~7 分钟提速到 ~37 秒**：fixture 模型从 `localhost:8080` 改指 `127.0.0.1:1`（立即 ECONNREFUSED）；会真发模型请求的测试里压小 connect 预算 / provider 重试 / agent 层重试——`global_single_threaded` 的 `async_limit = .nothing` 让 connect_guard 的 request/poll 赛跑退化成串行（poll 的 30s sleep 挡住 await），默认配置下每个 prompt 测试白等 30 秒+重试退避。顺带修 `headerCwd` 64KB 缓冲成功路径泄漏（SafeAllocator 抓到）。
 
-## [0.5.9] - 2026-12-25
 ## [0.5.9] - 2026-12-25
 
 两个 v0.5.8 回归修复（都是用户可感知的 TUI 体验问题）。
