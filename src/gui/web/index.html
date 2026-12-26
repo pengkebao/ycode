@@ -13,7 +13,10 @@
 <link rel="manifest" href="/manifest.webmanifest">
 </head>
 <body>
-<div id="banner" class="banner" hidden></div>
+<div id="banner" class="banner" hidden>
+  <span id="banner-text"></span>
+  <button class="banner-x" id="banner-close" title="关闭提示" aria-label="关闭提示">✕</button>
+</div>
 
 <!-- Confirm dialog (native <dialog>: focus trap, Esc, backdrop for free).
      Used by the sidebar "删除会话" action in place of window.confirm(). -->

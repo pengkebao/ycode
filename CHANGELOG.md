@@ -8,6 +8,8 @@
 
 ### 修复
 
+- **`ycode gui --host 0.0.0.0` 的 banner 直接列出局域网地址**：原来只有 loopback URL 加一句「用本机 LAN IP + 端口」——用户得自己跑 ifconfig 拼地址。现在启动时枚举本机私网 IPv4（10.x / 172.16-31.x / 192.168.x，POSIX getifaddrs + Windows GetAdaptersAddresses），每个打一行可直接打开的 `http://<lan-ip>:port/?token=…`。远程模式的「未加密连接」banner 变成**可关闭**（✕ 记住该文案，同一提示不再回来；换了 host 或真的上了 TLS 的新提示仍会显示）。
+
 - **移动端会话内容区去掉横向滚动**：内容本身没有超宽（全部 pre-wrap + break-word），横向条来自子像素/负 margin 伪溢出——手机浏览器对 1px 溢出也显示滚动条。`.transcript` 加 `overflow-x: hidden` 一刀切断（代码块自身的横向滚动不受影响，那是在块内部）；`.welcome` 的 `max-width: 72ch` 在窄屏（72ch ≈ 700px > 390px 视口）会撑出真溢出，改成 `min(72ch, calc(100% - 48px))`。
 
 - **下载保存名变成 file.txt**：下载按钮原来走 inline 类型的响应（text/*、pdf 等浏览器直接在标签页**渲染**而不是保存），移动浏览器此时的「另存」用 URL 末段猜名字——`/api/file?tag=…&p=…` 的末段就是字面 `file.txt`。修法：下载按钮的请求带 `&dl=1`，服务端强制 `Content-Disposition: attachment`（带 RFC 5987 中文文件名）；不带 `dl=1` 的预览行为保留（`.html`/`.svg` 仍不 inline 防 stored-XSS）。

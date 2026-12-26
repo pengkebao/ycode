@@ -641,10 +641,17 @@ export class Renderer {
       this.el.lockBanner.hidden = true;
     }
 
-    if (s.banner && !this.el.banner.textContent) {
-      this.el.banner.textContent = s.banner;
+    // The dismiss (✕) sets localStorage 'ycode.bannerDismissed' = the
+    // banner text: the SAME notice never comes back for the rest of the
+    // browser session (a NEW notice text — different host, actually-TLS —
+    // still shows). Text lives in #banner-text; #banner also holds the ✕.
+    const dismissKey = 'ycode.bannerDismissed';
+    const dismissed = localStorage.getItem(dismissKey);
+    if (s.banner && s.banner !== dismissed) {
+      const textEl = this.doc.getElementById('banner-text');
+      if (textEl) textEl.textContent = s.banner;
       this.el.banner.hidden = false;
-    } else if (!s.banner) {
+    } else if (!s.banner || s.banner === dismissed) {
       this.el.banner.hidden = true;
     }
   }

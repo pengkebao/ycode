@@ -982,10 +982,31 @@ fn runGui(
     const url = server.urlWith(display_host, &url_buf); // carries ?token= once; the server trades it for a cookie
     const base = server.baseUrlWith(display_host, &base_buf);
     std.debug.print("YCODE gui · {s}\n", .{base});
-    if (!std.mem.eql(u8, display_host, opts.host)) {
+    std.debug.print("  token {s}\n", .{server.token});
+    // Wildcard bind: print one ready-to-open URL per LAN interface. Without
+    // this the user had to run ifconfig/ipconfig themselves and hand-stitch
+    // the port onto the address.
+    const wildcard = std.mem.eql(u8, opts.host, "0.0.0.0") or std.mem.eql(u8, opts.host, "::") or std.mem.eql(u8, opts.host, "::0");
+    if (wildcard) {
+        var ips: [8][16]u8 = undefined;
+        const n = platform.lanIPv4s(alloc, &ips);
+        if (n > 0) {
+            std.debug.print("  LAN addresses:\n", .{});
+            for (ips[0..n]) |*ip| {
+                var url_lan: [256]u8 = undefined;
+                // ip is [16]u8 written by lanIPv4s via bufPrint — the
+                // padding NULs after the dotted quad must NOT be printed.
+                // Find the first NUL: bytes beyond it are stale padding.
+                const len = std.mem.indexOfScalar(u8, ip, 0) orelse ip.len;
+                const u = std.fmt.bufPrint(&url_lan, "http://{s}:{d}/?token={s}", .{ ip[0..len], server.bound_port, server.token }) catch continue;
+                std.debug.print("    {s}\n", .{u});
+            }
+        } else {
+            std.debug.print("  (no LAN IPv4 addresses found — use this machine's IP with port {d})\n", .{server.bound_port});
+        }
+    } else if (!std.mem.eql(u8, display_host, opts.host)) {
         std.debug.print("  (bound to {s}; from another device use this machine's LAN IP with port {d})\n", .{ opts.host, server.bound_port });
     }
-    std.debug.print("  token {s}\n", .{server.token});
     const remote = !std.mem.eql(u8, opts.host, "127.0.0.1") and !std.mem.eql(u8, opts.host, "localhost") and !std.mem.eql(u8, opts.host, "::1");
     if (remote) {
         // Fixed-width lines so the box lines up in any font.

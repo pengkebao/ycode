@@ -1545,6 +1545,15 @@ r.transcript = function () {
   }
 };
 
+// Dismissible cleartext/remote banner: remembers the DISMISSED TEXT, so a
+// different warning (bound host changed, actually went TLS) still shows.
+document.getElementById('banner-close').addEventListener('click', () => {
+  const el = document.getElementById('banner');
+  const text = document.getElementById('banner-text')?.textContent || '';
+  if (text) localStorage.setItem('ycode.bannerDismissed', text);
+  el.hidden = true;
+});
+
 boot();
 
 // Settings page (zcode-style): full-screen takeover. initSettings only wires

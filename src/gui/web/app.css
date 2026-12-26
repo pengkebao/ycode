@@ -152,9 +152,17 @@ button, select, textarea, input { font: inherit; color: inherit; }
 
 /* ---- banner (remote + cleartext) ---- */
 .banner {
+  display: flex; align-items: center; justify-content: center; gap: 10px;
   background: var(--warn-bar-bg); color: var(--warn-bar-fg); border-bottom: 1px solid var(--warning);
   padding: 6px 16px; font-size: 13px; text-align: center;
 }
+.banner-x {
+  flex: none; width: 20px; height: 20px;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: none; border: 0; border-radius: 4px; cursor: pointer;
+  color: inherit; opacity: .6; font-size: 12px; line-height: 1;
+}
+.banner-x:hover { opacity: 1; background: rgba(0,0,0,.12); }
 
 /* ---- shell ---- */
 .shell { display: grid; grid-template-columns: var(--side-w) 1fr var(--right-w); height: 100vh; }

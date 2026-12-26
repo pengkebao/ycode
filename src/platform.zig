@@ -1003,3 +1003,171 @@ const PosixSpawn = if (!is_windows) struct {
         };
     }
 } else struct {};
+
+/// Enumerate this machine's LAN IPv4 addresses (site-local / private ranges
+/// only: 10.x, 172.16-31.x, 192.168.x), skipping loopback. Used by
+/// `ycode gui --host 0.0.0.0` to print ready-to-open `http://<lan-ip>:port`
+/// URLs next to the loopback one, so the user does not have to dig the IP
+/// out of `ifconfig`. Returns dotted quads written into `buf` slices; count
+/// capped at `out.len`. Best-effort: errors → empty (the loopback URL still
+/// works; the list is a convenience).
+pub fn lanIPv4s(alloc: std.mem.Allocator, out: [][16]u8) usize {
+    if (builtin.os.tag == .windows) return lanIPv4sWindows(out);
+    return lanIPv4sPosix(alloc, out);
+}
+
+fn isPrivateV4(bytes: [4]u8) bool {
+    return bytes[0] == 10 or
+        (bytes[0] == 172 and bytes[1] >= 16 and bytes[1] <= 31) or
+        (bytes[0] == 192 and bytes[1] == 168);
+}
+
+fn lanIPv4sPosix(alloc: std.mem.Allocator, out: [][16]u8) usize {
+    const ifaddrs_c = struct {
+        // ifaddrs.h, linked via libc (build.zig link_libc = true).
+        // sockaddr layout DIFFERS: macOS/BSD prefix sa_len (u8) before
+        // family; Linux has family first as u16. Parse by OS.
+        const SockAddr = extern struct {
+            bytes: [16]u8,
+        };
+        extern "c" fn getifaddrs(ifap: *?*IfaRec) c_int;
+        extern "c" fn freeifaddrs(ifap: *IfaRec) void;
+        const IfaRec = extern struct {
+            next: ?*IfaRec,
+            name: ?[*:0]u8,
+            flags: c_uint,
+            addr: ?*SockAddr,
+            netmask: ?*SockAddr,
+        };
+    };
+    var head: ?*ifaddrs_c.IfaRec = null;
+    if (ifaddrs_c.getifaddrs(&head) != 0) return 0;
+    defer if (head) |h| ifaddrs_c.freeifaddrs(h);
+    var n: usize = 0;
+    var seen: [8][4]u8 = undefined;
+    var seen_n: usize = 0;
+    var cur: ?*ifaddrs_c.IfaRec = head;
+    const is_mac = builtin.os.tag == .macos;
+    while (cur) |rec| : (cur = rec.next) {
+        if (n >= out.len) break;
+        const sa = rec.addr orelse continue;
+        // AF_INET = 2. macOS: sa_len byte 0, sa_family byte 1. Linux:
+        // sa_family u16 at bytes 0..1.
+        const family: u16 = if (is_mac) sa.bytes[1] else std.mem.readInt(u16, sa.bytes[0..2], .little);
+        // sockaddr_in: sin_port (2 bytes) then sin_addr (4 bytes). macOS
+        // sa_len + sa_family = 2 bytes total, Linux sa_family = 2 bytes —
+        // BOTH put sin_addr at offset 4 (the earlier 5 was a miscount).
+        const off: usize = 4;
+        if (family != 2) continue;
+        // sockaddr_in: sin_port (2 bytes), sin_addr (4 bytes). macOS offset
+        // shifts by the sa_len prefix byte.
+        const b: [4]u8 = .{ sa.bytes[off], sa.bytes[off + 1], sa.bytes[off + 2], sa.bytes[off + 3] };
+        // Loopback (127.x) and non-private ranges are not what this list is
+        // for: the loopback URL is already printed separately.
+        if (b[0] == 127) continue;
+        if (!isPrivateV4(b)) continue;
+        var dup = false;
+        for (seen[0..seen_n]) |s| {
+            if (std.mem.eql(u8, &s, &b)) dup = true;
+        }
+        if (dup) continue;
+        if (seen_n < seen.len) {
+            seen[seen_n] = b;
+            seen_n += 1;
+        }
+        const quad = std.fmt.bufPrint(&out[n], "{d}.{d}.{d}.{d}", .{ b[0], b[1], b[2], b[3] }) catch continue;
+        _ = quad;
+        n += 1;
+    }
+    _ = alloc;
+    return n;
+}
+
+fn lanIPv4sWindows(out: [][16]u8) usize {
+    // GetAdaptersAddresses via winsock2 (ws2_32 linked for networking).
+    const k = struct {
+        const AF_INET: u16 = 2;
+        const SIZE: usize = 16 * 1024;
+        const SockAddrIn = extern struct {
+            family: u16,
+            port: u16,
+            addr: [4]u8,
+            zero: [8]u8,
+        };
+        const IpAdapterUnicastAddress = extern struct {
+            length: u32,
+            if_index: u32,
+            next: ?*IpAdapterUnicastAddress,
+            addr: ?*SockAddrIn,
+            // Remaining fields unused — declared to keep the layout honest.
+            prefix_origin: u32,
+            suffix_origin: u32,
+            dad_state: u32,
+            valid_lifetime: u32,
+            preferred_lifetime: u32,
+            lease_lifetime: u32,
+            on_link_prefix_length: u8,
+            unused: [3]u8,
+        };
+        const IpAdapterAddresses = extern struct {
+            next: ?*IpAdapterAddresses,
+            adapter_name: [*:0]u8,
+            // Platform-dependent union we do not use; pad generously and
+            // rely on `next` chain walking only.
+            friendly_name: ?[*:0]u16,
+            physical_address: ?[*:0]u8,
+            physical_address_length: u32,
+            flags: u32,
+            mtu: u32,
+            if_type: u32,
+            oper_status: u32,
+            ipv6_if_index: u32,
+            zone_indices: [16]u32,
+            first_unicast: ?*IpAdapterUnicastAddress,
+        };
+        extern "ws2_32" fn GetAdaptersAddresses(
+            family: u32,
+            flags: u32,
+            reserved: ?*anyopaque,
+            adapter_addresses: ?*anyopaque,
+            out_buf_len: *u32,
+        ) c_int; // long on Windows, but c_int matches the ABI here
+    };
+    const gpa = std.heap.page_allocator;
+    const buf = gpa.alloc(u8, k.SIZE) catch return 0;
+    defer gpa.free(buf);
+    var len: u32 = @intCast(buf.len);
+    // AF_INET (2) + GAA_FLAG_SKIP_ANYCAST|SKIP_MULTICAST|SKIP_DNS_SERVER (0x38)
+    const rc = k.GetAdaptersAddresses(2, 0x38, null, buf.ptr, &len);
+    if (rc != 0) return 0;
+    var adapter: ?*k.IpAdapterAddresses = @ptrCast(@alignCast(buf.ptr));
+    var n: usize = 0;
+    var seen: [8][4]u8 = undefined;
+    var seen_n: usize = 0;
+    while (adapter) |aa| : (adapter = aa.next) {
+        if (n >= out.len) break;
+        // OperStatus 1 = IfOperStatusUp.
+        if (aa.oper_status != 1) continue;
+        var ua: ?*k.IpAdapterUnicastAddress = aa.first_unicast;
+        while (ua) |u| : (ua = u.next) {
+            if (n >= out.len) break;
+            const sa = u.addr orelse continue;
+            if (sa.family != k.AF_INET) continue;
+            const b = sa.addr;
+            if (b[0] == 127) continue;
+            if (!isPrivateV4(b)) continue;
+            var dup = false;
+            for (seen[0..seen_n]) |s| {
+                if (std.mem.eql(u8, &s, &b)) dup = true;
+            }
+            if (dup) continue;
+            if (seen_n < seen.len) {
+                seen[seen_n] = b;
+                seen_n += 1;
+            }
+            _ = std.fmt.bufPrint(&out[n], "{d}.{d}.{d}.{d}", .{ b[0], b[1], b[2], b[3] }) catch continue;
+            n += 1;
+        }
+    }
+    return n;
+}
