@@ -875,6 +875,14 @@ fn runGui(
     /// Trust store (outlives the GUI): lets the web settings page resolve
     /// trust for projects other than the boot cwd (project switcher).
     trust_store: ?*trust.Store,
+    /// System-prompt knobs for session-prompt rebuilds (new session /
+    /// switch / model swap): same values the boot prompt was built with,
+    /// so the rebuilt <cwd>/<project_context> sections match.
+    prompt_flags: struct {
+        append_system_prompt: ?[]const u8,
+        system_prompt_override: ?[]const u8,
+        no_context_files: bool,
+    },
 ) void {
     // Console code page + VT: the banner (std.debug.print) writes UTF-8
     // bytes ("YCODE gui · …"), and on a Chinese Windows conhost the default
@@ -902,6 +910,13 @@ fn runGui(
     rpc.* = rpcmod.Rpc.init(alloc, io, session, cfg, sessions_dir, cwd_abs, std.Io.File.stdout());
     rpc.installContextGuard();
     rpc.installAbortFlag();
+    // Session-prompt rebuild flags (same knobs the boot prompt used): a
+    // session switch / new project re-renders <cwd> + <project_context>.
+    rpc.configureSystemPromptFlags(
+        prompt_flags.append_system_prompt,
+        prompt_flags.system_prompt_override,
+        prompt_flags.no_context_files,
+    );
     // One writer per session (spec §5.3): the GUI takes the session lock on
     // new/switch and re-checks it before every prompt; takeover rewrites it.
     rpc.configureLock(@import("src/core/session_lock.zig").Frontend.gui, @as(i64, platform.pid()));
@@ -2678,7 +2693,11 @@ pub fn main(init: std.process.Init) !void {
         // The GUI is non-interactive on this terminal and needs the MCP
         // handshake finished before the first prompt (same as print mode).
         if (mcp_connect) |*mc| mc.finish();
-        runGui(alloc, io, &session, &cfg, sessions_dir, cwd_abs, gui_opts, gui_no_browser, init.minimal.environ, home_dir, project_trusted, trust_store);
+        runGui(alloc, io, &session, &cfg, sessions_dir, cwd_abs, gui_opts, gui_no_browser, init.minimal.environ, home_dir, project_trusted, trust_store, .{
+            .append_system_prompt = append_system_prompt,
+            .system_prompt_override = system_prompt_override,
+            .no_context_files = skip_context_files,
+        });
         return;
     }
     if (print_mode) {

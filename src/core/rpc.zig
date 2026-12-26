@@ -154,6 +154,9 @@ pub const Rpc = struct {
     /// don't take --append-system-prompt in practice).
     append_system_prompt: ?[]const u8 = null,
     system_prompt_override: ?[]const u8 = null,
+    /// Set by main.zig (same flag as the boot prompt build): skips the
+    /// AGENTS.md/CLAUDE.md injection on every system-prompt rebuild.
+    no_context_files: bool = false,
 
     out_mutex: std.Io.Mutex = std.Io.Mutex.init,
     jobs: std.ArrayListUnmanaged(Job) = .empty,
@@ -214,6 +217,21 @@ pub const Rpc = struct {
     /// returned by value from init); the guard stores a pointer into it.
     pub fn installContextGuard(self: *Rpc) void {
         self.session.context_guard = &self.read_mutex;
+    }
+
+    /// System-prompt flags for rebuildSystemPrompt (main.zig wires them so a
+    /// session switch / new project rebuilds the prompt with the SAME knobs
+    /// the boot prompt was built with — the TUI carries these on TUI
+    /// itself; the RPC modes take them here).
+    pub fn configureSystemPromptFlags(
+        self: *Rpc,
+        append: ?[]const u8,
+        override: ?[]const u8,
+        no_context_files: bool,
+    ) void {
+        self.append_system_prompt = append;
+        self.system_prompt_override = override;
+        self.no_context_files = no_context_files;
     }
 
     /// Wire the per-session abort flag. MUST be called after the Rpc has
@@ -2209,6 +2227,11 @@ pub const Rpc = struct {
             return;
         };
         if (old) |o| o.deinit();
+        // The model sees <cwd> + <project_context> from the SYSTEM PROMPT,
+        // not from the tool exec dir (adoptStore only fixes the latter) —
+        // rebuild the prompt so a new project's AGENTS.md / cwd land on the
+        // next turn. Best-effort: a failure leaves the boot prompt.
+        self.rebuildSystemPrompt(st.cwd);
         self.emitHeader(st);
         self.ok(job.id, "new_session") catch {};
     }
@@ -4253,15 +4276,23 @@ pub const Rpc = struct {
         self.ok(id, op) catch {};
     }
 
-    /// pi 1.9.1: re-render the `<model>` section after a model switch
-    /// (diffSystemPromptSections + applySystemPromptPatch). Rebuilds the
-    /// prompt from the current tool/skill state and patches the context's
-    /// system message in place. Best-effort: a failure leaves the old
-    /// prompt, which only names the previous model.
-    fn patchModelSection(self: *Rpc) void {
+    /// Re-render the whole system prompt for a given cwd and patch the
+    /// context's system message in place. Rebuilds from the current tool/
+    /// skill state (pi /reload parity), so every section follows the
+    /// session: `<model>` after a model swap (pi 1.9.1), `<cwd>` +
+    /// `<project_context>` after a session switch / new project — without
+    /// this, adoptStore swaps the tool exec dir but the model keeps seeing
+    /// the boot cwd and the old project's AGENTS.md files.
+    ///
+    /// Best-effort: a failure leaves the old prompt (which at worst names
+    /// the previous model / cwd); the next turn still runs.
+    fn rebuildSystemPrompt(self: *Rpc, cwd: []const u8) void {
+        // Model identity: the live snapshot — for cwd-driven rebuilds
+        // applyRecordedModel has ALREADY swapped the live model to the one
+        // the session recorded, so the snapshot carries the right model
+        // either way (after a model swap, the snapshot IS the new model).
         const m = self.session.modelSnapshot().model;
-        const cwd = self.sessionCwd();
-        var skills_result = skills.discover(self.alloc, self.io, self.cfg.base_dir, cwd, self.home_dir, self.project_trusted) catch return;
+        var skills_result = skills.discover(self.alloc, self.io, self.cfg.base_dir, cwd, self.home_dir, self.projectTrustedFor(cwd)) catch return;
         defer skills_result.deinit(self.alloc);
         const block = skills.formatForPrompt(self.alloc, skills_result.skills) catch return;
         defer {
@@ -4273,9 +4304,18 @@ pub const Rpc = struct {
             if (!t.active) continue;
             tool_snippets.append(.{ .name = t.name, .snippet = t.description }) catch return;
         }
-        const new_prompt = sp.buildFromSnippets(self.alloc, self.io, tool_snippets.items, cwd, self.cfg.base_dir, self.append_system_prompt, self.system_prompt_override, block, .{ .name = m.name, .id = m.id, .provider = m.provider }) catch return;
+        const model_ref = sp.ModelRef{ .name = m.name, .id = m.id, .provider = m.provider };
+        const new_prompt = if (self.no_context_files)
+            sp.buildFromSnippetsNoContext(self.alloc, tool_snippets.items, cwd, self.append_system_prompt, self.system_prompt_override, block, model_ref) catch return
+        else
+            sp.buildFromSnippets(self.alloc, self.io, tool_snippets.items, cwd, self.cfg.base_dir, self.append_system_prompt, self.system_prompt_override, block, model_ref) catch return;
         defer self.alloc.free(new_prompt);
         self.session.setSystemPrompt(new_prompt) catch {};
+    }
+
+    /// pi 1.9.1: re-render the `<model>` section after a model switch.
+    fn patchModelSection(self: *Rpc) void {
+        self.rebuildSystemPrompt(self.sessionCwd());
     }
 
     fn cmdAvailableModels(self: *Rpc, job: *const Job) !void {
@@ -4667,6 +4707,10 @@ pub const Rpc = struct {
         };
         if (old) |o| o.deinit();
         self.applyRecordedModel(new_st) catch {};
+        // Same as cmdNewSession: <cwd> + <project_context> ride the system
+        // prompt, so a switch into another project must re-render them
+        // (applyRecordedModel only swaps the live model).
+        self.rebuildSystemPrompt(new_st.cwd);
         self.emitHeader(new_st);
         if (locked_holder) |h| {
             // rememberHolder takes ownership of h's strings (they live in

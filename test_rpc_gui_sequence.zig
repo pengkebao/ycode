@@ -195,6 +195,40 @@ test "new_session with a cwd, then switch back to the previous session" {
     try std.testing.expect(f.rpc.lock != null);
 }
 
+test "new_session / switch_session re-render the <cwd> system-prompt section" {
+    const alloc = std.testing.allocator;
+    const f = try initFixture(alloc);
+    defer {
+        f.deinit();
+        alloc.destroy(f);
+    }
+    var buf: [512]u8 = undefined;
+    // Boot prompt: fixture says "test" — the OLD bug left it untouched on
+    // adoptStore (only exec_ctx.cwd moved), so the model kept reading the
+    // boot cwd from <cwd> in the system prompt.
+    try std.testing.expectEqualStrings("test", f.session.context.system_prompt);
+
+    // New project: the prompt must be rebuilt with the NEW cwd section.
+    const proj = try std.fmt.allocPrint(alloc, "{s}/proj", .{f.rootPath()});
+    defer alloc.free(proj);
+    cmd(f, try std.fmt.bufPrint(&buf, "{{\"type\":\"new_session\",\"id\":\"1\",\"cwd\":\"{s}\"}}", .{proj}));
+    try std.testing.expectEqualStrings(proj, f.session.store.?.cwd);
+    try std.testing.expectEqualStrings(proj, f.session.exec_ctx.cwd);
+    try std.testing.expect(std.mem.indexOf(u8, f.session.context.system_prompt, "<cwd>\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, f.session.context.system_prompt, proj) != null);
+
+    // Switch back to A: the prompt must show A's cwd again (both session
+    // files carry root as cwd — writeSession writes the header with it).
+    cmd(f, try std.fmt.bufPrint(&buf, "{{\"type\":\"switch_session\",\"id\":\"2\",\"name\":\"{s}\"}}", .{f.path_a}));
+    try std.testing.expectEqualStrings(root_of(f), f.session.exec_ctx.cwd);
+    try std.testing.expect(std.mem.indexOf(u8, f.session.context.system_prompt, root_of(f)) != null);
+    try std.testing.expect(std.mem.indexOf(u8, f.session.context.system_prompt, proj) == null);
+}
+
+fn root_of(f: *Fixture) []const u8 {
+    return f.root[0..f.root_len];
+}
+
 test "user-reported sequence: switch → locked → takeover → switch → locked → takeover → switch" {
     const alloc = std.testing.allocator;
     const f = try initFixture(alloc);
