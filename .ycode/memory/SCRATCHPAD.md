@@ -1,0 +1,1 @@
+- [ ] 发 v0.5.6：含 edit 双重释放崩溃修复（59ab1c6，用户线上事故）+ Mermaid 渲染（8410f79）+ 删 Session share（59a0f46）。仅本地安装了 dev.6，GitHub/Gitee Release 和官网 dl 仍是会崩的 v0.5.5——建议尽快发版。
