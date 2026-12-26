@@ -476,8 +476,11 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 4p
 .tool.done .st { color: var(--success); }
 /* Took X.Xs: a footer row UNDER the block content (right-aligned dim
    small text) instead of squeezing the head line — on phones the head
-   already wraps, and the duration stole width from the command text. */
-.tool .tfoot { display: flex; justify-content: flex-end; padding: 0 10px 4px; }
+   already wraps, and the duration stole width from the command text.
+   The status (✓/✗ 失败/⟳) rides the same row, to the LEFT of the
+   duration (the head's .st span moved here too). */
+.tool .tfoot { display: flex; justify-content: flex-end; align-items: baseline; gap: 10px; padding: 0 10px 4px; }
+.tool .tfoot .st { font-size: 11px; flex: none; }
 .tool .tfoot .dur { color: var(--ink-dim); font-size: 11px; }
 .tool .tfoot:empty { display: none; }
 .tool .tfoot .dur:empty { display: none; }
