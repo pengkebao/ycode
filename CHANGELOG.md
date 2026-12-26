@@ -8,6 +8,8 @@
 
 ### 修复
 
+- **下载保存名变成 file.txt**：下载按钮原来走 inline 类型的响应（text/*、pdf 等浏览器直接在标签页**渲染**而不是保存），移动浏览器此时的「另存」用 URL 末段猜名字——`/api/file?tag=…&p=…` 的末段就是字面 `file.txt`。修法：下载按钮的请求带 `&dl=1`，服务端强制 `Content-Disposition: attachment`（带 RFC 5987 中文文件名）；不带 `dl=1` 的预览行为保留（`.html`/`.svg` 仍不 inline 防 stored-XSS）。
+
 - **移动端长按改名后列表滚动锁死**：`<dialog>` showModal→close 后 iOS Safari 的触摸路由不自动恢复（长按还可能唤起系统菜单加剧）。修法：dialog 关闭时 blur 活动元素并把焦点归还 `<body>`（重新锚定触摸）；长按 `pointerdown` 触发改名时 `preventDefault` + 行级 `contextmenu` 阻止（系统菜单不再和弹窗打架）；`touch-action: pan-y` + `overscroll-behavior: contain` 显式声明纵向滚动语义。另修长按改名后紧跟着的 `click` 会误触下载（加 longPressFired 抑制）。
 - **文件面板面包屑固定不滚**：「项目根 / 子目录」那行原来在滚动容器里，列表一长就被滚走。改成 sticky 顶部（`position: sticky; top: 0` + 背景色），滚动时目录切换始终可达。
 

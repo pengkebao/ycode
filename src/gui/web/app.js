@@ -1368,10 +1368,15 @@ document.getElementById('rtab-changes').addEventListener('click', () => showRigh
 r.onOpenDir = (path) => { state.filesPath = path; refreshFiles(); paint(); };
 r.onDownload = (path) => {
   const tag = state.activeTag || 0;
-  const url = `/api/file?tag=${tag}&p=${encodeURIComponent(path)}`;
+  // dl=1 forces Content-Disposition: attachment on the server. Without it
+  // text/pdf responses are marked inline: mobile browsers RENDER them in a
+  // tab, and the save-as fallback names the file after the URL ("file.txt")
+  // — the a[download] attribute alone does not win against inline on all
+  // mobile browsers. Same-origin + attachment + RFC 5987 filename* does.
+  const url = `/api/file?tag=${tag}&p=${encodeURIComponent(path)}&dl=1`;
   const a = document.createElement('a');
   a.href = url;
-  a.download = '';
+  a.download = path.split('/').pop();
   a.rel = 'noopener';
   document.body.appendChild(a);
   a.click();

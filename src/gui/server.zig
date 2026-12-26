@@ -776,6 +776,12 @@ pub const GuiServer = struct {
             try req.respond("{\"error\":\"bad_request\"}", .{ .status = .bad_request, .extra_headers = &common_headers });
             return true;
         };
+        // &dl=1: FORCE attachment. The download button always sends it —
+        // inline responses (text/*, pdf, images) make mobile browsers
+        // RENDER the file in a tab instead of saving it, and the "save"
+        // that path offers names the file after the URL ("file.txt"),
+        // ignoring the a[download] attribute.
+        const force_download = std.mem.indexOf(u8, raw_target, "dl=1") != null;
         const rel = self.filePanelPath(raw_target) orelse {
             try req.respond("{\"error\":\"bad_request\"}", .{ .status = .bad_request, .extra_headers = &common_headers });
             return true;
@@ -804,17 +810,21 @@ pub const GuiServer = struct {
         };
         defer self.alloc.free(data);
         const mime = mimeForPath(abs);
-        // Content-Disposition: inline for previewable types; attachment
-        // with an RFC 5987 filename* for downloads (the UTF-8 filename may
-        // be non-ASCII — download.attr(f).textContent decodes it).
+        // Content-Disposition ALWAYS carries the filename (RFC 5987
+        // filename* for the UTF-8 name): mobile browsers ignore an empty
+        // a[download] and fall back to the URL's last segment — which for
+        // /api/file?tag=…&p=… is the literal name "file.txt". inline keeps
+        // the browser rendering in-page; attachment downloads. dl=1 (the
+        // panel's download button) forces attachment even for inline types:
+        // a text/plain or pdf marked inline is RENDERED, not saved, and the
+        // save-as that path offers names it "file.txt".
         const base = std.fs.path.basename(abs);
         var disp_buf: [768]u8 = undefined;
-        const disposition: []const u8 = if (mime.inline_ok)
-            "inline"
-        else blk: {
+        const disposition: []const u8 = blk: {
             const enc = urlEncodePathComponent(self.alloc, base) catch "file";
             defer if (enc.len > 4) self.alloc.free(@constCast(enc));
-            break :blk std.fmt.bufPrint(&disp_buf, "attachment; filename*=UTF-8''{s}", .{enc}) catch "attachment";
+            const word = if (mime.inline_ok and !force_download) "inline" else "attachment";
+            break :blk std.fmt.bufPrint(&disp_buf, "{s}; filename*=UTF-8''{s}", .{ word, enc }) catch "inline";
         };
 
         // Bounded slurp cap lives above (the panel only previews 64 KiB;
