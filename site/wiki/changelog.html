@@ -41,6 +41,19 @@
 <p>所有显著变更都会记录在本文件。格式基于 <a href="https://keepachangelog.com/zh-CN/1.1.0/">Keep a Changelog</a>，</p>
 <p>版本号遵循 <a href="https://semver.org/lang/zh-CN/">语义化版本</a>。</p>
 <h2 id="Unreleased">[Unreleased]</h2>
+<h2 id="0.5.12">[0.5.12] - 2026-12-26</h2>
+<h3>修复</h3>
+<ul>
+<li><strong>新会话/切换会话后 AI 看到的还是启动目录的工作目录</strong>：<code>&lt;cwd&gt;</code> + <code>&lt;project_context&gt;</code> 段是 GUI 启动时用启动目录一次性渲染进 system prompt 的，<code>new_session</code>/<code>switch_session</code> 只 adoptStore（换 store + 工具执行目录），从不重建 prompt——模型读的是 system prompt 里的 <code>&lt;cwd&gt;</code>，工具跑的是 exec_ctx.cwd，两者脱节。新建项目才会暴露（旧项目下 AI 会自己跑 bash pwd 探出真目录，掩盖了问题）。修法：<code>rebuildSystemPrompt(cwd)</code> 全量重建（skills/tools/model/context 全从当前状态重读），cmdNewSession/cmdSwitchSession adopt 后调用；runGui 接 prompt_flags（与启动 prompt 同一套开关）。回归断言入 test_rpc_gui_sequence（217 全过）。</li>
+</ul>
+<h3>改进（移动端 Web）</h3>
+<ul>
+<li><strong>工具状态挪到 Took 同一行</strong>：<code>✓</code>/<code>✗ 失败</code>/<code>⟳</code> 从工具头右上角移到块底 <code>.tfoot</code>，在 <code>Took X.Xs</code> 左侧同行右对齐——手机窄屏头部不再被状态挤掉命令文字宽度。</li>
+<li><strong>去掉输入框工具栏的「＋ 对话」按钮</strong>：手机窄屏放不下；左上角「＋ 新会话」菜单（项目列表 + 输入新项目路径）功能覆盖。⌘⇧O 快捷键保留。</li>
+<li><strong>输入框内容被裁只露一行</strong>（内部滚动条）：autosize 只信 scrollHeight，真机上偏小（webfont fallback 行高、IME 未提交文本、取整差异）→ 内容在 textarea 内部滚动而不是撑高框。修法：canvas 逐字符宽度测量精确模拟 wrap 数真实渲染行数，取 max 兜底；IME composing 期间跳过（compositionend 后补）；上限 40vh→45vh。</li>
+<li><strong>输入框提示语统一短文案</strong>：placeholder 全局「输入消息…」（原来长文案在窄屏 wrap 2-3 行被裁、桌面也太长）；完整提示（@ 引用文件 · / 调用 skill · Shift+Enter 换行）移到 title tooltip。真凶在 render.js 的 paint() 每次重设——index.html 静态短文案 + render.js 默认分支改短，两处都改才生效。</li>
+<li><strong>移动端工具栏布局锁死</strong>：同样宽度下换会话/换模型整排重排（select 宽度跟选项文字长度变）。修法：#model/#thinking 固定比例 calc(58%-4px)/calc(42%-4px) + min-width:0 让长选项 ellipsis；固定两行——第一行模型+thinking，第二行上下文信息+审批。</li>
+</ul>
 <h2 id="0.5.11">[0.5.11] - 2026-12-26</h2>
 <h3>修复</h3>
 <ul>

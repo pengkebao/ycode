@@ -5,6 +5,21 @@
 
 ## [Unreleased]
 
+## [0.5.12] - 2026-12-26
+
+### 修复
+
+- **新会话/切换会话后 AI 看到的还是启动目录的工作目录**：`<cwd>` + `<project_context>` 段是 GUI 启动时用启动目录一次性渲染进 system prompt 的，`new_session`/`switch_session` 只 adoptStore（换 store + 工具执行目录），从不重建 prompt——模型读的是 system prompt 里的 `<cwd>`，工具跑的是 exec_ctx.cwd，两者脱节。新建项目才会暴露（旧项目下 AI 会自己跑 bash pwd 探出真目录，掩盖了问题）。修法：`rebuildSystemPrompt(cwd)` 全量重建（skills/tools/model/context 全从当前状态重读），cmdNewSession/cmdSwitchSession adopt 后调用；runGui 接 prompt_flags（与启动 prompt 同一套开关）。回归断言入 test_rpc_gui_sequence（217 全过）。
+
+### 改进（移动端 Web）
+
+- **工具状态挪到 Took 同一行**：`✓`/`✗ 失败`/`⟳` 从工具头右上角移到块底 `.tfoot`，在 `Took X.Xs` 左侧同行右对齐——手机窄屏头部不再被状态挤掉命令文字宽度。
+- **去掉输入框工具栏的「＋ 对话」按钮**：手机窄屏放不下；左上角「＋ 新会话」菜单（项目列表 + 输入新项目路径）功能覆盖。⌘⇧O 快捷键保留。
+- **输入框内容被裁只露一行**（内部滚动条）：autosize 只信 scrollHeight，真机上偏小（webfont fallback 行高、IME 未提交文本、取整差异）→ 内容在 textarea 内部滚动而不是撑高框。修法：canvas 逐字符宽度测量精确模拟 wrap 数真实渲染行数，取 max 兜底；IME composing 期间跳过（compositionend 后补）；上限 40vh→45vh。
+- **输入框提示语统一短文案**：placeholder 全局「输入消息…」（原来长文案在窄屏 wrap 2-3 行被裁、桌面也太长）；完整提示（@ 引用文件 · / 调用 skill · Shift+Enter 换行）移到 title tooltip。真凶在 render.js 的 paint() 每次重设——index.html 静态短文案 + render.js 默认分支改短，两处都改才生效。
+- **移动端工具栏布局锁死**：同样宽度下换会话/换模型整排重排（select 宽度跟选项文字长度变）。修法：#model/#thinking 固定比例 calc(58%-4px)/calc(42%-4px) + min-width:0 让长选项 ellipsis；固定两行——第一行模型+thinking，第二行上下文信息+审批。
+
+
 
 ## [0.5.11] - 2026-12-26
 
