@@ -1043,7 +1043,9 @@ function newChatHere() {
   hidePalette();
   newSession(cwd || undefined);
 }
-document.getElementById('new-chat').addEventListener('click', newChatHere);
+// The "＋ 对话" toolbar button is gone (the sidebar's 新会话 menu covers it
+// — it lists projects AND lets you type a new path); the ⌘⇧O shortcut and
+// the palette entries below still use newChatHere.
 window.addEventListener('keydown', (e) => {
   if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'o') { e.preventDefault(); newChatHere(); }
 });
