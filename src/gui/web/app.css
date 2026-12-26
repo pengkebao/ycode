@@ -763,11 +763,23 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 4p
   /* .shell.no-right has higher specificity than .shell — override both, or
      the grid stays 3-column and the chat column collapses to 0. */
   .shell, .shell.no-right { grid-template-columns: 1fr; }
-  /* Toolbar: two rows on narrow screens — selects share row 1, the small
-     action buttons + approval share row 2 (no more one-item-per-line). */
-  .toolbar .select { flex: 1 1 42%; max-width: none; }
+  /* Toolbar: two FIXED rows on narrow screens — model + thinking share
+     row 1, usage + approval row 2. The selects' width used to follow their
+     option TEXT (flex-basis 42% + width:auto content sizing), so switching
+     sessions/models re-wrapped the whole bar at the SAME viewport width
+     (user report: "同样的宽度下模型和think排列和长度都会变"). Fixed
+     proportions + flex-basis 100% (no content sizing) pin the layout: a
+     long option name ellipsizes instead of stealing the other select's
+     width. */
+  .toolbar .select { flex: 0 0 auto; width: auto; max-width: none; }
+  /* 58% + 42% = 100% would overflow by the 8px column gap and wrap — split
+     the gap: model 56%, thinking 44% minus nothing… simplest correct split:
+     calc(58% - 4px) + calc(42% - 4px) = 100% - 8px = one gap. */
+  #model { flex: 0 1 calc(58% - 4px); min-width: 0; }
+  #thinking { flex: 0 1 calc(42% - 4px); min-width: 0; }
   .toolbar .spacer { display: none; }
-  .toolbar .switch { white-space: nowrap; }
+  .toolbar .usage-bar { flex: 1 1 auto; min-width: 0; }
+  .toolbar .switch { white-space: nowrap; margin-left: auto; }
   .msg.assistant, .tool, .thinking { margin-left: 12px; margin-right: 12px; }
   .msg.user { padding-left: 12px; padding-right: 12px; }
   .composer-wrap { padding-left: 12px; padding-right: 12px; }
