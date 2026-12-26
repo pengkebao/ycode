@@ -163,6 +163,8 @@ p a, li a { color: var(--border); }
 .term-work .spin { color: #68747b; padding: 0 0.2em; background: var(--bg-term); }
 .term-work .label { padding: 0 0.2em; background: var(--bg-term); }
 .term-work .line { display: block; flex: 1 1 40%; min-width: 3em; height: 0; border-top: 1px solid #68747b; align-self: center; }
+/* 左线短、右线长：TUI 的 border 是「── ⠋ Working ────…」，左侧只留一小截 */
+.term-work .line:first-child { flex: 0 0 0.8em; min-width: 0; }
 /* 输入框：下边框 + 两行内容（上边框由 Working 线充当，文字再往下留一点） */
 .term-editor {
   border-bottom: 1px solid #68747b;
