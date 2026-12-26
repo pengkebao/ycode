@@ -7,25 +7,26 @@ ROOT = pathlib.Path(__file__).parent
 SIDEBAR = """  <div class="grp">入门</div>
   <a href="start.html"{s1}>快速开始</a>
   <a href="commands.html"{s2}>命令与快捷键</a>
+  <a href="gui.html"{s3}>浏览器 GUI</a>
   <div class="grp">配置</div>
-  <a href="config.html"{s3}>配置详解</a>
-  <a href="permissions.html"{s4}>权限门</a>
-  <a href="security.html"{s5}>信任与安全模型</a>
+  <a href="config.html"{s4}>配置详解</a>
+  <a href="permissions.html"{s5}>权限门</a>
+  <a href="security.html"{s6}>信任与安全模型</a>
   <div class="grp">扩展</div>
-  <a href="mcp.html"{s6}>MCP 服务器</a>
-  <a href="subagents.html"{s7}>Subagent 与 Skills</a>
+  <a href="mcp.html"{s7}>MCP 服务器</a>
+  <a href="subagents.html"{s8}>Subagent 与 Skills</a>
   <div class="grp">其他</div>
-  <a href="troubleshooting.html"{s8}>故障排查</a>
-  <a href="changelog.html"{s9}>更新日志</a>"""
+  <a href="troubleshooting.html"{s9}>故障排查</a>
+  <a href="changelog.html"{s10}>更新日志</a>"""
 
 
-ORDER = ["start.html", "commands.html", "config.html", "permissions.html",
+ORDER = ["start.html", "commands.html", "gui.html", "config.html", "permissions.html",
          "security.html", "mcp.html", "subagents.html", "troubleshooting.html",
          "changelog.html"]
 
 
 def page(slug, title, desc, body, pn_prev=None, pn_next=None):
-    marks = {f"s{i+1}": '' for i in range(9)}
+    marks = {f"s{i+1}": '' for i in range(len(ORDER))}
     marks[f"s{ORDER.index(slug)+1}"] = ' class="on"'
     side = SIDEBAR.format(**marks)
     prev = f'<a href="{pn_prev[0]}"><span class="dir">← 上一页</span>{pn_prev[1]}</a>' if pn_prev else '<span></span>'
@@ -237,6 +238,104 @@ PAGES["commands.html"] = page(
 <div class="note"><span class="tag">提示</span>运行中按 Enter 排队的消息会在当前工具调用结束后注入——这是 steering（转向），不是新回合。alt+Enter 的 follow-up 则严格等新回合。两者都可以用 alt+↑ 撤回。</div>
 """,
     pn_prev=("start.html", "快速开始"),
+    pn_next=("gui.html", "浏览器 GUI"),
+)
+
+# --------------------------------------------------------------- 3 gui
+PAGES["gui.html"] = page(
+    "gui.html", "浏览器 GUI", "ycode 网页界面：启动与 token、远程模式、文件面板、审批 Gate、设置页。",
+    """<h1>浏览器 GUI</h1>
+<p class="lede">同一个智能体，两种壳：<a href="start.html">TUI</a> 在终端里跑；<code>ycode gui</code> 把同样的会话、同样的配置搬到浏览器——手机上用、平板上看、或者终端被别的事占着的时候用。配置、会话、MCP、技能全部共用 <code>~/.ycode/</code>，不是一份独立的状态。</p>
+
+<h2>启动</h2>
+<pre><code>ycode gui                     <span class="cm"># 监听 127.0.0.1，随机端口，自动开浏览器</span>
+ycode gui --port 37215        <span class="cm"># 固定端口（长期服务/反代必须）</span>
+ycode gui --no-browser        <span class="cm"># 不开浏览器，只打印 URL</span>
+ycode gui --host 0.0.0.0      <span class="cm"># 远程模式：监听所有网卡</span>
+ycode gui -m GLM/zai-glm-5.3  <span class="cm"># 后面的参数原样传给主程序（模型/思考级等）</span></code></pre>
+<p>启动横幅打印三样东西：URL（带 <code>?token=</code>）、token 本体、通配绑定时的每个 LAN IP 一行。绑定 <code>0.0.0.0</code> 时终端还会打红框警告（无 TLS 明文）。<code>--port 0</code> 显式要随机端口；默认就是随机（[20000, 60000) 区间试到空闲为止）。</p>
+
+<h2>Token 与认证</h2>
+<table>
+<tr><th>方式</th><th>说明</th></tr>
+<tr><td>横幅 URL</td><td>打开带 <code>?token=…</code> 的地址 → 服务端 303 换成 HttpOnly Cookie 并回干净 URL，<strong>token 只出现在这一次导航</strong></td></tr>
+<tr><td>401 引导页</td><td>没带 token 直接访问 → 不是干巴巴的 JSON，而是一个 HTML 页告诉你「去终端横幅复制 URL」</td></tr>
+<tr><td>固定 token</td><td>环境变量 <code>YCODE_GUI_TOKEN</code>（32 位小写 hex）——常驻服务重启后 URL 不变；格式不对只警告并回退随机，<strong>不会变弱</strong></td></tr>
+<tr><td>API 调用</td><td>Cookie 或 <code>Authorization: Bearer</code> 都认</td></tr>
+</table>
+<p>通配绑定（<code>0.0.0.0</code>/<code>::</code>）时 Host 头无法固定、检查跳过——<strong>token 成为唯一的门</strong>，DNS rebinding 防御完全依赖它不被第三方页面读到（HttpOnly Cookie 兜底）。反代场景用 <code>--allow-hosts</code>/<code>--allow-origin</code> 白名单。</p>
+
+<h2>远程模式</h2>
+<p>从手机/平板/另一台电脑访问：横幅会列出本机每个 LAN IP + 端口，直接开。要点：</p>
+<ul>
+  <li><strong>没有 TLS 时一切明文</strong>——token、提示词、模型输出、工具结果全部裸奔。公网/不可信 Wi-Fi 必须挂反代（nginx 配置见仓库 <code>docs/remote.md</code>：SSE 要 <code>proxy_buffering off</code> + 长 <code>proxy_read_timeout</code>，HTTPS 下 Cookie 带 Secure、横幅自动消失）。</li>
+  <li>ycode 自己不监听 443，必须经代理终结 TLS。</li>
+  <li>没有用户账号：拿到 token 的任何人都是「你」。</li>
+</ul>
+
+<h2>界面结构</h2>
+<p>三栏布局（≤900px 收进抽屉）：左栏会话列表、中间对话区、右栏「文件 / 变更」两个 tab。顶栏有主题按钮（◐）、右栏开关（▤）、设置（⚙）。</p>
+
+<h3>对话区</h3>
+<ul>
+  <li>消息流：用户块（蓝底全宽）/ 助手块（markdown：标题、列表、表格、围栏代码块、行内码、链接）/ 工具块（绿底标题 + 可折叠输出）/ 思考块（可折叠）。</li>
+  <li><strong>工具块折叠预览</strong>（TUI 同款规则）：bash 显示尾部 5 行、edit 显示 diff 前 12 行、write 显示前 10 行、read 读图片直接内嵌缩略图（点击开灯箱）。</li>
+  <li><strong>代码块</strong>：长块默认折叠（「展开（N 行）」按钮），每块带复制按钮。</li>
+  <li><strong>@ 文件引用</strong>：行首打 <code>@</code> 弹文件搜索面板（<code>search_files</code>：git 跟踪 + 未跟踪文件模糊匹配）。</li>
+  <li><strong>/ 命令面板</strong>：行首打 <code>/</code> 列出全部命令（含发现的 <code>/skill:&lt;name&gt;</code>）；<code>/plan</code>、<code>/goal</code>、<code>/compact</code>、<code>/rewind</code> 由后端直接执行。</li>
+  <li><strong>输入框</strong>：Enter 发送；流式中 Enter = steering（转向，当前工具调用结束后注入）、alt/ctrl+Enter = follow-up（排队下一回合）；Shift+Enter 换行；拖拽/粘贴图片（最多 4 张，随消息发送）。</li>
+  <li><strong>状态</strong>：输入框上沿嵌 <code>── ⠹ 工作中 12s ──</code> 状态签（TUI 同款）；压缩上下文中显示「压缩上下文中…」。</li>
+  <li><strong>工具栏</strong>：模型下拉（按 provider 分组、识图能力标注）、思考等级下拉、用量条（↑↓ R 缓存 $ 费用 %/窗口）、审批开关。</li>
+  <li><strong>计划模式</strong>：发 <code>/plan</code> 切换，标题旁出现 <code>planning</code> 徽章。</li>
+</ul>
+
+<h3>右栏 · 文件</h3>
+<ul>
+  <li>浏览当前项目（按 tab 各自的会话路由，多标签各看各的）：面包屑、目录优先、大小显示。</li>
+  <li>下载（<code>dl=1</code> 强制 attachment，移动端不会被浏览器渲染掉）、上传（≤256MiB，重名自动 <code>name(1).ext</code>）、改名（重名自动编号）。</li>
+  <li>触屏：点行=下载/进目录，长按=改名；桌面：图标悬停显示。</li>
+  <li><strong>安全</strong>：路径校验只认项目根（绝对路径、<code>..</code>、盘符/UNC 全拒）；下载时 .html/.svg 故意不 inline（防存储型 XSS），其余文本/图片/pdf 可预览。</li>
+</ul>
+
+<h3>右栏 · 变更</h3>
+<ul>
+  <li>本会话改动的文件列表（git 工作树对比），每文件可看 diff、单独撤销；「全部撤销」有确认框。</li>
+  <li>撤销实现：tracked → <code>git checkout HEAD --</code>；untracked → <code>git clean -f --</code>。非 git 目录显示「无法对比差异」。</li>
+</ul>
+
+<h3>左栏 · 会话</h3>
+<ul>
+  <li>按项目分组（回退平铺），运行中的会话显示转圈（压缩中显示 ✂），运行中不可删。</li>
+  <li>删除走确认框 → 移入回收站（<strong>项目文件不受影响</strong>），设置 → 回收站可还原或彻底删除。</li>
+  <li>顶部「＋ 新会话」：列出已有项目（点选即在该目录开会话），也可输入新路径直接建。</li>
+</ul>
+
+<h3>设置页（⚙）</h3>
+<p>全屏接管式设置，10 个分区：常规 / 外观 / 模型设置 / 记忆 / 工具 / MCP 服务器 / 技能 / 子代理 / 项目设置 / 回收站 / 关于。<strong>每项改动即时保存</strong>（写回 settings.json，TUI 读同一份）；深链 <code>#settings/&lt;分区&gt;</code> 可分享。</p>
+
+<h2>审批 Gate</h2>
+<p>工具栏的「审批」开关打开后，会改世界的工具（bash / write / edit …）在 <code>pre_tool_call</code> 处停住，等浏览器点<strong>允许 / 拒绝</strong>；只读工具（read / grep / ls / find / glob / web_fetch / web_search）永不暂停。关开关时所有挂起调用自动放行。审批等待时：页面可见 → 工具块内联按钮；页面不可见/失焦 → 系统通知（无通知 API 则页内黄条兜底）。</p>
+
+<h2>会话锁</h2>
+<p>同一台机器上 TUI / 另一个 <code>ycode gui</code> 进程会抢同一个会话锁——后开的浏览器进<strong>只读</strong>模式（横幅提示「此会话正在 XX 中使用」），点「接管」可抢过来。跨设备访问的是同一个进程，所以多个浏览器看到同一个会话状态——这是设计意图（像 VS Code Server），不是 bug。</p>
+
+<h2>通知</h2>
+<p>回合完成（agent_end）和等待审批时，页面<strong>不可见或失焦</strong>才发系统通知（每回合至多一次；审批按 callId 去重）。页面可见且聚焦时用户本来就看着流式输出，不发。</p>
+
+<h2>PWA 与离线</h2>
+<p>manifest + Service Worker：应用壳（JS/CSS/图标）预缓存，网络优先、离线回落缓存副本；<code>/api/*</code> 永不拦截（SSE/RPC 必须实时）。SW 的版本号带 <strong>boot 时间戳</strong>——每次重启二进制 worker 字节都不同，浏览器自动重装新壳，不会卡在旧构建上。仅 secure context（https/localhost）注册 SW。</p>
+
+<h2>零模型引导</h2>
+<p>还没配任何模型时打开 GUI：欢迎区显示引导卡（「终端里 <code>ycode</code> → <code>/login</code>」），配好后刷新即可——不报错、不拦截。</p>
+
+<h2>已知限制</h2>
+<ul>
+  <li>不支持直接 TLS——必须经反代（ycode 只监听 HTTP）。</li>
+  <li>没有用户体系：token = 身份。</li>
+  <li>平板输入 32 位 token 麻烦——复制粘贴横幅 URL 最省事。</li>
+</ul>
+""",
+    pn_prev=("commands.html", "命令与快捷键"),
     pn_next=("config.html", "配置详解"),
 )
 
@@ -359,7 +458,7 @@ Web 设置页在「常规」section 的「凭据豁免」开关，改完即热�
 </table>
 <p>结果协议：stdout 是结果文本；非零退出码 → 工具报错并附 stderr。同文件 <code>"env": { "KEY": "..." }</code> 注入环境变量（支持字面量 / <code>$ENV</code> / <code>!cmd</code>）。保存后 <code>/reload</code> 或重启生效。commandTools 与 bash 一样受<a href="permissions.html">权限规则</a>约束。</p>
 """,
-    pn_prev=("commands.html", "命令与快捷键"),
+    pn_prev=("gui.html", "浏览器 GUI"),
     pn_next=("permissions.html", "权限门"),
 )
 
