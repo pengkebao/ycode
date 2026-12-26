@@ -553,13 +553,23 @@ fn requestWatchdog(self: *Server, stop: *std.atomic.Value(bool), deadline_ns: i9
     while (!stop.load(.acquire)) {
         std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(10), .real) catch return;
         if (std.Io.Timestamp.now(self.io, .awake).nanoseconds >= deadline_ns) {
-            // Send SIGTERM to the child WITHOUT reaping: the pipes close so
-            // the blocked read returns EOF, and the main thread's
-            // teardownProcess does the kill+wait (a zombie tolerates kill,
-            // and wait4 then reaps it — no double-reap panic).
+            // Kill the child WITHOUT reaping: the pipes close so the blocked
+            // read returns EOF, and the main thread's teardownProcess does
+            // the kill+wait (a zombie tolerates kill, and wait4 then reaps
+            // it — no double-reap panic). Platform split: POSIX signal vs
+            // Windows TerminateProcess (child.id is HANDLE there).
             if (self.child) |*c| {
-                if (c.id) |pid| {
-                    std.posix.kill(@intCast(pid), .TERM) catch {};
+                switch (@import("builtin").os.tag) {
+                    .windows => {
+                        if (c.id) |h| {
+                            _ = std.os.windows.ntdll.NtTerminateProcess(h, @enumFromInt(1));
+                        }
+                    },
+                    else => {
+                        if (c.id) |pid| {
+                            std.posix.kill(@intCast(pid), .TERM) catch {};
+                        }
+                    },
                 }
             }
             return;
