@@ -1125,7 +1125,7 @@ fn lanIPv4sWindows(out: [][16]u8) usize {
             zone_indices: [16]u32,
             first_unicast: ?*IpAdapterUnicastAddress,
         };
-        extern "ws2_32" fn GetAdaptersAddresses(
+        extern "iphlpapi" fn GetAdaptersAddresses(
             family: u32,
             flags: u32,
             reserved: ?*anyopaque,
