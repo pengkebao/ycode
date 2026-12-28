@@ -1651,12 +1651,32 @@ document.getElementById('transcript').addEventListener('click', () => {
 });
 
 // copy buttons on code blocks (delegated: blocks are re-rendered)
-document.getElementById('transcript').addEventListener('click', (e) => {
+// navigator.clipboard exists ONLY in secure contexts (HTTPS / localhost).
+// Over LAN HTTP (phone / another machine) it is undefined — the old
+// `?.writeText()` silently did nothing while the button still flashed
+// 「已复制」. Fallback: a temporary textarea + document.execCommand('copy'),
+// which works on plain HTTP. If BOTH paths fail, the button says so.
+async function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    try { await navigator.clipboard.writeText(text); return true; } catch {}
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+    document.body.appendChild(ta);
+    ta.focus(); ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch { return false; }
+}
+document.getElementById('transcript').addEventListener('click', async (e) => {
   const b = e.target.closest('.copy-code');
   if (!b) return;
   const code = b.parentElement.querySelector('code')?.textContent || '';
-  navigator.clipboard?.writeText(code);
-  b.textContent = '已复制';
+  const ok = await copyText(code);
+  b.textContent = ok ? '已复制' : '复制失败';
   setTimeout(() => { b.textContent = '复制'; }, 1200);
 });
 

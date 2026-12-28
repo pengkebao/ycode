@@ -1,5 +1,12 @@
 // Minimal markdown → safe HTML. Escapes everything first, then applies a
 // small set of block and inline rules. No raw HTML ever passes through.
+//
+// Supported block syntax: fenced code (``` with language tag), headings,
+// unordered/ordered lists (NESTED, by indent), task lists (- [ ]/- [x]),
+// blockquotes (> , with lazy continuation), thematic breaks (--- *** ___),
+// GFM tables. Inline: `code`, **bold**, *italic*, ~~strike~~, links, and
+// bare-www autolinks. Everything is escaped before rules apply, so raw
+// HTML/JS in the source can never reach the DOM.
 
 export function renderMarkdown(src) {
   const lines = src.replace(/\r\n?/g, '\n').split('\n');
@@ -13,6 +20,74 @@ export function renderMarkdown(src) {
     para = [];
   };
 
+  // List parser: runs on a SLICE of lines starting at the first list item,
+  // collects nested items by indent into a tree, returns [html, nextIndex].
+  // A list ends at a blank line followed by a non-indented, non-list line,
+  // or at any non-indented non-list line directly.
+  const parseList = (start, baseIndent) => {
+    const ordered = /^\s*\d+\./.test(lines[start]);
+    // items[i] = {task, html, children}; children are sub-items whose
+    // marker indent is deeper than their parent's.
+    const parseItems = (from, minIndent) => {
+      const items = [];
+      let j = from;
+      while (j < lines.length) {
+        const raw = lines[j];
+        if (raw.trim() === '') {
+          // Blank inside a list: an indented/list line after it continues
+          // (loose list); anything else closes this level.
+          const nxt = lines[j + 1];
+          if (nxt !== undefined && (nxt.trim() === '' || indentOf(nxt) > minIndent || /^\s*(?:[-*+]|\d+\.)\s/.test(nxt))) { j++; continue; }
+          break;
+        }
+        const m = raw.match(/^(\s*)([-*+]|\d+\.)\s+(.*)$/);
+        const ind = indentOf(raw);
+        if (!m || ind < minIndent) break; // dedented non-list line ends the level
+        if (ind > minIndent) {
+          // Deeper marker: hand the rest to a recursive level that hangs off
+          // the PREVIOUS item's children.
+          if (items.length) {
+            const [kids, next] = parseItems(j, ind);
+            items[items.length - 1].children.push(...kids);
+            j = next;
+            continue;
+          }
+          break; // deeper marker with no parent item — malformed, stop
+        }
+        // Same-level item.
+        const task = m[3].match(/^\[([ xX])\]\s+(.*)$/);
+        items.push({
+          task: task ? (task[1].toLowerCase() === 'x' ? 'x' : ' ') : null,
+          html: inline(task ? task[2] : m[3]),
+          children: [],
+        });
+        j++;
+      }
+      return [items, j];
+    };
+    const [items, next] = parseItems(start, baseIndent);
+    const render = (its, top) => {
+      const anyTask = its.some((it) => it.task != null);
+      const lis = its.map((it) => {
+        const head = it.task != null
+          ? `<input type="checkbox" disabled${it.task === 'x' ? ' checked' : ''}> `
+          : '';
+        const kids = it.children.length ? render(it.children, false) : '';
+        return `<li>${head}${it.html}${kids}</li>`;
+      });
+      const tag = top && ordered ? 'ol' : 'ul';
+      return `<${tag}${anyTask ? ' class="tasklist"' : ''}>${lis.join('')}</${tag}>`;
+    };
+    return [render(items, true), next];
+  };
+
+  const indentOf = (s) => {
+    const m = s.match(/^[ \t]*/);
+    let n = 0;
+    for (const ch of m[0]) n += ch === '\t' ? 4 : 1;
+    return n;
+  };
+
   while (i < lines.length) {
     const line = lines[i];
 
@@ -24,7 +99,7 @@ export function renderMarkdown(src) {
       const code = [];
       i++;
       while (i < lines.length && !/^```\s*$/.test(lines[i])) code.push(lines[i++]);
-      i++; // closing fence
+      i++; // closing fence (may be missing while streaming — safe: code runs to end)
       const escaped = esc(code.join('\n'));
       const copy = `<button class="copy-code" type="button" aria-label="复制代码">复制</button>`;
       // Long code blocks fold by default (pi TUI keeps scrollback compact);
@@ -45,19 +120,38 @@ export function renderMarkdown(src) {
       continue;
     }
 
-    // list (unordered / ordered), simple one level
-    const li = line.match(/^(\s*)([-*]|\d+\.)\s+(.*)$/);
-    if (li) {
+    // thematic break: --- *** ___ (3+, spaces allowed) — BEFORE list parsing
+    // so "---" doesn't need a space-after-marker disambiguation.
+    if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
       flushPara();
-      const ordered = /\d/.test(li[2]);
-      const items = [];
-      while (i < lines.length) {
-        const m = lines[i].match(/^(\s*)([-*]|\d+\.)\s+(.*)$/);
-        if (!m) break;
-        items.push(`<li>${inline(m[3])}</li>`);
+      out.push('<hr>');
+      i++;
+      continue;
+    }
+
+    // blockquote: consecutive ">" lines (lazy continuation joins them), one
+    // level deep — nested "> >" renders as nested quotes via recursion.
+    if (/^\s*>/.test(line)) {
+      flushPara();
+      const quote = [];
+      while (i < lines.length && /^\s*>/.test(lines[i])) {
+        quote.push(lines[i].replace(/^\s*>\s?/, ''));
         i++;
       }
-      out.push(`<${ordered ? 'ol' : 'ul'}>${items.join('')}</${ordered ? 'ol' : 'ul'}>`);
+      // Recurse for nesting: a quote body that itself starts with ">" becomes
+      // a nested blockquote through renderMarkdown's own block loop.
+      out.push(`<blockquote>${renderMarkdown(quote.join('\n'))}</blockquote>`);
+      continue;
+    }
+
+    // list (unordered / ordered, NESTED, with GFM task items)
+    const li0 = line.match(/^(\s*)([-*+]|\d+\.)\s+(.*)$/);
+    if (li0) {
+      flushPara();
+      const baseIndent = indentOf(line);
+      const [html, next] = parseList(i, baseIndent);
+      out.push(html);
+      i = next;
       continue;
     }
 
@@ -112,7 +206,12 @@ function fmt(s) {
   return esc(s)
     .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
     .replace(/(^|[^*\w])\*(?!\s)([^*\n]+?)(?<!\s)\*(?![*\w])/g, '$1<em>$2</em>')
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+    .replace(/~~([^~\n]+)~~/g, '<del>$1</del>')
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+    // bare www./https URLs → links (no scheme-required form second, so
+    // markdown links above are already consumed and never double-matched)
+    .replace(/(^|[\s(])((?:https?:\/\/|www\.)[^\s<>()]+[^\s<>().,;:!?'"）】》])/g,
+      (m0, pre, url) => `${pre}<a href="${url.startsWith('www.') ? 'https://' + url : url}" target="_blank" rel="noopener">${url}</a>`);
 }
 
 function esc(s) {
