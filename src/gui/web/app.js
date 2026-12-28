@@ -1362,7 +1362,13 @@ r.onLoadOlder = () => {
   if (state.streaming) return;
   loadingOlder = true;
   state.loadingOlder = true;
-  rpc('get_messages', { limit: PAGE_SIZE, before_count: state.windowStart })
+  // before_count is measured FROM THE LEAF (server semantics): the older
+  // page's END sits `before_count` messages before the newest message, i.e.
+  // at absolute index `windowStart`. Passing windowStart itself made the
+  // server compute end = total - windowStart — the FIRST page came back as
+  // the OLDEST messages [0..300), the newest page slid out of view, and the
+  // next request found windowStart=0 → "load older" stopped after one page.
+  rpc('get_messages', { limit: PAGE_SIZE, before_count: state.totalCount - state.windowStart })
     .then((r2) => {
       if (r2.success) {
         reduce(state, r2);
