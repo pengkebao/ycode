@@ -1356,6 +1356,9 @@ r.onLoadOlder = () => {
   if (loadingOlder) return;
   if (state.windowStart <= 0) return; // already at the very top of history
   if (state.totalCount != null && state.windowStart >= state.totalCount) return;
+  // Streaming: a prepend mid-stream fights the paint pipeline (each new
+  // chunk pins the viewport while the anchor correction scrolls up) — the
+  // newest message slid out of view. Wait for the turn to settle.
   if (state.streaming) return;
   loadingOlder = true;
   state.loadingOlder = true;

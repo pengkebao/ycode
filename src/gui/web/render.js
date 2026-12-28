@@ -132,6 +132,14 @@ export class Renderer {
     const { transcript, welcome } = this.el;
     const items = this.state.messages;
     welcome.hidden = items.length > 0 && !this.state.zeroModel;
+    // Capture the viewport state from BEFORE this paint so a history
+    // prepend can restore it even when the scroll anchor misses: an image
+    // that loads late, a lazy-loaded block, or a mid-gesture scroll can all
+    // make the recorded anchor height a lie (the user's report: after
+    // loading older pages the newest message slid out of view below).
+    const prevScrollTop = transcript.scrollTop;
+    const prevScrollHeight = transcript.scrollHeight;
+    const prevClientHeight = transcript.clientHeight;
     // History pagination control: visible while the window's top is not the
     // true beginning of the transcript.
     const lo = this.doc.getElementById('load-older');
@@ -190,18 +198,40 @@ export class Renderer {
       this.patch(item, node);
       prev = node;
     }
-    if (prepended > 0 && anchorNode && anchorNode.isConnected) {
+    if (prepended > 0) {
       // Keep the anchor at the same viewport position: new content grows
       // ABOVE it, so scroll down by the growth. Instant (no smooth) — the
       // user is mid-gesture on the scrollbar.
-      const delta = anchorNode.getBoundingClientRect().top - anchorTop;
-      if (delta !== 0) {
+      if (anchorNode && anchorNode.isConnected) {
+        const delta = anchorNode.getBoundingClientRect().top - anchorTop;
+        if (delta !== 0) {
+          const prevB = transcript.style.scrollBehavior;
+          transcript.style.scrollBehavior = 'auto';
+          transcript.scrollTop += delta;
+          transcript.style.scrollBehavior = prevB;
+        }
+      }
+      // Bottom-of-window guard: the user scrolled UP to read history, so
+      // they were NEVER pinned to the bottom. After the prepend the newest
+      // message is still the last node; if the anchor correction left the
+      // viewport showing LESS bottom margin than before (content slid out),
+      // restore the absolute bottom-relative position so the newest message
+      // stays exactly as visible as it was. Only fires when the anchor
+      // math fell short — a correct anchor already passes this check.
+      const prevBottomGap = prevScrollHeight - prevScrollTop - prevClientHeight;
+      const nowBottomGap = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight;
+      if (prevBottomGap < nowBottomGap) {
         const prevB = transcript.style.scrollBehavior;
         transcript.style.scrollBehavior = 'auto';
-        transcript.scrollTop += delta;
+        transcript.scrollTop = transcript.scrollHeight - prevClientHeight - prevBottomGap;
         transcript.style.scrollBehavior = prevB;
       }
       this.state.loadingOlder = false;
+      // The prepend owns the scroll position for this paint: a stream
+      // chunk arriving in the same frame must not pull the viewport to the
+      // bottom (that's exactly the "newest page gone after loading older"
+      // report).
+      this._skipNextScroll = true;
     }
     if (this.state.jumpToLatest) {
       // History load (switch/resync): land on the newest message. Setting
@@ -580,6 +610,10 @@ export class Renderer {
 
   scroll() {
     const t = this.el.transcript;
+    // A history prepend just grew content ABOVE the viewport; scroll()
+    // would jump to the newest message and erase it from view. Skip while
+    // the prepend anchor correction owns the scroll position (one paint).
+    if (this._skipNextScroll) { this._skipNextScroll = false; return; }
     if (this.pinned) {
       // Jump instantly: `.transcript { scroll-behavior: smooth }` turns the
       // assignment into a ~300ms animation, and a new stream chunk mid-glide
