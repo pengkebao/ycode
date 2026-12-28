@@ -138,10 +138,11 @@ export function endAssistant(state) {
 export function beginTool(state, id, name, argsJson) {
   let t = state.messages.find((x) => x.kind === 'tool' && x.callId === id);
   if (!t) {
-    t = { id: nid(), kind: 'tool', callId: id, name, args: argsJson || '', output: '', status: 'running', dur: null };
+    t = { id: nid(), kind: 'tool', callId: id, name, args: argsJson || '', output: '', status: 'running', dur: null, startedAt: Date.now() };
     state.messages.push(t);
   } else {
     t.status = 'running';
+    if (!t.startedAt) t.startedAt = Date.now();
   }
   return t;
 }
@@ -443,6 +444,9 @@ export function reduce(state, ev) {
             if (flushed && flushed.text) state.flushedTextIds.add(flushed.id);
           }
           beginTool(state, a.id, a.toolName || a.name || '', '');
+          // beginTool stamps t.startedAt = Date.now() — the live Elapsed
+          // timer in render.js computes from it (TUI parity: tool_block's
+          // now_ms - started_ms).
           return;
         case 'toolcall_delta':
           appendToolArgs(state, a.id, a.delta || '');

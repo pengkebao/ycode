@@ -458,10 +458,14 @@ export class Renderer {
     }
   }
 
-  patchTool(item, node) {
-    const p = this.parts.get(item.id) || {};
+  patchTool(item, node, p) {
+    p = p || this.parts.get(item.id) || {};
     // Output preview changes as the result lands; the full key covers it.
-    const key = `${item.status}|${item.dur}|${item.args}|${item.name}|${(item.output || '').length}|${this.expanded.has(item.callId)}`;
+    // The trailing timer bucket makes RUNNING tools repaint once a second
+    // (Date.now()/1000 floor) so the live Elapsed label ticks — other
+    // statuses share a constant bucket (no extra repaints).
+    const tbucket = item.status === 'running' ? Math.floor(Date.now() / 1000) : 0;
+    const key = `${item.status}|${item.dur}|${item.args}|${item.name}|${(item.output || '').length}|${this.expanded.has(item.callId)}|${tbucket}`;
     if (this.renderedText.get(item.id) !== key) {
       node.className = `tool ${item.status}`;
       p.thead.innerHTML = toolHeadHtml(item);
@@ -480,8 +484,15 @@ export class Renderer {
         item.status === 'pending' ? '等待审批' :
         item.status === 'failed' ? '✗ 失败' : '✓';
       st.classList.toggle('spin', item.status === 'running');
-      // pi/TUI wording: 'Took X.Xs' (only once a duration is known).
-      p.dur.textContent = item.dur != null ? `Took ${(item.dur / 1000).toFixed(1)}s` : '';
+      // pi/TUI tool_block wording: live `Elapsed X.Xs` while running (from
+      // the tool's start timestamp, ticking once a second via tbucket);
+      // final `Took X.Xs` once the duration is known. Same formatDuration
+      // rules as tool_block.zig: <60s → X.Xs, <1h → Xm Ys, else Xh Ym Ys.
+      if (item.status === 'running' && item.startedAt) {
+        p.dur.textContent = `Elapsed ${formatDuration(Date.now() - item.startedAt)}`;
+      } else {
+        p.dur.textContent = item.dur != null ? `Took ${formatDuration(item.dur)}` : '';
+      }
       this.renderedText.set(item.id, key);
     }
     // Always sync the fold: the collapse path used to skip this (the key
@@ -1301,6 +1312,22 @@ function tesc(s) { const d = document.createElement('div'); d.textContent = s ==
 
 function argsOf(a) { try { return JSON.parse(a || '{}'); } catch { return {}; } }
 function trunc(s, n) { s = String(s == null ? '' : s); return s.length > n ? s.slice(0, n - 1) + '…' : s; }
+
+// Duration formatting, same rules as tool_block.zig formatDuration (TUI
+// parity): <60s → `X.Xs` (tenths, rounded half-up), <1h → `Xm Ys`, else
+// `Xh Ym Ys`. Drives the live `Elapsed` label on running tool rows.
+function formatDuration(ms) {
+  if (ms == null || ms < 0) return '?';
+  const seconds = Math.floor(ms / 1000);
+  if (seconds < 60) {
+    const tenths = Math.floor((ms + 50) / 100);
+    return `${Math.floor(tenths / 10)}.${tenths % 10}s`;
+  }
+  const minutes = Math.floor(seconds / 60);
+  const rest = seconds % 60;
+  if (minutes < 60) return `${minutes}m ${rest}s`;
+  return `${Math.floor(minutes / 60)}h ${minutes % 60}m ${rest}s`;
+}
 function linesOf(s) { return String(s == null ? '' : s).replace(/\s+$/, '').split('\n'); }
 
 // TUI header per tool (tool_block.zig renderers)
