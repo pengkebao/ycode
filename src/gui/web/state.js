@@ -64,6 +64,14 @@ export const initialState = () => ({
   totalCount: null,
   prependedCount: 0,
   loadingOlder: false,     // an "load older" RPC is in flight (guard re-entry)
+  // _olderReq = snapshot of the window at the moment an "load older" request
+  // was issued: {windowStart, totalCount}. The response's isOlderPage check
+  // uses THIS snapshot, not the live state.windowStart — a resync() (or any
+  // other REPLACE-path response) landing mid-flight rewrote windowStart,
+  // and the prepend response then compared against the rewritten value and
+  // took the REPLACE branch, wiping the first page. Snapshot pins the
+  // comparison to the window the request was actually asked about.
+  _olderReq: null,
 });
 
 
@@ -75,6 +83,7 @@ function resetTranscriptWindow(state) {
   state.totalCount = null;
   state.prependedCount = 0;
   state.loadingOlder = false;
+  state._olderReq = null;
 }
 
 // ---- transcript item constructors --------------------------------------
@@ -202,6 +211,31 @@ export function endThinking(state) {
 // ---- the reducer --------------------------------------------------------
 
 export function reduce(state, ev) {
+  // Response dedup: every RPC response reaches the view TWICE — once via the
+  // SSE stream (es.onmessage → reduce) and once via the rpc() Promise chain
+  // (`rpc(...).then(r => reduce(state, r))`). Idempotent reducers hid this
+  // for most commands, but get_messages is NOT idempotent: an "load older"
+  // response PREPENDS on the first pass and — arriving again with the
+  // snapshot already cleared and windowStart already advanced — took the
+  // REPLACE branch, wiping both pages down to the single older page (the
+  // user's report: the newest message vanished and the scrollbar sat at the
+  // bottom after one "load older" click). RPC ids are globally unique
+  // (c<seq>), so the first pass claims the id and the duplicate is dropped.
+  // Synthetic failures (not connected / timeout / network) never carry a
+  // server id overlap and still reduce normally.
+  if (ev && ev.type === 'response' && ev.id) {
+    if (!state._seenResp) state._seenResp = new Set();
+    if (state._seenResp.has(ev.id)) return;
+    state._seenResp.add(ev.id);
+    // Bounded: ids grow with the session's lifetime; keep the tail only.
+    if (state._seenResp.size > 2000) {
+      let i = 0;
+      for (const id of state._seenResp) {
+        state._seenResp.delete(id);
+        if (++i >= 1000) break;
+      }
+    }
+  }
   // Tagged envelope (multi-session): {"tag":N,"event":{...}}. Events for
   // OTHER tabs only update that tab's busy dot; events for the ACTIVE tag
   // (or untagged legacy/server-level) flow through normally.
@@ -866,17 +900,24 @@ function applyCompactData(state, rtag, isView, data) {
       const total = data?.total_count ?? null;
       const winStart = data?.window_start ?? 0;
       const msgs = fromHistory(data?.messages || []);
-      // PREPEND only when the response is STRICTLY older than the current
-      // window (winStart < windowStart). winStart >= windowStart (a newest
-      // page re-arriving after a reset, or a repeated load) always REPLACES:
-      // concatenating it onto the existing window is what made the newest
-      // page vanish under the loaded history.
-      const isOlderPage = state.messages.length > 0 && winStart < state.windowStart;
+      // PREPEND only when the response is STRICTLY older than the window the
+      // request was asked about. For an "load older" response that window is
+      // the SNAPSHOT taken at request time (_olderReq), NOT the live
+      // state.windowStart: a resync() landing mid-flight rewrote windowStart
+      // (and messages), and comparing the prepend response against the
+      // rewritten value made winStart >= windowStart → REPLACE → the first
+      // page vanished. A newest-page response (no _olderReq, or winStart >=
+      // the snapshot) always REPLACES.
+      const reqWin = state._olderReq ? state._olderReq.windowStart : state.windowStart;
+      const isOlderPage = state.messages.length > 0 && winStart < reqWin;
       state.totalCount = total;
       if (isOlderPage) {
         // Prepend: ids must not collide with anything already in view.
         state.messages = msgs.concat(state.messages);
         state.windowStart = winStart;
+        // The request is satisfied; drop the snapshot so a later newest-page
+        // response (resync, switch) compares against the live window again.
+        state._olderReq = null;
         // After the prepend paints, keep the viewport anchored on the SAME
         // content the user was looking at (render.js handles the math via
         // prependedCount).

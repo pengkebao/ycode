@@ -229,6 +229,14 @@ function connect() {
 // After a gap (or a reconnect with a lost Last-Event-ID) rebuild the
 // transcript from the server's own history.
 async function resync() {
+  // An "load older" prepend is in flight: its response carries a window_start
+  // older than the live window and must PREPEND, not REPLACE. A resync firing
+  // mid-flight issues a newest-page get_messages (no before_count) whose
+  // REPLACE response would wipe the just-prepended history. Defer the resync
+  // until the prepend settles (loadingOlder clears ~500ms after the anchor
+  // paint) — the transcript the resync reloads then already includes the
+  // older page.
+  if (state.loadingOlder) { state.needsResync = true; return; }
   const r1 = await rpc('get_state');
   if (r1.success) reduce(state, r1);
   const r2 = await rpc('get_messages', { limit: PAGE_SIZE });
@@ -1362,6 +1370,12 @@ r.onLoadOlder = () => {
   if (state.streaming) return;
   loadingOlder = true;
   state.loadingOlder = true;
+  // Snapshot the window the request is asked about. The reduce's isOlderPage
+  // check compares the response's window_start against THIS snapshot, not
+  // the live state.windowStart — a resync() landing mid-flight would
+  // otherwise rewrite windowStart and make the prepend response take the
+  // REPLACE branch, wiping the first page.
+  state._olderReq = { windowStart: state.windowStart, totalCount: state.totalCount };
   // before_count is measured FROM THE LEAF (server semantics): the older
   // page's END sits `before_count` messages before the newest message, i.e.
   // at absolute index `windowStart`. Passing windowStart itself made the
@@ -1373,12 +1387,14 @@ r.onLoadOlder = () => {
       if (r2.success) {
         reduce(state, r2);
         paint(); // reduce set prependedCount; this paint anchors the viewport
+      } else {
+        state._olderReq = null; // failed request: drop the snapshot
       }
       // Release the guard after the anchor paint settles; a small delay
       // keeps one long upward glide from stacking several fetches.
       setTimeout(() => { loadingOlder = false; }, 500);
     })
-    .catch(() => { state.loadingOlder = false; loadingOlder = false; });
+    .catch(() => { state._olderReq = null; state.loadingOlder = false; loadingOlder = false; });
 };
 document.getElementById('lock-takeover').addEventListener('click', takeover);
 // Review-pane revert (issue #15): restore the file from git (or delete a
