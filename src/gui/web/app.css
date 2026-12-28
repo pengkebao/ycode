@@ -1299,10 +1299,19 @@ textarea.sfield { resize: vertical; min-height: 44px; line-height: 1.5; }
 .about-link:hover { text-decoration:underline; }
 
 /* ---- load-older (history pagination) -------------------------------------
-   A small centered control at the TOP of the transcript. Shown while the
-   window doesn't reach the beginning of history; the button is a manual
-   fallback — the scroll-near-top gesture also triggers it. */
-#load-older { display: flex; justify-content: center; padding: 8px 0 2px; }
+   A small centered indicator at the TOP of the transcript. Pure loading
+   feedback: the scroll-near-top gesture is the only trigger (the old
+   manual button is gone — grey text nobody needs to click). Shown ONLY
+   while an older page is actually loading. */
+#load-older {
+  display: flex; justify-content: center; align-items: center; gap: 6px;
+  padding: 6px 0 2px;
+  font-size: 12px; color: var(--ink-muted);
+}
 #load-older[hidden] { display: none; }
-#load-older .btn { font-size: 12px; color: var(--ink-muted); }
-#load-older.loading .btn { opacity: .5; pointer-events: none; }
+#load-older .lo-spin {
+  width: 12px; height: 12px; border-radius: 50%;
+  border: 2px solid var(--ink-muted); border-top-color: transparent;
+  animation: lo-rotate .8s linear infinite;
+}
+@keyframes lo-rotate { to { transform: rotate(360deg); } }

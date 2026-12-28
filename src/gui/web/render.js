@@ -140,18 +140,12 @@ export class Renderer {
     const prevScrollTop = transcript.scrollTop;
     const prevScrollHeight = transcript.scrollHeight;
     const prevClientHeight = transcript.clientHeight;
-    // History pagination control: visible while the window's top is not the
-    // true beginning of the transcript.
+    // History pagination indicator: pure loading feedback — visible ONLY
+    // while an older page is in flight (the scroll-near-top gesture in
+    // bind() is the only trigger; the old manual button is gone).
     const lo = this.doc.getElementById('load-older');
     if (lo) {
-      const canOlder = this.state.windowStart > 0;
-      lo.hidden = !canOlder;
-      lo.classList.toggle('loading', !!this.state.loadingOlder);
-      const loBtn = this.doc.getElementById('load-older-btn');
-      if (loBtn && loBtn.dataset.bound !== '1') {
-        loBtn.dataset.bound = '1';
-        loBtn.addEventListener('click', () => this.onLoadOlder && this.onLoadOlder());
-      }
+      lo.hidden = !this.state.loadingOlder;
     }
 
     // Remove nodes for items that vanished (new session / switch).
