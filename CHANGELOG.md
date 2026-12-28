@@ -5,6 +5,35 @@
 
 ## [Unreleased]
 
+## [0.5.14] - 2026-12-28
+
+### 性能
+
+- **24k 消息会话的加载与输入卡顿（方案 A）**：leafPath O(N²)→O(N) 索引（1048→413ms）、escape 快路径（2457→91ms，get_messages 全链 0.08s/42MB）、list 元数据缓存 (mtime,size) 键（listProjects 3973→5ms 热）、render.js parts 引用缓存（原每帧~10万次 querySelector）、refreshLists 2s 防抖。
+- **历史分页（方案 B）**：`get_messages` 支持 `limit`/`before_count`（响应带 `total_count`/`window_start`，默认无参数=全量向后兼容）；`Store.branchWindow` 两趟遍历只解析窗口 JSON——24k 会话取 300 条从 850ms→5ms（170x）；前端窗口化：state.messages 只持最近 300 条，向上滚到顶自动 PREPEND 更早一页（视口锚定修正），点击按钮兜底。
+
+### 修复（分页四轮）
+
+- **分页窗口状态残留**：switchTab/selectSession 只清 messages 不清 windowStart/totalCount，残留值使新首页被误判成更旧页 PREPEND、最新 300 条被挤走。统一 resetTranscriptWindow。
+- **加载更早页后最新消息滑出视口**：锚点高度被晚布局的图片/代码块谎报；paint 前记录 (scrollTop,scrollHeight,clientHeight)，prepend 后底部余量变小则按绝对位置恢复；scroll() 抢滚动由 _skipNextScroll 独占一帧。
+- **before_count 语义错位**：服务端是「窗口末尾距 leaf 的倒数距离」（end=total-before_count），前端却传绝对索引 windowStart——第二页返回了最老 300 条。改传 totalCount - windowStart。
+- **响应重复 reduce（根因）**：每个 RPC 响应到达前端两次（SSE 流 + rpc() Promise 链），幂等 reducer 掩盖了它，但 get_messages 不幂等：加载更早的响应第一次 PREPEND、第二次（快照已清、windowStart 已前移）判 false 走 REPLACE——两页被替换成单独一页旧消息，「最新页消失、滚动条在底部」。reduce 入口按 RPC id 去重（Set 有界）。
+
+### 改进（Web）
+
+- **流式输出实时渲染 Markdown**：旧逻辑流式中纯 textContent、输出完才替换 markdown——全程看原始语法汤。renderMarkdown 纯函数且对未闭合语法安全（fence 未闭合渲染到末尾），流式中每帧 reparse，终态一致无跳变。
+- **Markdown 语法补齐**：嵌套列表（按缩进递归）、GFM 任务清单（- [ ]）、引用块（> 嵌套）、分隔线、删除线、裸 URL 自动链接；blockquote/hr/tasklist/del 配套 CSS。
+- **工具运行中显示活 Elapsed 计时**：TUI parity——running 时每秒跳动的 `Elapsed X.Xs`（`Xm Ys`/`Xh Ym Ys` 同 tool_block.zig formatDuration），结束后 `Took X.Xs`。
+- **streaming 中允许向上滚加载历史**：旧限制是 scroll-anchor 时代产物，三个前置修复落地后已无必要。
+- **「加载更早的消息」按钮移除**：滚动到顶自动加载（静默），旧按钮和加载中指示器删除；顺带修 loadingOlder 标志泄漏（REPLACE 路径不清标志致指示器卡死屏上）。
+- **代码块复制修复**：navigator.clipboard 仅存在于安全上下文（HTTPS/localhost），LAN HTTP 访问时为 undefined——旧代码静默不复制但按钮闪「已复制」。加 execCommand 降级，双路径失败明示「复制失败」。
+- **工具栏与输入框间距加大**：「工作中」标签骑在 composer 顶边框上，与上方模型选择器擦边重叠；间距 6→14px。
+- **会话 cookie 改名**：zpi_token → ycode_token（品牌统一；已登录浏览器会话需重新 ?token= 授权一次）。
+
+### 改进（文档/官网）
+
+- wiki 新增「浏览器 GUI」页；remote.md 远程模式文档更新（实测 LAN 横幅、删过时引用）；官网 hero 演示框高保真对齐 TUI（Working 线定稿）+ 首页数据校准。
+
 ## [0.5.13] - 2026-12-26
 
 ### 修复
