@@ -550,7 +550,11 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 4p
    工作中 text the breathing + frame swap read as blinking, not spinning
    ("看起来是在闪而不是在转动"). TUI parity = pure frame animation. */
 .composer-status .spin { color: var(--accent); font-size: 14px; animation: none; }
-.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-bottom: 6px; font-size: 12px; color: var(--ink-muted); }
+.toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-bottom: 14px; font-size: 12px; color: var(--ink-muted); }
+/* mb 14px: the 工作中 status tag rides the composer's top border at
+   translateY(-50%) — half of its 20px height hangs ABOVE the border and
+   used to brush the toolbar row (spinner glyph vs 模型 select) above it.
+   14px clears the overlap without looking detached. */
 .toolbar .spacer { flex: 1 1 0; min-width: 0; }
 .toolbar .select { flex: 0 1 auto; width: auto; max-width: 48vw; text-overflow: ellipsis; }
 .select {
