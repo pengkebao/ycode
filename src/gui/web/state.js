@@ -866,7 +866,12 @@ function applyCompactData(state, rtag, isView, data) {
       const total = data?.total_count ?? null;
       const winStart = data?.window_start ?? 0;
       const msgs = fromHistory(data?.messages || []);
-      const isOlderPage = state.messages.length > 0 && winStart < state.windowStart && state.windowStart > 0;
+      // PREPEND only when the response is STRICTLY older than the current
+      // window (winStart < windowStart). winStart >= windowStart (a newest
+      // page re-arriving after a reset, or a repeated load) always REPLACES:
+      // concatenating it onto the existing window is what made the newest
+      // page vanish under the loaded history.
+      const isOlderPage = state.messages.length > 0 && winStart < state.windowStart;
       state.totalCount = total;
       if (isOlderPage) {
         // Prepend: ids must not collide with anything already in view.

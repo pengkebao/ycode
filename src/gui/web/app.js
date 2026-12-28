@@ -137,6 +137,14 @@ async function switchTab(tag) {
   if (tag === state.activeTag) return;
   saveComposerDraft();
   state.activeTag = tag;
+  // Window state must match the empty transcript: a stale windowStart here
+  // made the target tab's first paged load take the PREPEND path (older
+  // page appended ONTO the previous tab's window → the newest page looked
+  // like it vanished).
+  state.windowStart = 0;
+  state.totalCount = null;
+  state.prependedCount = 0;
+  state.loadingOlder = false;
   state.messages = [];
   // The review pane is per-session: the new view's change set differs
   // (stale data here would let 撤销 hit files in the WRONG session's
@@ -638,6 +646,12 @@ async function selectSession(x, quiet) {
   if (state.activeTag !== 0) {
     const oldTag = state.activeTag;
     state.activeTag = 0;
+    // Same window-state sync as switchTab: an empty transcript with a stale
+    // windowStart mis-routes the boot tab's first paged load.
+    state.windowStart = 0;
+    state.totalCount = null;
+    state.prependedCount = 0;
+    state.loadingOlder = false;
     state.messages = [];
     await rpc('close_tab', { tag: oldTag });
     reduce(state, { type: 'tab_closed', tag: oldTag });
