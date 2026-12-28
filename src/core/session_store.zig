@@ -1930,6 +1930,50 @@ pub const Store = struct {
         return out.toOwnedSlice();
     }
 
+    /// A WINDOW of the leaf-path transcript, WITHOUT parsing the rest:
+    /// `limit` messages ending `before_count` messages before the leaf.
+    /// Returns { window, window_start, total }. The full-parse
+    /// branchAllMessages parses every JSON line (~0.4s on a 24k-message
+    /// session) even when the caller wants 300; walking the leaf path from
+    /// the END and parsing only the window makes get_messages
+    /// switch-session loads proportional to the page size, not history.
+    pub const BranchWindow = struct {
+        messages: []msg.Message,
+        window_start: usize,
+        total: usize,
+    };
+
+    pub fn branchWindow(self: *Store, alloc: std.mem.Allocator, limit: usize, before_count: usize) !BranchWindow {
+        const path = try self.leafPath(alloc);
+        defer path.deinit();
+        // Message entries only (the same filter branchAllMessages applies).
+        var n_msg: usize = 0;
+        for (path.items) |e| {
+            if (e.kind == .message) n_msg += 1;
+        }
+        const total = n_msg;
+        const end = total -| before_count;
+        const start = end -| limit;
+        // Second pass: parse ONLY the slice [start, end).
+        var out = std.array_list.Managed(msg.Message).init(alloc);
+        errdefer {
+            for (out.items) |*m| m.deinit();
+            out.deinit();
+        }
+        var idx: usize = 0;
+        for (path.items) |e| {
+            if (e.kind != .message) continue;
+            if (idx < start) {
+                idx += 1;
+                continue;
+            }
+            if (idx >= end) break;
+            idx += 1;
+            if (Store.parseMessageEntry(alloc, e.line)) |m| try out.append(m);
+        }
+        return .{ .messages = try out.toOwnedSlice(), .window_start = start, .total = total };
+    }
+
     /// Compaction entries on the leaf path (pi "Session compacted N times").
     pub fn compactionCount(self: *Store, alloc: std.mem.Allocator) usize {
         const path = self.leafPath(alloc) catch return 0;

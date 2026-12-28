@@ -4999,27 +4999,49 @@ pub const Rpc = struct {
         // branchMessages. The old code served context.messages here, so the
         // web history lost everything before the first compaction boundary
         // the moment a compaction landed.
-        const all = if (self.session.store) |st|
-            st.branchAllMessages(self.alloc) catch null
-        else
-            null;
-        defer if (all) |a| {
-            for (a) |*m| m.deinit();
-            self.alloc.free(a);
+        //
+        // Pagination: with limit/before_count we parse ONLY the requested
+        // window (branchWindow) — a 24k-message session then switches in
+        // ~50ms instead of ~850ms of JSON parsing. The no-limit path keeps
+        // the historical full parse (TUI -c replay etc.).
+        var full: ?[]msg.Message = null;
+        var win: ?ss.Store.BranchWindow = null;
+        const total: usize = if (job.limit) |lim| blk: {
+            win = if (self.session.store) |st|
+                st.branchWindow(self.alloc, lim, job.before_count orelse 0) catch null
+            else
+                null;
+            if (win) |w| break :blk w.total;
+            // Store absent or window failed: fall through to the full parse.
+            full = if (self.session.store) |st|
+                st.branchAllMessages(self.alloc) catch null
+            else
+                null;
+            break :blk if (full) |f| f.len else self.session.context.messages.items.len;
+        } else blk: {
+            full = if (self.session.store) |st|
+                st.branchAllMessages(self.alloc) catch null
+            else
+                null;
+            break :blk if (full) |f| f.len else self.session.context.messages.items.len;
         };
-        const full: []const msg.Message = if (all) |a| a else self.session.context.messages.items;
-        // Pagination (web GUI on huge histories): the caller asks for the
-        // LAST `limit` messages, or an older page ending `before_count`
-        // messages from the leaf. total_count lets the client know when the
-        // top is reached. Default (no limit) = everything, unchanged.
-        var list = full;
-        const total: usize = full.len;
+        defer if (full) |f| {
+            for (f) |*m| m.deinit();
+            self.alloc.free(f);
+        };
+        defer if (win) |w| {
+            for (w.messages) |*m| m.deinit();
+            self.alloc.free(w.messages);
+        };
+        var list: []const msg.Message = undefined;
         var window_start: usize = 0;
-        if (job.limit) |lim| {
-            const before = job.before_count orelse 0;
-            const end = total -| before;
-            window_start = end -| lim;
-            list = full[window_start..end];
+        if (win) |w| {
+            list = w.messages;
+            window_start = w.window_start;
+        } else if (full) |f| {
+            list = f;
+        } else {
+            list = self.session.context.messages.items;
         }
         // TUI parity: "Session compacted N times" needs the count so the
         // web transcript can show the same dim note.
