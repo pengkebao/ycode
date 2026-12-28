@@ -397,9 +397,32 @@ function registerSW() {
   navigator.serviceWorker.register('/sw.js').catch(() => {}); // silent
 }
 
-// Sidebar data only (sessions + projects); cheap enough to run after
-// every turn.
-async function refreshLists() {
+// Sidebar data only (sessions + projects). Server-side these scan every
+// session file under the project AND across all projects (mtime-cached now,
+// but the first call after a cold start still costs seconds on big
+// histories), and they used to fire on EVERY agent_start/agent_settled —
+// on a 24k-message session the burst of turns' worth of full rescans was
+// a big part of the "typ lag while working" report. Debounced: leading
+// edge paints immediately, trailing edge coalesces bursts (start+settle
+// within the window = ONE refresh); a spinner-only diff doesn't need the
+// lists at all — those come from get_running/tabBusy, not list_sessions.
+let listRefreshTimer = null;
+let listRefreshLast = 0;
+const LIST_REFRESH_MIN_MS = 2000;
+function refreshLists() {
+  const now = Date.now();
+  if (now - listRefreshLast >= LIST_REFRESH_MIN_MS) {
+    listRefreshLast = now;
+    doRefreshLists();
+  }
+  if (listRefreshTimer) clearTimeout(listRefreshTimer);
+  listRefreshTimer = setTimeout(() => {
+    listRefreshTimer = null;
+    listRefreshLast = Date.now();
+    doRefreshLists();
+  }, LIST_REFRESH_MIN_MS);
+}
+async function doRefreshLists() {
   const [r2, r3] = await Promise.all([rpc('list_sessions'), rpc('list_projects')]);
   if (r2.success) reduce(state, r2);
   if (r3.success) reduce(state, r3);

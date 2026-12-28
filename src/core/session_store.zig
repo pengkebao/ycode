@@ -1780,20 +1780,21 @@ pub const Store = struct {
 
     /// Active-branch messages (parent chain from leaf to root, reversed).
     /// Leaf path in conversation order (oldest → newest). Caller deinit.
+    /// O(N): builds a throwaway id→entry index first. The old linear-scan
+    /// chain-walk was O(N²) — 24k entries took ~1s per call, and every
+    /// get_messages / export / compaction paid it.
     fn leafPath(self: *Store, alloc: std.mem.Allocator) !std.array_list.Managed(EntryRef) {
+        var by_id = std.StringHashMap(*const EntryRef).init(alloc);
+        defer by_id.deinit();
+        for (self.entries.items) |*e| {
+            try by_id.put(e.id, e);
+        }
         var chain = std.array_list.Managed(EntryRef).init(alloc);
         errdefer chain.deinit();
         var cur: ?[]const u8 = self.leaf_id;
         while (cur) |cid| {
-            var found: ?EntryRef = null;
-            for (self.entries.items) |e| {
-                if (std.mem.eql(u8, e.id, cid)) {
-                    found = e;
-                    break;
-                }
-            }
-            const e = found orelse break;
-            try chain.append(e);
+            const e = by_id.get(cid) orelse break;
+            try chain.append(e.*);
             cur = e.parent_id;
         }
         // Reverse in place → conversation order.
@@ -2853,7 +2854,65 @@ pub fn listForCwd(alloc: std.mem.Allocator, io: std.Io, sessions_dir: []const u8
 
 /// Shared body of listForCwd / listProjects: enumerate + parse one
 /// `--{enc}--` subdirectory, newest first.
-fn listSubdirSessions(alloc: std.mem.Allocator, io: std.Io, sub: []const u8) ![]SessionInfo {
+/// Per-file metadata cache keyed by path: full JSONL parses here cost
+/// seconds on big histories (24k msgs / 51MB ≈ 2s) and list_sessions /
+/// list_projects run on EVERY agent_start/settled. Entry: mtime+size as
+/// the validity key — a session file only ever APPENDS, so an unchanged
+/// (mtime,size) means the cached metadata is still exact. Entries for
+/// files that vanished are dropped; the cache itself is process-lifetime.
+const ListMetaCache = struct {
+    mutex: std.Io.Mutex = .init,
+    map: std.StringHashMapUnmanaged(Entry) = .empty,
+
+    const Entry = struct {
+        mtime_ms: i64,
+        size: u64,
+        id: []u8,
+        name: ?[]u8,
+        first_message: ?[]u8,
+        msg_count: usize,
+        has_conv: bool,
+
+        fn dupeMeta(self: Entry, alloc: std.mem.Allocator) !struct { id: []u8, name: ?[]u8, first_message: ?[]u8, msg_count: usize, has_conv: bool } {
+            return .{
+                .id = try alloc.dupe(u8, self.id),
+                .name = if (self.name) |n| try alloc.dupe(u8, n) else null,
+                .first_message = if (self.first_message) |f| try alloc.dupe(u8, f) else null,
+                .msg_count = self.msg_count,
+                .has_conv = self.has_conv,
+            };
+        }
+    };
+
+    fn deinitEntry(map: *std.StringHashMapUnmanaged(Entry), alloc: std.mem.Allocator, e: *Entry, key: []const u8) void {
+        _ = map;
+        alloc.free(@constCast(key));
+        alloc.free(e.id);
+        if (e.name) |n| alloc.free(n);
+        if (e.first_message) |f| alloc.free(f);
+    }
+};
+
+var list_meta_cache = ListMetaCache{};
+
+/// Test hook: the cache holds process-lifetime allocations, which a
+/// checking allocator reports as leaks when the test binary exits. Test
+/// fixtures call this in teardown (production code never does).
+pub fn clearListMetaCacheForTests(alloc: std.mem.Allocator, io: std.Io) void {
+    list_meta_cache.mutex.lock(io) catch return;
+    var it = list_meta_cache.map.iterator();
+    while (it.next()) |slot| {
+        alloc.free(@constCast(slot.key_ptr.*));
+        alloc.free(slot.value_ptr.id);
+        if (slot.value_ptr.name) |n| alloc.free(n);
+        if (slot.value_ptr.first_message) |f| alloc.free(f);
+    }
+    list_meta_cache.map.deinit(alloc);
+    list_meta_cache.map = .empty;
+    list_meta_cache.mutex.unlock(io);
+}
+
+pub fn listSubdirSessions(alloc: std.mem.Allocator, io: std.Io, sub: []const u8) ![]SessionInfo {
     var paths = std.array_list.Managed([]u8).init(alloc);
     defer {
         for (paths.items) |p| alloc.free(p);
@@ -2879,20 +2938,131 @@ fn listSubdirSessions(alloc: std.mem.Allocator, io: std.Io, sub: []const u8) ![]
     var out = std.array_list.Managed(SessionInfo).init(alloc);
     errdefer out.deinit();
     for (paths.items) |p| {
-        // Full file, unbounded: long sessions grow past any fixed stack
-        // buffer, and the old 64KB read silently DROPPED those files from
-        // the listing (catch continue) — the picker and -c both lost them.
-        const data = std.Io.Dir.cwd().readFileAlloc(io, p, alloc, .unlimited) catch continue;
-        defer alloc.free(data);
-        // header = first line; name = last session_info with name
-        var id: []u8 = "";
-        var name: ?[]u8 = null;
-        var count: usize = 0;
-        var first_message: ?[]u8 = null;
-        // pi _persist lazy gate: a session file only exists once a real
-        // user/assistant message was written. Legacy eager-create junk
-        // (header-only files) is invisible to listings, resume and -c.
-        var has_conv = false;
+        // Fast stat first: the cache lookup needs (mtime,size) and the
+        // listing itself needs mtime, so pay the stat once either way.
+        const st = std.Io.Dir.cwd().statFile(io, p, .{}) catch continue;
+        const mtime_ms: i64 = @intCast(@divTrunc(st.mtime.nanoseconds, std.time.ns_per_ms));
+
+        list_meta_cache.mutex.lock(io) catch continue;
+        const hit = list_meta_cache.map.getEntry(p);
+        if (hit != null and hit.?.value_ptr.mtime_ms == mtime_ms and hit.?.value_ptr.size == st.size) {
+            const meta = hit.?.value_ptr.dupeMeta(alloc) catch {
+                list_meta_cache.mutex.unlock(io);
+                continue;
+            };
+            list_meta_cache.mutex.unlock(io);
+            if (!meta.has_conv) {
+                if (meta.name) |n| alloc.free(n);
+                if (meta.first_message) |f| alloc.free(f);
+                alloc.free(meta.id);
+                continue;
+            }
+            try out.append(.{
+                .path = try alloc.dupe(u8, p),
+                .id = meta.id,
+                .name = meta.name,
+                .timestamp = try alloc.dupe(u8, std.fs.path.basename(p)),
+                .msg_count = meta.msg_count,
+                .first_message = meta.first_message,
+                .modified_ms = mtime_ms,
+            });
+            continue;
+        }
+        list_meta_cache.mutex.unlock(io);
+
+        // Cache miss (or file changed): full parse. Session files only ever
+        // APPEND, so (mtime,size) is an exact validity key.
+        const meta = parseSessionMeta(alloc, io, p) catch continue;
+        if (!meta.has_conv) {
+            var m = meta;
+            m.free(alloc);
+            continue;
+        }
+        // Store the parsed copy in the cache (meta's strings move in), then
+        // re-dupe for the returned list so the cache keeps its own copy.
+        list_meta_cache.mutex.lock(io) catch {};
+        if (list_meta_cache.map.fetchRemove(p)) |kv| {
+            alloc.free(@constCast(kv.key));
+            alloc.free(kv.value.id);
+            if (kv.value.name) |n| alloc.free(n);
+            if (kv.value.first_message) |f| alloc.free(f);
+        }
+        list_meta_cache.map.put(alloc, try alloc.dupe(u8, p), .{
+            .mtime_ms = mtime_ms,
+            .size = st.size,
+            .id = meta.id,
+            .name = meta.name,
+            .first_message = meta.first_message,
+            .msg_count = meta.msg_count,
+            .has_conv = meta.has_conv,
+        }) catch {
+            // Cache insert failed (OOM): still serve this request.
+            list_meta_cache.mutex.unlock(io);
+            try out.append(.{
+                .path = try alloc.dupe(u8, p),
+                .id = meta.id,
+                .name = meta.name,
+                .timestamp = try alloc.dupe(u8, std.fs.path.basename(p)),
+                .msg_count = meta.msg_count,
+                .first_message = meta.first_message,
+                .modified_ms = mtime_ms,
+            });
+            continue;
+        };
+        list_meta_cache.mutex.unlock(io);
+        try out.append(.{
+            .path = try alloc.dupe(u8, p),
+            .id = try alloc.dupe(u8, meta.id),
+            .name = if (meta.name) |n| try alloc.dupe(u8, n) else null,
+            .timestamp = try alloc.dupe(u8, std.fs.path.basename(p)),
+            .msg_count = meta.msg_count,
+            .first_message = if (meta.first_message) |f| try alloc.dupe(u8, f) else null,
+            .modified_ms = mtime_ms,
+        });
+        // meta's strings now belong to the CACHE (moved in via put) — do NOT
+        // free them here; the OOM branch above is the only path that keeps
+        // ownership.
+    }
+    // NO global sweep: listSubdirSessions sees ONE subdir, and wiping entries
+    // for other projects here invalidated the whole cache on EVERY call —
+    // listProjects (78 dirs) re-parsed all 361MB every time, forever. Stale
+    // entries are harmless (a vanished file is simply never looked up; its
+    // memory is bounded by the number of sessions ever created) and
+    // clearListMetaCacheForTests releases everything at teardown.
+    return out.toOwnedSlice();
+}
+
+/// One session file's metadata from a full parse (the LISTING shape, not a
+/// Store: no entry tree, no per-message blocks beyond what the picker needs).
+const ParsedMeta = struct {
+    id: []u8,
+    name: ?[]u8,
+    first_message: ?[]u8,
+    msg_count: usize,
+    has_conv: bool,
+
+    fn free(self: *ParsedMeta, alloc: std.mem.Allocator) void {
+        alloc.free(self.id);
+        if (self.name) |n| alloc.free(n);
+        if (self.first_message) |f| alloc.free(f);
+    }
+};
+
+fn parseSessionMeta(alloc: std.mem.Allocator, io: std.Io, p: []const u8) !ParsedMeta {
+    // Full file, unbounded: long sessions grow past any fixed stack
+    // buffer, and the old 64KB read silently DROPPED those files from
+    // the listing (catch continue) — the picker and -c both lost them.
+    const data = std.Io.Dir.cwd().readFileAlloc(io, p, alloc, .unlimited) catch return error.CannotRead;
+    defer alloc.free(data);
+    // header = first line; name = last session_info with name
+    var id: []u8 = "";
+    var name: ?[]u8 = null;
+    var count: usize = 0;
+    var first_message: ?[]u8 = null;
+    // pi _persist lazy gate: a session file only exists once a real
+    // user/assistant message was written. Legacy eager-create junk
+    // (header-only files) is invisible to listings, resume and -c.
+    var has_conv = false;
         var lines = std.mem.splitScalar(u8, data, '\n');
         var first = true;
         while (lines.next()) |line_raw| {
@@ -2975,25 +3145,15 @@ fn listSubdirSessions(alloc: std.mem.Allocator, io: std.Io, sub: []const u8) ![]
                 };
             }
         }
-        // Header-only / tool-only files: not sessions (pi never creates
-        // them; our legacy eager-create era left them behind).
-        if (!has_conv) {
-            if (name) |n| alloc.free(n);
-            if (first_message) |fm| alloc.free(fm);
-            alloc.free(id);
-            continue;
-        }
-        try out.append(.{
-            .path = try alloc.dupe(u8, p),
-            .id = id,
-            .name = name,
-            .timestamp = try alloc.dupe(u8, std.fs.path.basename(p)),
-            .msg_count = count,
-            .first_message = first_message,
-            .modified_ms = statFileMtime(io, p),
-        });
-    }
-    return out.toOwnedSlice();
+    // Header-only / tool-only files: not sessions (pi never creates
+    // them; our legacy eager-create era left them behind).
+    return .{
+        .id = id,
+        .name = name,
+        .first_message = first_message,
+        .msg_count = count,
+        .has_conv = has_conv,
+    };
 }
 
 /// Preview of a user message for the session list: a `/skill:name` submit

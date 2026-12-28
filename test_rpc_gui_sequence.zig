@@ -52,6 +52,10 @@ const Fixture = struct {
         self.registry.deinit();
         self.cfg.models.deinit();
         self.foreign.deinit();
+        // list_sessions/list_projects populated the process-lifetime sidebar
+        // metadata cache with this fixture's allocator — release it or the
+        // leak checker fails the run.
+        ss.clearListMetaCacheForTests(self.alloc, self.io);
         self.alloc.free(self.lock_b);
         self.alloc.free(self.path_b);
         self.alloc.free(self.path_a);

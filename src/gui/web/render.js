@@ -16,6 +16,11 @@ export class Renderer {
     this.renderedText = new Map(); // item.id -> last text rendered
     this.expanded = new Set();   // tool callIds the user opened (stable across reloads)
     this.thinkUser = new Map();  // thinking item.id -> user-toggled open state (wins over model-driven close)
+    // Per-item child-element references, captured ONCE at build() time.
+    // patch() used to querySelector 2-5 of these per item per paint — with a
+    // 24k-message transcript that was ~100k selector scans per frame and
+    // made typing visibly lag while streaming. Rebuilt when the node is.
+    this.parts = new Map();      // item.id -> {body|imgs|flag|lbl|t|box|peek|head|thead|nm|pv|mark|st|dur|tbody|...}
     // Stream-follow state: true while the user is effectively at the bottom.
     // Decided BEFORE content mutates each paint (the old <160px check ran
     // AFTER insertion, so one tall block — a code fence, a table — pushed
@@ -132,6 +137,7 @@ export class Renderer {
         this.nodes.delete(id);
         this.renderedText.delete(id);
         this.thinkUser.delete(id);
+        this.parts.delete(id);
       }
     }
 
@@ -144,6 +150,7 @@ export class Renderer {
       if (!node) {
         node = this.build(item);
         this.nodes.set(item.id, node);
+        this.parts.set(item.id, this.captureParts(item, node));
         appended = true;
       }
       // Keep DOM order in sync (history load may insert before existing).
@@ -240,12 +247,42 @@ export class Renderer {
     }
   }
 
+  // Capture the stable child-element references a patch() needs, once per
+  // built node. Tool heads/carets/status live inside innerHTML built in
+  // build(), so capture them here right after the markup is in place.
+  captureParts(item, el) {
+    switch (item.kind) {
+      case 'user':
+        return { imgs: el.querySelector('.imgs'), body: el.querySelector('.body') };
+      case 'assistant':
+        return { body: el.querySelector('.body'), flag: el.querySelector('.flag-aborted') };
+      case 'error':
+        return { t: el.querySelector('.t'), box: el.querySelector('.box') };
+      case 'thinking':
+        return { body: el.querySelector('.body'), peek: el.querySelector('.t-peek') };
+      case 'tool':
+        return {
+          head: el.querySelector('.tool-head'),
+          thead: el.querySelector('.thead'),
+          nm: el.querySelector('.name'),
+          pv: el.querySelector('.tprev'),
+          mark: el.querySelector('.mark'),
+          st: el.querySelector('.st'),
+          dur: el.querySelector('.dur'),
+          tbody: el.querySelector('.tool-body'),
+        };
+      default:
+        return {};
+    }
+  }
+
   patch(item, node) {
     const last = this.renderedText.get(item.id);
+    const p = this.parts.get(item.id) || {};
     switch (item.kind) {
       case 'user': {
         // Image thumbnails (data URLs) — render once, text below.
-        const imgs = node.querySelector('.imgs');
+        const imgs = p.imgs;
         const sig = (item.images || []).map((i) => i.dataUrl.length).join(',');
         if (imgs.dataset.sig !== sig) {
           imgs.dataset.sig = sig;
@@ -259,7 +296,7 @@ export class Renderer {
           imgs.hidden = !(item.images || []).length;
         }
         if (last !== item.text) {
-          node.querySelector('.body').textContent = item.text;
+          p.body.textContent = item.text;
           this.renderedText.set(item.id, item.text);
         }
         return;
@@ -272,7 +309,7 @@ export class Renderer {
         return;
       case 'assistant': {
         node.hidden = item.quiet && !item.text;
-        const body = node.querySelector('.body');
+        const body = p.body;
         if (item.open) {
           // streaming: plain text + cursor, no markdown re-parse per token
           const t = item.text + '\u200b';
@@ -289,32 +326,31 @@ export class Renderer {
           body.innerHTML = renderMarkdown(item.text);
           this.renderedText.set(item.id, item.text);
         }
-        node.querySelector('.flag-aborted').hidden = !item.aborted;
+        p.flag.hidden = !item.aborted;
         return;
       }
       case 'error': {
         const t = item.text;
         if (last !== t) {
-          node.querySelector('.t').textContent = t;
-          if (item.retryOf && !node.querySelector('button')) {
+          p.t.textContent = t;
+          if (item.retryOf && !p.box.querySelector('button')) {
             const b = this.doc.createElement('button');
             b.className = 'btn';
             b.textContent = '重试';
             b.addEventListener('click', () => this.onRetry && this.onRetry(item.retryOf));
-            node.querySelector('.box').appendChild(b);
+            p.box.appendChild(b);
           }
           this.renderedText.set(item.id, t);
         }
         return;
       }
       case 'thinking': {
-        const body = node.querySelector('.body');
+        const body = p.body;
         if (last !== item.text) {
           body.textContent = item.text;
           // First non-empty line as the collapsed peek, so several collapsed
           // thinking blocks are distinguishable at a glance.
-          const peek = node.querySelector('.t-peek');
-          if (peek) peek.textContent = (item.text || '').split('\n').find((l) => l.trim()) || '';
+          if (p.peek) p.peek.textContent = (item.text || '').split('\n').find((l) => l.trim()) || '';
           this.renderedText.set(item.id, item.text);
         }
         // STREAMING thinking must grow the transcript, not an inner 320px
@@ -346,40 +382,41 @@ export class Renderer {
   }
 
   patchTool(item, node) {
+    const p = this.parts.get(item.id) || {};
     // Output preview changes as the result lands; the full key covers it.
     const key = `${item.status}|${item.dur}|${item.args}|${item.name}|${(item.output || '').length}|${this.expanded.has(item.callId)}`;
     if (this.renderedText.get(item.id) !== key) {
       node.className = `tool ${item.status}`;
-      node.querySelector('.thead').innerHTML = toolHeadHtml(item);
-      const nm = node.querySelector('.name');
-      if (nm) nm.textContent = item.name;
+      p.thead.innerHTML = toolHeadHtml(item);
+      if (p.nm) p.nm.textContent = item.name;
       // Collapsed inline preview (TUI parity): bash tail, edit diff, write
       // content, list tails — visible WITHOUT expanding.
-      const pv = node.querySelector('.tprev');
+      const pv = p.pv;
       pv.innerHTML = this.expanded.has(item.callId) ? '' : (toolPreviewHtml(item) || '');
       pv.hidden = !pv.innerHTML;
       // Caret follows the fold state: down = expanded, right = collapsed
       // (same convention as the code-fold and thinking blocks).
-      node.querySelector('.mark').textContent = this.expanded.has(item.callId) ? '▾' : '▸';
-      const st = node.querySelector('.st');
+      p.mark.textContent = this.expanded.has(item.callId) ? '▾' : '▸';
+      const st = p.st;
       st.textContent =
         item.status === 'running' ? '⟳' :
         item.status === 'pending' ? '等待审批' :
         item.status === 'failed' ? '✗ 失败' : '✓';
       st.classList.toggle('spin', item.status === 'running');
       // pi/TUI wording: 'Took X.Xs' (only once a duration is known).
-      node.querySelector('.dur').textContent = item.dur != null ? `Took ${(item.dur / 1000).toFixed(1)}s` : '';
+      p.dur.textContent = item.dur != null ? `Took ${(item.dur / 1000).toFixed(1)}s` : '';
       this.renderedText.set(item.id, key);
     }
     // Always sync the fold: the collapse path used to skip this (the key
     // guard had already refreshed the header, so the caret flipped back to ▸
     // while the body stayed open — "展开后收不起来").
-    this.patchToolBody(item, node);
+    this.patchToolBody(item, node, p);
   }
 
-  patchToolBody(item, node) {
-    const body = node.querySelector('.tool-body');
-    const head = node.querySelector('.tool-head');
+  patchToolBody(item, node, p) {
+    p = p || this.parts.get(item.id) || {};
+    const body = p.tbody;
+    const head = p.head;
     const open = this.expanded.has(item.callId);
     head.setAttribute('aria-expanded', String(open));
     body.hidden = !open;

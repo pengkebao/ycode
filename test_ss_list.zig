@@ -9,6 +9,7 @@ test "listForCwd: all SessionInfo fields free cleanly (first_message regression)
     const sdir = "/tmp/rpi_ss_list_test/--tmp%2Ffixture--";
     std.Io.Dir.cwd().createDirPath(io, sdir) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, "/tmp/rpi_ss_list_test") catch {};
+    defer ss.clearListMetaCacheForTests(alloc, io); // cache owns testing.allocator memory
     const body =
         "{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"hello mock\"},\"timestamp\":1700000000000}\n" ++
         "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"hi there\"}]},\"timestamp\":1700000001000}\n";
@@ -44,6 +45,7 @@ test "lazy persist: empty store never writes a file; first message flushes" {
 
     const st = try ss.Store.create(alloc, io, sdir, cwd, .{});
     defer st.deinit();
+    defer ss.clearListMetaCacheForTests(alloc, io); // listForCwd populates the metadata cache
     // No message yet: pi _persist gate — the file must NOT exist.
     const early = if (std.Io.Dir.cwd().access(io, st.path, .{})) |_| true else |_| false;
     try std.testing.expect(!early);
@@ -90,6 +92,7 @@ test "listForCwd: skill block first message collapses to args / skill name" {
     const sdir = "/tmp/rpi_ss_list_skill/--tmp%2Ffixture-skill--";
     std.Io.Dir.cwd().createDirPath(io, sdir) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, "/tmp/rpi_ss_list_skill") catch {};
+    defer ss.clearListMetaCacheForTests(alloc, io); // cache owns testing.allocator memory
 
     // Bare invocation: block only, no trailing args.
     const bare =
@@ -126,6 +129,7 @@ test "listForCwd: header-only legacy files are invisible" {
     const sdir = "/tmp/rpi_ss_list_test2/--tmp%2Ffixture2--";
     std.Io.Dir.cwd().createDirPath(io, sdir) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, "/tmp/rpi_ss_list_test2") catch {};
+    defer ss.clearListMetaCacheForTests(alloc, io); // cache owns testing.allocator memory
     // Legacy eager-create junk: header only.
     std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = sdir ++ "/2024_01_01T00_00_00Z_junk1.jsonl",

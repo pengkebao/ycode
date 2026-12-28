@@ -1249,11 +1249,29 @@ pub const Rpc = struct {
     /// JSON-escape a string into `out`.
     pub fn escape(out: *std.array_list.Managed(u8), s: []const u8) !void {
         try out.append('"');
-        for (s) |c| {
+        // Fast path: scan first — typical text has no escapes at all, and
+        // get_messages on a 24k-message session serializes ~26MB through
+        // here (the old per-control-char allocPrint made that path
+        // O(n) allocations on top of O(n) bytes).
+        var start: usize = 0;
+        while (start < s.len) {
+            const c = s[start];
+            if (c < 0x20 or c == '"' or c == '\\') break;
+            start += 1;
+        }
+        if (start == s.len) {
+            try out.appendSlice(s);
+            try out.append('"');
+            return;
+        }
+        try out.appendSlice(s[0..start]);
+        var i = start;
+        while (i < s.len) {
+            const c = s[i];
             if (c < 0x20) {
                 // Control chars (incl. \n \r \t) as \uXXXX — always valid JSON.
-                const h = std.fmt.allocPrint(out.allocator, "\\u{X:0>4}", .{c}) catch return;
-                defer out.allocator.free(h);
+                var buf: [6]u8 = undefined;
+                const h = std.fmt.bufPrint(&buf, "\\u{X:0>4}", .{c}) catch unreachable;
                 try out.appendSlice(h);
             } else if (c == '"' or c == '\\') {
                 try out.append('\\');
@@ -1261,6 +1279,7 @@ pub const Rpc = struct {
             } else {
                 try out.append(c);
             }
+            i += 1;
         }
         try out.append('"');
     }
