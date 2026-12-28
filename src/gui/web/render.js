@@ -140,13 +140,11 @@ export class Renderer {
     const prevScrollTop = transcript.scrollTop;
     const prevScrollHeight = transcript.scrollHeight;
     const prevClientHeight = transcript.clientHeight;
-    // History pagination indicator: pure loading feedback — visible ONLY
-    // while an older page is in flight (the scroll-near-top gesture in
-    // bind() is the only trigger; the old manual button is gone).
-    const lo = this.doc.getElementById('load-older');
-    if (lo) {
-      lo.hidden = !this.state.loadingOlder;
-    }
+    // (History pagination has NO visible indicator by design: the
+    // scroll-near-top gesture loads the older page silently. The old
+    // #load-older element/button/spinner is gone — it stuck on screen
+    // whenever the loading flag leaked (REPLACE-path responses never
+    // cleared it), and the user asked for it to be removed.)
 
     // Remove nodes for items that vanished (new session / switch).
     const live = new Set(items.map((i) => i.id));

@@ -1392,7 +1392,13 @@ r.onLoadOlder = () => {
       }
       // Release the guard after the anchor paint settles; a small delay
       // keeps one long upward glide from stacking several fetches.
-      setTimeout(() => { loadingOlder = false; }, 500);
+      // NOTE: state.loadingOlder is cleared HERE (and in the catch) — the
+      // old render.js prepend block also cleared it, but that block only
+      // runs for PREPEND responses; a REPLACE response (or a dropped
+      // response) left the flag stuck true forever, pinning the loading
+      // indicator on screen.
+      state.loadingOlder = false;
+      loadingOlder = false;
     })
     .catch(() => { state._olderReq = null; state.loadingOlder = false; loadingOlder = false; });
 };
