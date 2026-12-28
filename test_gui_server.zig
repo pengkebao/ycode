@@ -16,7 +16,7 @@ fn fetch(io: std.Io, method: []const u8, path: []const u8, body: ?[]const u8, ou
     var url_buf: [128]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}{s}", .{ g_port, path });
     var cookie_buf: [64]u8 = undefined;
-    const cookie = std.fmt.bufPrint(&cookie_buf, "zpi_token={s}", .{g_token}) catch "";
+    const cookie = std.fmt.bufPrint(&cookie_buf, "ycode_token={s}", .{g_token}) catch "";
     // std.http.Client sends headers we pass; the cookie rides along on every
     // request once the token is known.
     var hdrs: [1]std.http.Header = .{.{ .name = "cookie", .value = cookie }};
@@ -127,7 +127,7 @@ fn fetchHeaders(io: std.Io, method: []const u8, path: []const u8, body: ?[]const
     var url_buf: [128]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}{s}", .{ g_port, path });
     var cookie_buf: [64]u8 = undefined;
-    const cookie = std.fmt.bufPrint(&cookie_buf, "zpi_token={s}", .{g_token}) catch "";
+    const cookie = std.fmt.bufPrint(&cookie_buf, "ycode_token={s}", .{g_token}) catch "";
     var hdrs: [9]std.http.Header = undefined;
     hdrs[0] = .{ .name = "cookie", .value = cookie };
     for (extra, 0..) |h, i| hdrs[i + 1] = h;

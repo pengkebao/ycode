@@ -2,7 +2,7 @@
 //! Host / Origin checks against DNS rebinding and cross-site requests.
 //!
 //! Token: 16 random bytes → 32 hex, generated at startup, kept in memory
-//! only. Presented as a Cookie (`zpi_token`) or `Authorization: Bearer`.
+//! only. Presented as a Cookie (`ycode_token`) or `Authorization: Bearer`.
 //! A first visit with `?token=` sets the cookie and 303-redirects to the
 //! clean URL so the token never stays in history / Referer / logs.
 //!
@@ -16,7 +16,7 @@
 
 const std = @import("std");
 
-pub const COOKIE_NAME = "zpi_token";
+pub const COOKIE_NAME = "ycode_token";
 
 pub const Config = struct {
     token: []const u8,
@@ -234,7 +234,7 @@ test "no token → unauthorized" {
 
 test "cookie token → allow" {
     var r = T.req("GET", "/", "localhost:4000");
-    r.cookie = "other=x; zpi_token=0123456789abcdef0123456789abcdef; y=1";
+    r.cookie = "other=x; ycode_token=0123456789abcdef0123456789abcdef; y=1";
     try std.testing.expect(decide(T.cfg, r, true) == .allow);
 }
 
@@ -248,7 +248,7 @@ test "bearer token → allow (case-insensitive scheme, trimmed)" {
 
 test "wrong token → unauthorized" {
     var r = T.req("GET", "/", "127.0.0.1:4000");
-    r.cookie = "zpi_token=ffffffffffffffffffffffffffffffff";
+    r.cookie = "ycode_token=ffffffffffffffffffffffffffffffff";
     try std.testing.expect(decide(T.cfg, r, true) == .unauthorized);
     r.cookie = null;
     r.authorization = "Bearer nope";
@@ -271,7 +271,7 @@ test "wildcard bind: any Host passes, token still required" {
     const wild = Config{ .token = T.cfg.token, .allowed_hosts = &.{}, .any_host = true, .remote = true };
     var r = T.req("GET", "/", "192.168.1.189:4000");
     try std.testing.expect(decide(wild, r, true) == .unauthorized); // Host ok, no token
-    r.cookie = "zpi_token=" ++ T.cfg.token;
+    r.cookie = "ycode_token=" ++ T.cfg.token;
     try std.testing.expect(decide(wild, r, true) == .allow);
     r.host = "my-proxy.example:443";
     try std.testing.expect(decide(wild, r, true) == .allow);
@@ -285,7 +285,7 @@ test "remote mode: foreign Origin → forbidden; same-origin / allowed → ok" {
         .remote = true,
     };
     var r = T.req("GET", "/", "10.0.0.5:4000");
-    r.cookie = "zpi_token=" ++ T.cfg.token;
+    r.cookie = "ycode_token=" ++ T.cfg.token;
     r.origin = "https://evil.com";
     try std.testing.expect(decide(remote, r, true) == .forbidden);
     r.origin = "http://10.0.0.5:4000";
@@ -298,7 +298,7 @@ test "remote mode: foreign Origin → forbidden; same-origin / allowed → ok" {
 
 test "local mode ignores Origin" {
     var r = T.req("GET", "/", "127.0.0.1:4000");
-    r.cookie = "zpi_token=" ++ T.cfg.token;
+    r.cookie = "ycode_token=" ++ T.cfg.token;
     r.origin = "https://evil.com";
     try std.testing.expect(decide(T.cfg, r, true) == .allow);
 }
@@ -306,7 +306,7 @@ test "local mode ignores Origin" {
 test "cookie header: HttpOnly + SameSite=Strict (session cookie); Secure only on TLS" {
     var buf: [256]u8 = undefined;
     const local = cookieHeader(T.cfg, false, &buf);
-    try std.testing.expectEqualStrings("zpi_token=0123456789abcdef0123456789abcdef; Path=/; HttpOnly; SameSite=Strict", local);
+    try std.testing.expectEqualStrings("ycode_token=0123456789abcdef0123456789abcdef; Path=/; HttpOnly; SameSite=Strict", local);
     var tls_cfg = T.cfg;
     tls_cfg.tls = true;
     const secure = cookieHeader(tls_cfg, false, &buf);
