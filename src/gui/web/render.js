@@ -57,6 +57,7 @@ export class Renderer {
     this.onApprove = null;       // (callId, allow) => void
     this.onRetry = null;         // (text) => void
     this.onTakeover = null;      // () => void — session-lock takeover
+    this.onLoadOlder = null;     // () => void — scrolled near the top: fetch an older history page
     this.onRevert = null;        // (path) => void — review-pane revert
     this.onRevertAll = null;     // () => void — review-pane revert-all (confirm)
     this.onOpenDir = null;       // (path) => void — file panel: enter a directory
@@ -89,6 +90,9 @@ export class Renderer {
         prevTop = t0.scrollTop;
         if (up) markUser();
         else if (t0.scrollHeight - t0.scrollTop - t0.clientHeight < 40) decay();
+        // Near the TOP of the window: fetch the next older page (once —
+        // onLoadOlder guards re-entry while its RPC is in flight).
+        if (t0.scrollTop < 120) this.onLoadOlder && this.onLoadOlder();
       }, { passive: true });
       // Tool-result thumbnails (collapsed previews are innerHTML): open the
       // lightbox on click, and never let it bubble to the tool header.
@@ -128,6 +132,19 @@ export class Renderer {
     const { transcript, welcome } = this.el;
     const items = this.state.messages;
     welcome.hidden = items.length > 0 && !this.state.zeroModel;
+    // History pagination control: visible while the window's top is not the
+    // true beginning of the transcript.
+    const lo = this.doc.getElementById('load-older');
+    if (lo) {
+      const canOlder = this.state.windowStart > 0;
+      lo.hidden = !canOlder;
+      lo.classList.toggle('loading', !!this.state.loadingOlder);
+      const loBtn = this.doc.getElementById('load-older-btn');
+      if (loBtn && loBtn.dataset.bound !== '1') {
+        loBtn.dataset.bound = '1';
+        loBtn.addEventListener('click', () => this.onLoadOlder && this.onLoadOlder());
+      }
+    }
 
     // Remove nodes for items that vanished (new session / switch).
     const live = new Set(items.map((i) => i.id));
@@ -142,6 +159,20 @@ export class Renderer {
     }
 
     this.trackPin();
+    // "Load older" viewport anchor: BEFORE appending/prepending nodes,
+    // record what the viewport was looking at; after the paint, scroll so
+    // the same item sits at the same viewport offset. (The alternative —
+    // scrollHeight delta — breaks when images/fonts finish loading late.)
+    const prepended = this.state.prependedCount || 0;
+    let anchorNode = null;
+    let anchorTop = 0;
+    if (prepended > 0) {
+      const t = transcript;
+      // First visible node at the OLD top of the window.
+      anchorNode = t.querySelector(':scope > .msg, :scope > .tool, :scope > .thinking, :scope > details');
+      if (anchorNode) anchorTop = anchorNode.getBoundingClientRect().top;
+    }
+    this.state.prependedCount = 0;
     // Append / patch in order.
     let prev = null;
     let appended = false;
@@ -158,6 +189,19 @@ export class Renderer {
       if (node !== expected) transcript.insertBefore(node, expected);
       this.patch(item, node);
       prev = node;
+    }
+    if (prepended > 0 && anchorNode && anchorNode.isConnected) {
+      // Keep the anchor at the same viewport position: new content grows
+      // ABOVE it, so scroll down by the growth. Instant (no smooth) — the
+      // user is mid-gesture on the scrollbar.
+      const delta = anchorNode.getBoundingClientRect().top - anchorTop;
+      if (delta !== 0) {
+        const prevB = transcript.style.scrollBehavior;
+        transcript.style.scrollBehavior = 'auto';
+        transcript.scrollTop += delta;
+        transcript.style.scrollBehavior = prevB;
+      }
+      this.state.loadingOlder = false;
     }
     if (this.state.jumpToLatest) {
       // History load (switch/resync): land on the newest message. Setting

@@ -17,6 +17,10 @@ window.__r = r; // debug channel (pin state, expanded set) — harmless in prod
 let es = null;
 let pending = new Map();   // id -> resolve
 let rpcSeq = 0;
+// Transcript window: how many history items the GUI renders at once.
+// Streaming appends go BEYOND this freely (the window only caps the
+// HISTORY load); "load older" fetches PAGE_SIZE more each time.
+const PAGE_SIZE = 300;
 let lastPrompt = null;
 let booted = false;
 
@@ -106,7 +110,7 @@ async function openTab(opts) {
   state.files = [];
   state.filesPath = "";
   // Load the tab's transcript (tagged get_messages on the new tab).
-  const r2 = await rpc('get_messages');
+  const r2 = await rpc('get_messages', { limit: PAGE_SIZE });
   if (r2.success) reduce(state, r2);
   const r3 = await rpc('get_state');
   if (r3.success) reduce(state, r3);
@@ -141,7 +145,7 @@ async function switchTab(tag) {
   state.changesStale = false;
   state.files = [];
   state.filesPath = "";
-  const r2 = await rpc('get_messages');
+  const r2 = await rpc('get_messages', { limit: PAGE_SIZE });
   if (r2.success) reduce(state, r2);
   const r3 = await rpc('get_state');
   if (r3.success) reduce(state, r3);
@@ -219,7 +223,7 @@ function connect() {
 async function resync() {
   const r1 = await rpc('get_state');
   if (r1.success) reduce(state, r1);
-  const r2 = await rpc('get_messages');
+  const r2 = await rpc('get_messages', { limit: PAGE_SIZE });
   if (r2.success) reduce(state, r2);
   // A notice queued alongside the resync (compaction outcome) survives the
   // transcript replacement: append it to the freshly loaded history.
@@ -465,7 +469,7 @@ async function refreshAll() {
   } else if (state.session?.id) {
     const cur = allSessions.find((x) => x.id === state.session.id);
     if (cur && cur.messageCount > 0) {
-      const r2 = await rpc('get_messages');
+      const r2 = await rpc('get_messages', { limit: PAGE_SIZE });
       if (r2.success) reduce(state, r2);
     }
     // Keep the sidebar's active state in sync with the server's session.
@@ -646,7 +650,7 @@ async function selectSession(x, quiet) {
   state.changesStale = false;
   state.files = [];
   state.filesPath = "";
-  const r2 = await rpc('get_messages');
+  const r2 = await rpc('get_messages', { limit: PAGE_SIZE });
   if (r2.success) reduce(state, r2);
   const r3 = await rpc('get_state');
   if (r3.success) reduce(state, r3);
@@ -1329,6 +1333,30 @@ async function takeover() {
   paint();
 }
 r.onTakeover = takeover;
+// Scroll near the top of the transcript: fetch the next OLDER page of
+// history into the window (server-side pagination via get_messages
+// limit/before_count). Guards: nothing to load, already fetching, or a
+// turn streaming (its paint churn would fight the viewport anchor).
+let loadingOlder = false;
+r.onLoadOlder = () => {
+  if (loadingOlder) return;
+  if (state.windowStart <= 0) return; // already at the very top of history
+  if (state.totalCount != null && state.windowStart >= state.totalCount) return;
+  if (state.streaming) return;
+  loadingOlder = true;
+  state.loadingOlder = true;
+  rpc('get_messages', { limit: PAGE_SIZE, before_count: state.windowStart })
+    .then((r2) => {
+      if (r2.success) {
+        reduce(state, r2);
+        paint(); // reduce set prependedCount; this paint anchors the viewport
+      }
+      // Release the guard after the anchor paint settles; a small delay
+      // keeps one long upward glide from stacking several fetches.
+      setTimeout(() => { loadingOlder = false; }, 500);
+    })
+    .catch(() => { state.loadingOlder = false; loadingOlder = false; });
+};
 document.getElementById('lock-takeover').addEventListener('click', takeover);
 // Review-pane revert (issue #15): restore the file from git (or delete a
 // new one). The backend re-broadcasts changes_reverted; the pane re-fetches.

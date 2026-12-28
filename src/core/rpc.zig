@@ -182,6 +182,13 @@ pub const Rpc = struct {
         level: ?[]const u8 = null, // thinking level
         enabled: ?bool = null, // set_auto_compaction
         index: ?usize = null, // unqueue_one: which queued row
+        /// get_messages pagination: `limit` = max messages returned (null =
+        /// all, the historical behavior); `before_count` = return the window
+        /// ENDING this many messages from the leaf (older page). Counting
+        /// from the leaf rather than an opaque cursor keeps the protocol
+        /// stateless and the frontend bookkeeping trivial.
+        limit: ?usize = null,
+        before_count: ?usize = null,
         exclude: bool = false, // bash excludeFromContext
         images: ?[]const msg.ImageBlock = null, // prompt image attachments
         cwd: ?[]const u8 = null, // new_session: which project to start in
@@ -1546,6 +1553,14 @@ pub const Rpc = struct {
             else => false,
         };
         if (obj.get("index")) |ix| job.index = switch (ix) {
+            .integer => |n| (if (n >= 0) @as(?usize, @intCast(n)) else null),
+            else => null,
+        };
+        if (obj.get("limit")) |lx| job.limit = switch (lx) {
+            .integer => |n| (if (n > 0) @as(?usize, @intCast(n)) else null),
+            else => null,
+        };
+        if (obj.get("before_count")) |bx| job.before_count = switch (bx) {
             .integer => |n| (if (n >= 0) @as(?usize, @intCast(n)) else null),
             else => null,
         };
@@ -4992,11 +5007,29 @@ pub const Rpc = struct {
             for (a) |*m| m.deinit();
             self.alloc.free(a);
         };
-        const list: []const msg.Message = if (all) |a| a else self.session.context.messages.items;
+        const full: []const msg.Message = if (all) |a| a else self.session.context.messages.items;
+        // Pagination (web GUI on huge histories): the caller asks for the
+        // LAST `limit` messages, or an older page ending `before_count`
+        // messages from the leaf. total_count lets the client know when the
+        // top is reached. Default (no limit) = everything, unchanged.
+        var list = full;
+        const total: usize = full.len;
+        var window_start: usize = 0;
+        if (job.limit) |lim| {
+            const before = job.before_count orelse 0;
+            const end = total -| before;
+            window_start = end -| lim;
+            list = full[window_start..end];
+        }
         // TUI parity: "Session compacted N times" needs the count so the
         // web transcript can show the same dim note.
         const n_compactions: usize = if (self.session.store) |st| st.compactionCount(self.alloc) else 0;
-        try o.appendSlice("{\"compactions\":");
+        try o.appendSlice("{");
+        try o.appendSlice("\"total_count\":");
+        try o.print("{d},", .{total});
+        try o.appendSlice("\"window_start\":");
+        try o.print("{d},", .{window_start});
+        try o.appendSlice("\"compactions\":");
         try o.print("{d}", .{n_compactions});
         try o.appendSlice(",\"messages\":[");
         for (list, 0..) |m, i| {

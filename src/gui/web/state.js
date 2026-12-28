@@ -55,7 +55,27 @@ export const initialState = () => ({
   workStartedAt: null,     // Date.now() when the current agent turn began (for the "工作中 x s" indicator)
   pendingNotice: null,     // system line to append after the next resync
   jumpToLatest: false,     // one-shot: scroll to the bottom on the next paint
+  // Transcript windowing (huge histories): state.messages holds ONLY the
+  // rendered window. windowStart = index (in the full leaf transcript) of
+  // messages[0]; totalCount = full length (null = unpaged/unknown);
+  // prependedCount = one-shot: how many items an "older page" response
+  // PREPENDED, so the renderer can anchor the viewport after the paint.
+  windowStart: 0,
+  totalCount: null,
+  prependedCount: 0,
+  loadingOlder: false,     // an "load older" RPC is in flight (guard re-entry)
 });
+
+
+// Transcript window reset (new/switch/tab change): the window state must
+// match the empty messages array or "load older" guards mis-fire.
+function resetTranscriptWindow(state) {
+  state.messages = [];
+  state.windowStart = 0;
+  state.totalCount = null;
+  state.prependedCount = 0;
+  state.loadingOlder = false;
+}
 
 // ---- transcript item constructors --------------------------------------
 
@@ -263,7 +283,7 @@ export function reduce(state, ev) {
       // Server-confirmed new tab: {tag, name, session?}
       state.tabs.push({ tag: ev.tag, name: ev.name || ('会话 ' + ev.tag), sessionId: ev.session?.id || null });
       state.activeTag = ev.tag;
-      state.messages = [];
+      resetTranscriptWindow(state);
       state.session = ev.session || null;
       return;
     }
@@ -278,7 +298,7 @@ export function reduce(state, ev) {
       if (state.activeTag === ev.tag) {
         const last = state.tabs[state.tabs.length - 1];
         state.activeTag = last ? last.tag : 0;
-        state.messages = [];
+        resetTranscriptWindow(state);
         state.syncViewBusy();
         state.needsResync = true; // reload the now-active tab's transcript
       }
@@ -831,24 +851,47 @@ function applyCompactData(state, rtag, isView, data) {
       state.commands = data?.commands || [];
       return;
     case 'new_session':
-      state.messages = [];
+      resetTranscriptWindow(state);
       state.session = { id: data?.sessionId, path: data?.sessionFile || null, name: null };
       return;
     case 'switch_session':
-      state.messages = [];
+      resetTranscriptWindow(state);
       state.session = { id: data?.sessionId, path: data?.sessionFile || null, name: data?.sessionName || null };
       return;
-    case 'get_messages':
-      state.messages = fromHistory(data?.messages || []);
-      // TUI parity: dim "Session compacted N times" note at the top.
-      if (data?.compactions > 0) {
-        state.messages.unshift({ id: nid(), kind: 'system', text: `会话已压缩 ${data.compactions} 次` });
+    case 'get_messages': {
+      // Pagination: a paged response REPLACES the transcript window (boot
+      // history = latest page; an "load older" response = PREPEND into the
+      // existing window, signaled by window_start < state.windowStart).
+      // `total_count` drives the end-of-history check (no more pages).
+      const total = data?.total_count ?? null;
+      const winStart = data?.window_start ?? 0;
+      const msgs = fromHistory(data?.messages || []);
+      const isOlderPage = state.messages.length > 0 && winStart < state.windowStart && state.windowStart > 0;
+      state.totalCount = total;
+      if (isOlderPage) {
+        // Prepend: ids must not collide with anything already in view.
+        state.messages = msgs.concat(state.messages);
+        state.windowStart = winStart;
+        // After the prepend paints, keep the viewport anchored on the SAME
+        // content the user was looking at (render.js handles the math via
+        // prependedCount).
+        state.prependedCount = msgs.length;
+        state.jumpToLatest = false;
+      } else {
+        state.messages = msgs;
+        state.windowStart = winStart;
+        state.prependedCount = 0;
+        // TUI parity: dim "Session compacted N times" note at the top.
+        if (data?.compactions > 0) {
+          state.messages.unshift({ id: nid(), kind: 'system', text: `会话已压缩 ${data.compactions} 次` });
+        }
+        // A history load replaces the transcript: the view must land on the
+        // NEWEST message, not the top (the stream-follow rule only applies
+        // when already near the bottom, which a fresh scrollTop=0 is not).
+        state.jumpToLatest = true;
       }
-      // A history load replaces the transcript: the view must land on the
-      // NEWEST message, not the top (the stream-follow rule only applies
-      // when already near the bottom, which a fresh scrollTop=0 is not).
-      state.jumpToLatest = true;
       return;
+    }
 
     default:
       return;
