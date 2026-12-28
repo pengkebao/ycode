@@ -377,15 +377,26 @@ export class Renderer {
         node.hidden = item.quiet && !item.text;
         const body = p.body;
         if (item.open) {
-          // streaming: plain text + cursor, no markdown re-parse per token
+          // streaming: live markdown. renderMarkdown is a pure text→HTML
+          // pass over the CURRENT text; unclosed fences render as code to
+          // the end (safe), tables/list/headings form as soon as their
+          // lines arrive — the text stops appearing as raw ** ``` # soup.
+          // Reparse happens at most once per animation frame (paint is
+          // already rAF-coalesced) and only when the text actually changed
+          // (renderedText guard); the finished branch below does the same
+          // pass once more with no visual difference, so no "jump" at turn
+          // end. A trailing zero-width space keeps the cursor visible.
           const t = item.text + '\u200b';
           if (last !== t) {
-            body.textContent = item.text;
-            if (!body.querySelector('.cursor')) {
-              const c = this.doc.createElement('span');
-              c.className = 'cursor';
-              body.appendChild(c);
-            }
+            body.innerHTML = renderMarkdown(item.text);
+            // streaming cursor: appended INTO the last block element so it
+            // rides the current line. Never inside a table (would corrupt
+            // the DOM shape) — fall back to appending after the wrapper.
+            let cur = body.querySelector('.cursor');
+            if (!cur) { cur = this.doc.createElement('span'); cur.className = 'cursor'; }
+            const lastEl = body.lastElementChild;
+            const host = lastEl && !lastEl.closest('table') && !lastEl.classList.contains('tbl-wrap') ? lastEl : body;
+            host.appendChild(cur);
             this.renderedText.set(item.id, t);
           }
         } else if (last !== item.text) {
