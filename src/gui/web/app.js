@@ -1355,19 +1355,20 @@ async function takeover() {
   paint();
 }
 r.onTakeover = takeover;
-// Scroll near the top of the transcript: fetch the next OLDER page of
-// history into the window (server-side pagination via get_messages
-// limit/before_count). Guards: nothing to load, already fetching, or a
-// turn streaming (its paint churn would fight the viewport anchor).
+  // Scroll near the top of the transcript: fetch the next OLDER page of
+  // history into the window (server-side pagination via get_messages
+  // limit/before_count). Guards: nothing to load, already fetching.
+  // Streaming is ALLOWED: the scroll-follow machinery is gesture-aware
+  // (an upward wheel sets pinned=false, stream chunks stop pulling the
+  // viewport to the bottom), the prepend's anchor correction owns the
+  // scroll for its paint (_skipNextScroll), and reduce() de-dups the
+  // double response delivery — the old streaming ban predates all three
+  // and blocked reading history while a turn was running.
 let loadingOlder = false;
 r.onLoadOlder = () => {
   if (loadingOlder) return;
   if (state.windowStart <= 0) return; // already at the very top of history
   if (state.totalCount != null && state.windowStart >= state.totalCount) return;
-  // Streaming: a prepend mid-stream fights the paint pipeline (each new
-  // chunk pins the viewport while the anchor correction scrolls up) — the
-  // newest message slid out of view. Wait for the turn to settle.
-  if (state.streaming) return;
   loadingOlder = true;
   state.loadingOlder = true;
   // Snapshot the window the request is asked about. The reduce's isOlderPage
