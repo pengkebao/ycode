@@ -60,14 +60,21 @@ export class Renderer {
     this.onUpload = null;        // (FileList) => void — file panel: upload
     this.onToggleRight = null;   // () => void — open/close the review pane
     this.onDeleteSession = null; // (session) => void — sidebar "删除"
-    // User upward-scroll intent unpins the stream follow. wheel/touch fire
-    // before scroll; the scrollbar drag only fires scroll, so detect it by
-    // comparing direction. Our OWN scrollTop writes also fire scroll events
-    // — ignored via the near-bottom decay branch.
+    // User upward-scroll intent unpins the stream follow IMMEDIATELY (the
+    // wheel/touch handler sets pinned=false itself) — trackPin()'s
+    // distance<160 re-pin must never override an in-progress gesture, or
+    // the follow fights the user for the scrollbar during long tool runs
+    // ("write 在写的时候往上滚，一直在和我抢"). Return-to-bottom is the
+    // ONLY way back: scroll events within 40px of the bottom clear the
+    // flag. Our OWN scrollTop writes also fire scroll events — ignored via
+    // that same near-bottom branch (scroll() only writes when pinned).
     this._userScrolling = false;
     const t0 = doc.getElementById('transcript');
     if (t0) {
-      const markUser = () => { this._userScrolling = true; };
+      // Any gesture start on the transcript means the user wants it.
+      // touchstart fires for a downward flick too, but that only re-pins
+      // via the scroll handler's near-bottom branch — harmless.
+      const markUser = () => { this._userScrolling = true; this.pinned = false; };
       const decay = () => { this._userScrolling = false; };
       t0.addEventListener('wheel', (e) => { if (e.deltaY < 0) markUser(); else decay(); }, { passive: true });
       t0.addEventListener('touchstart', markUser, { passive: true });
@@ -492,7 +499,17 @@ export class Renderer {
 
   scroll() {
     const t = this.el.transcript;
-    if (this.pinned) t.scrollTop = t.scrollHeight;
+    if (this.pinned) {
+      // Jump instantly: `.transcript { scroll-behavior: smooth }` turns the
+      // assignment into a ~300ms animation, and a new stream chunk mid-glide
+      // re-targets it — the viewport visibly lags and rubber-bands during
+      // heavy streaming. The user's OWN wheel/scrollbar keeps its smooth
+      // feel (that path doesn't go through here).
+      const prev = t.style.scrollBehavior;
+      t.style.scrollBehavior = 'auto';
+      t.scrollTop = t.scrollHeight;
+      t.style.scrollBehavior = prev;
+    }
   }
 
   // Track whether the user wants to follow the stream. Called at the START
@@ -500,13 +517,17 @@ export class Renderer {
   // hundreds of px; a post-insertion "am I near the bottom" check saw the
   // NEW height, decided the user had scrolled up, and stopped following —
   // the report: "输入一块内容，屏不会自动往下滚".
+  //
+  // An explicit user gesture (wheel-up / touch / scrollbar-drag up) WINS
+  // over the distance heuristic: while _userScrolling is set, never re-pin,
+  // even if the viewport happens to sit within 160px of the bottom (a
+  // mid-gesture snapshot). The flag clears only by scrolling back to the
+  // bottom (scroll handler, <40px) — see the constructor comment.
   trackPin() {
     const t = this.el.transcript;
+    if (this._userScrolling) { this.pinned = false; return; }
     const distance = t.scrollHeight - t.scrollTop - t.clientHeight;
     if (distance < 160) this.pinned = true;
-    // Only real upward intent unpins. distance > threshold alone is NOT it
-    // (content can legitimately grow past the viewport while pinned).
-    else if (this._userScrolling) this.pinned = false;
   }
 
   // ---- chrome --------------------------------------------------------
