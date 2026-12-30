@@ -5,6 +5,16 @@
 
 ## [Unreleased]
 
+## [0.5.15] - 2026-12-30
+
+### 新增
+
+- **Web/RPC 端项目信任决策（/trust 对齐 TUI）**：新 RPC 命令 `set_trust`，支持 pi 的五种决策（信任 / 信任父目录 / 仅本会话信任 / 不信任 / 仅本会话不信任），经 trust store 落库并翻转 live 标志；`get_state` 新增 `projectTrusted` 字段。Web 设置页「项目设置」新增信任行：未信任时四个决策按钮，已信任时可取消信任，决策后自动刷新——不用再回 TUI 里敲 /trust。信任决策走 bypass 路径（streaming 中可点）；`cwd` 参数支持跨项目决策；新标签页的信任标志改从 boot Rpc 现读（网页改完立即生效）。
+
+### 修复
+
+- **多 IDAT 分块截图全部未压缩（PNG 解码 Corrupt）**：真实截图（macOS screencapture / Playwright / 多数编码器）按 16KB 分块写多个 IDAT chunk，而 PNG 解码器的 IDAT 连续性检查把「上一段数据结束」与「下一段 data_start（已跳过 len+type）」比较——相差 12 字节的 chunk 框架，永远不相等，所有多 IDAT PNG 被判 Corrupt，read 工具静默 fallback 原样发送（不压缩）。实证：26k 消息会话中 99 张 read 图片里 14 张超 2000px 全部未压缩（3024×1802 的 369KB 截图原样进模型上下文）。修复为 IDAT 段列表 + inflate 前拼接，并补 500 字节分块重切的回归测试。修复后同图 369KB PNG → 110KB JPEG（2000×1192，省 70%）。
+
 ## [0.5.14] - 2026-12-28
 
 ### 性能
