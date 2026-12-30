@@ -1512,6 +1512,12 @@ pub const Rpc = struct {
         if (std.mem.eql(u8, type_raw, "set_theme")) {
             job.text = self.strField(v.value, "theme") orelse job.text;
         }
+        // set_trust carries the decision KIND in `kind` (the five pi trust
+        // prompt options) and the target project in `cwd` (already parsed
+        // below into job.cwd — null means the boot project).
+        if (std.mem.eql(u8, type_raw, "set_trust")) {
+            job.text = self.strField(v.value, "kind") orelse job.text;
+        }
         job.mode = self.strField(v.value, "mode");
         job.level = self.strField(v.value, "level");
         job.cwd = self.strField(v.value, "cwd");
@@ -1643,6 +1649,14 @@ pub const Rpc = struct {
             self.freeJob(&job);
             return;
         }
+        // set_trust bypass too: a trust decision is one small settings write
+        // plus a bool — queueing it behind a streaming turn just makes the
+        // web button spin. Same benign single-user race as set_theme.
+        if (std.mem.eql(u8, type_raw, "set_trust")) {
+            self.cmdSetTrust(&job) catch {};
+            self.freeJob(&job);
+            return;
+        }
         if (isReadOnlyCommand(type_raw)) {
             self.read_mutex.lock(self.io) catch {
                 self.fail(job.id, type_raw, "lock unavailable") catch {};
@@ -1709,6 +1723,7 @@ pub const Rpc = struct {
         peek_messages,
         list_themes,
         set_theme,
+        set_trust,
         get_settings,
         set_setting,
         set_provider,
@@ -1719,7 +1734,7 @@ pub const Rpc = struct {
         catalog_json,
         unknown,
     } {
-        return if (std.mem.eql(u8, t, "prompt")) .prompt else if (std.mem.eql(u8, t, "steer")) .steer else if (std.mem.eql(u8, t, "follow_up")) .follow_up else if (std.mem.eql(u8, t, "abort")) .abort else if (std.mem.eql(u8, t, "clear_queue")) .clear_queue else if (std.mem.eql(u8, t, "unqueue")) .unqueue else if (std.mem.eql(u8, t, "unqueue_one")) .unqueue_one else if (std.mem.eql(u8, t, "new_session")) .new_session else if (std.mem.eql(u8, t, "get_state")) .get_state else if (std.mem.eql(u8, t, "set_model")) .set_model else if (std.mem.eql(u8, t, "cycle_model")) .cycle_model else if (std.mem.eql(u8, t, "get_available_models")) .get_available_models else if (std.mem.eql(u8, t, "set_thinking_level")) .set_thinking_level else if (std.mem.eql(u8, t, "cycle_thinking_level")) .cycle_thinking_level else if (std.mem.eql(u8, t, "get_available_thinking_levels")) .get_available_thinking_levels else if (std.mem.eql(u8, t, "set_steering_mode")) .set_steering_mode else if (std.mem.eql(u8, t, "set_follow_up_mode")) .set_follow_up_mode else if (std.mem.eql(u8, t, "compact")) .compact else if (std.mem.eql(u8, t, "set_auto_compaction")) .set_auto_compaction else if (std.mem.eql(u8, t, "bash")) .bash else if (std.mem.eql(u8, t, "get_session_stats")) .get_session_stats else if (std.mem.eql(u8, t, "export_html")) .export_html else if (std.mem.eql(u8, t, "switch_session")) .switch_session else if (std.mem.eql(u8, t, "clone")) .clone else if (std.mem.eql(u8, t, "get_entries")) .get_entries else if (std.mem.eql(u8, t, "peek_messages")) .peek_messages else if (std.mem.eql(u8, t, "get_tree")) .get_tree else if (std.mem.eql(u8, t, "get_last_assistant_text")) .get_last_assistant_text else if (std.mem.eql(u8, t, "set_session_name")) .set_session_name else if (std.mem.eql(u8, t, "get_messages")) .get_messages else if (std.mem.eql(u8, t, "get_commands")) .get_commands else if (std.mem.eql(u8, t, "delete_session")) .delete_session else if (std.mem.eql(u8, t, "delete_project")) .delete_project else if (std.mem.eql(u8, t, "list_trash")) .list_trash else if (std.mem.eql(u8, t, "restore_trash")) .restore_trash else if (std.mem.eql(u8, t, "purge_trash")) .purge_trash else if (std.mem.eql(u8, t, "list_sessions")) .list_sessions else if (std.mem.eql(u8, t, "list_projects")) .list_projects else if (std.mem.eql(u8, t, "takeover_session")) .takeover_session else if (std.mem.eql(u8, t, "get_changes")) .get_changes else if (std.mem.eql(u8, t, "revert_file")) .revert_file else if (std.mem.eql(u8, t, "search_files")) .search_files else if (std.mem.eql(u8, t, "list_files")) .list_files else if (std.mem.eql(u8, t, "rename_file")) .rename_file else if (std.mem.eql(u8, t, "list_themes")) .list_themes else if (std.mem.eql(u8, t, "set_theme")) .set_theme else if (std.mem.eql(u8, t, "get_settings")) .get_settings else if (std.mem.eql(u8, t, "set_setting")) .set_setting else if (std.mem.eql(u8, t, "set_provider")) .set_provider else if (std.mem.eql(u8, t, "set_mcp")) .set_mcp else if (std.mem.eql(u8, t, "set_memory")) .set_memory else if (std.mem.eql(u8, t, "set_agent")) .set_agent else if (std.mem.eql(u8, t, "fetch_models")) .fetch_models else if (std.mem.eql(u8, t, "catalog_json")) .catalog_json else .unknown;
+        return if (std.mem.eql(u8, t, "prompt")) .prompt else if (std.mem.eql(u8, t, "steer")) .steer else if (std.mem.eql(u8, t, "follow_up")) .follow_up else if (std.mem.eql(u8, t, "abort")) .abort else if (std.mem.eql(u8, t, "clear_queue")) .clear_queue else if (std.mem.eql(u8, t, "unqueue")) .unqueue else if (std.mem.eql(u8, t, "unqueue_one")) .unqueue_one else if (std.mem.eql(u8, t, "new_session")) .new_session else if (std.mem.eql(u8, t, "get_state")) .get_state else if (std.mem.eql(u8, t, "set_model")) .set_model else if (std.mem.eql(u8, t, "cycle_model")) .cycle_model else if (std.mem.eql(u8, t, "get_available_models")) .get_available_models else if (std.mem.eql(u8, t, "set_thinking_level")) .set_thinking_level else if (std.mem.eql(u8, t, "cycle_thinking_level")) .cycle_thinking_level else if (std.mem.eql(u8, t, "get_available_thinking_levels")) .get_available_thinking_levels else if (std.mem.eql(u8, t, "set_steering_mode")) .set_steering_mode else if (std.mem.eql(u8, t, "set_follow_up_mode")) .set_follow_up_mode else if (std.mem.eql(u8, t, "compact")) .compact else if (std.mem.eql(u8, t, "set_auto_compaction")) .set_auto_compaction else if (std.mem.eql(u8, t, "bash")) .bash else if (std.mem.eql(u8, t, "get_session_stats")) .get_session_stats else if (std.mem.eql(u8, t, "export_html")) .export_html else if (std.mem.eql(u8, t, "switch_session")) .switch_session else if (std.mem.eql(u8, t, "clone")) .clone else if (std.mem.eql(u8, t, "get_entries")) .get_entries else if (std.mem.eql(u8, t, "peek_messages")) .peek_messages else if (std.mem.eql(u8, t, "get_tree")) .get_tree else if (std.mem.eql(u8, t, "get_last_assistant_text")) .get_last_assistant_text else if (std.mem.eql(u8, t, "set_session_name")) .set_session_name else if (std.mem.eql(u8, t, "get_messages")) .get_messages else if (std.mem.eql(u8, t, "get_commands")) .get_commands else if (std.mem.eql(u8, t, "delete_session")) .delete_session else if (std.mem.eql(u8, t, "delete_project")) .delete_project else if (std.mem.eql(u8, t, "list_trash")) .list_trash else if (std.mem.eql(u8, t, "restore_trash")) .restore_trash else if (std.mem.eql(u8, t, "purge_trash")) .purge_trash else if (std.mem.eql(u8, t, "list_sessions")) .list_sessions else if (std.mem.eql(u8, t, "list_projects")) .list_projects else if (std.mem.eql(u8, t, "takeover_session")) .takeover_session else if (std.mem.eql(u8, t, "get_changes")) .get_changes else if (std.mem.eql(u8, t, "revert_file")) .revert_file else if (std.mem.eql(u8, t, "search_files")) .search_files else if (std.mem.eql(u8, t, "list_files")) .list_files else if (std.mem.eql(u8, t, "rename_file")) .rename_file else if (std.mem.eql(u8, t, "list_themes")) .list_themes else if (std.mem.eql(u8, t, "set_theme")) .set_theme else if (std.mem.eql(u8, t, "set_trust")) .set_trust else if (std.mem.eql(u8, t, "get_settings")) .get_settings else if (std.mem.eql(u8, t, "set_setting")) .set_setting else if (std.mem.eql(u8, t, "set_provider")) .set_provider else if (std.mem.eql(u8, t, "set_mcp")) .set_mcp else if (std.mem.eql(u8, t, "set_memory")) .set_memory else if (std.mem.eql(u8, t, "set_agent")) .set_agent else if (std.mem.eql(u8, t, "fetch_models")) .fetch_models else if (std.mem.eql(u8, t, "catalog_json")) .catalog_json else .unknown;
     }
 
     /// The full command dispatch, shared by the queued path (execJob) and the
@@ -1921,6 +1936,9 @@ pub const Rpc = struct {
             },
             .set_theme => {
                 self.cmdSetTheme(job) catch {};
+            },
+            .set_trust => {
+                self.cmdSetTrust(job) catch {};
             },
             .get_settings => {
                 self.cmdGetSettings(job) catch |err| self.fail(job.id, "get_settings", @errorName(err)) catch {};
@@ -2433,6 +2451,60 @@ pub const Rpc = struct {
         try o.appendSlice(tj);
         try o.append('}');
         self.okData(job.id, "set_theme", o.items) catch {};
+    }
+
+    /// set_trust: the web counterpart of the TUI's /trust prompt (pi's
+    /// five save options). Persists the decision through the trust store
+    /// and updates the live project_trusted flag; `cwd` may target another
+    /// project (the store entry only affects sessions started there).
+    /// Resource reload is deliberately NOT part of this: project MCP/skills
+    /// wiring happens at session build time in main.zig — the response
+    /// carries the resulting trusted flag instead of pretending a live
+    /// re-scan happened.
+    fn cmdSetTrust(self: *Rpc, job: *const Job) !void {
+        const kind = job.text orelse {
+            self.fail(job.id, "set_trust", "missing \"kind\"") catch {};
+            return;
+        };
+        const target = job.cwd orelse self.cwd_abs;
+        var store = trust.Store.init(self.alloc, self.io, self.cfg.base_dir) catch null;
+        defer if (store) |*st| st.deinit();
+        var trusted = false;
+        if (std.mem.eql(u8, kind, "trust")) {
+            if (store) |*st| st.set(target, true) catch {};
+            trusted = true;
+        } else if (std.mem.eql(u8, kind, "trust_parent")) {
+            if (store) |*st| st.setParent(target) catch {
+                self.fail(job.id, "set_trust", "no parent folder") catch {};
+                return;
+            };
+            trusted = true;
+        } else if (std.mem.eql(u8, kind, "trust_session")) {
+            trusted = true; // session-only: no store write
+        } else if (std.mem.eql(u8, kind, "distrust")) {
+            if (store) |*st| st.set(target, false) catch {};
+            trusted = false;
+        } else if (std.mem.eql(u8, kind, "distrust_session")) {
+            trusted = false; // session-only: no store write
+        } else {
+            const em = std.fmt.allocPrint(self.alloc, "unknown kind: {s}", .{kind}) catch "unknown kind";
+            defer self.alloc.free(em);
+            self.fail(job.id, "set_trust", em) catch {};
+            return;
+        }
+        // The boot project's live flag: the tab Rpc answers for it, and
+        // new tabs/sessions built from the factory read their own.
+        if (std.mem.eql(u8, target, self.cwd_abs)) {
+            self.project_trusted = trusted;
+        }
+        var o = std.array_list.Managed(u8).init(self.alloc);
+        defer o.deinit();
+        try o.appendSlice("{\"kind\":");
+        try escape(&o, kind);
+        try o.appendSlice(",\"cwd\":");
+        try escape(&o, target);
+        try o.print(",\"trusted\":{s}}}", .{if (trusted) "true" else "false"});
+        self.okData(job.id, "set_trust", o.items) catch {};
     }
 
     /// get_settings: one aggregate read for the web settings page (the zcode
@@ -4098,6 +4170,10 @@ pub const Rpc = struct {
         // in the agent itself.
         try o.appendSlice(",\"planMode\":");
         try o.appendSlice(if (s.plan_mode) "true" else "false");
+        // Project trust: the chat page can badge an untrusted project and
+        // link to the settings page (set_trust) instead of "go use the TUI".
+        try o.appendSlice(",\"projectTrusted\":");
+        try o.appendSlice(if (self.project_trusted) "true" else "false");
         if (s.store) |st| {
             try o.appendSlice(",\"sessionFile\":");
             try escape(&o, st.path);

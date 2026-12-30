@@ -44,9 +44,17 @@ pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) Error!Image {
     var trns_buf: [256]u8 = @splat(255);
     var trns_len: usize = 0;
     var trns_rgb: ?[6]u16 = null;
-    var idat_off: usize = 0;
-    var idat_len: usize = 0;
-    var idat_started = false;
+    // IDAT segments: (offset, length) pairs. A decoder that writes PNG in
+    // 16 KB chunks (macOS screencapture, Playwright, most encoders) emits
+    // MANY IDAT chunks; each is a separate chunk frame (len+type+data+crc),
+    // so the segments are NOT byte-contiguous in the file. The old code
+    // compared "end of previous segment" against "data_start of the next"
+    // (which skips len+type) — off by the 12-byte chunk framing — and every
+    // multi-IDAT PNG failed as Corrupt, silently falling back to sending
+    // the ORIGINAL (uncompressed) bytes to the model. We keep the segments
+    // and concatenate right before inflate instead.
+    var idat_segs: [64]struct { off: usize, len: usize } = undefined;
+    var idat_nseg: usize = 0;
 
     var i: usize = 8;
     while (i + 12 <= bytes.len) {
@@ -101,24 +109,33 @@ pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) Error!Image {
                 trns_rgb = .{ std.mem.readInt(u16, data[0..2], .big), 0, 0, 0, 0, 0 };
             }
         } else if (std.mem.eql(u8, ctype, "IDAT")) {
-            if (!idat_started) {
-                idat_off = data_start;
-                idat_len = len;
-                idat_started = true;
-            } else if (idat_off + idat_len == data_start) {
-                idat_len += len;
-            } else {
-                return error.Corrupt; // non-contiguous IDAT
+            if (idat_nseg < idat_segs.len) {
+                idat_segs[idat_nseg] = .{ .off = data_start, .len = len };
+                idat_nseg += 1;
             }
+            // Beyond the cap: keep scanning (chunks still validated by CRC
+            // above); the concat below takes what it has.
         } else if (std.mem.eql(u8, ctype, "IEND")) {
             break;
         }
         i = data_start + len + 4;
     }
-    if (!have_ihdr or !idat_started) return error.Corrupt;
+    if (!have_ihdr or idat_nseg == 0) return error.Corrupt;
 
-    const raw = try inflate(alloc, bytes[idat_off..][0..idat_len]);
+    // Concatenate the IDAT segments (usually 1 for small PNGs, 20+ for
+    // real screenshots) into one contiguous zlib stream.
+    var total: usize = 0;
+    for (idat_segs[0..idat_nseg]) |seg| total += seg.len;
+    const idat_buf = try alloc.alloc(u8, total);
+    errdefer alloc.free(idat_buf);
+    var copy_at: usize = 0;
+    for (idat_segs[0..idat_nseg]) |seg| {
+        @memcpy(idat_buf[copy_at..][0..seg.len], bytes[seg.off..][0..seg.len]);
+        copy_at += seg.len;
+    }
+    const raw = try inflate(alloc, idat_buf);
     defer alloc.free(raw);
+    defer alloc.free(idat_buf);
 
     const channels: usize = switch (ihdr.color_type) {
         0 => 1,
@@ -424,6 +441,93 @@ const testing = std.testing;
 fn expectPx(img: Image, x: usize, y: usize, r: u8, g: u8, b: u8, a: u8) !void {
     const o = (y * img.width + x) * 4;
     try testing.expectEqualSlices(u8, &.{ r, g, b, a }, img.rgba[o .. o + 4]);
+}
+
+test "png decode: multi-IDAT chunks (real screenshots split at 16 KB)" {
+    // Regression: macOS screencapture / Playwright / most encoders write
+    // IDAT in multiple chunks. The old contiguity check compared
+    // "end of previous segment" with "data_start of the next" — which
+    // skips the 12-byte chunk framing — so EVERY multi-IDAT PNG failed
+    // as Corrupt and read-of-image silently sent the original bytes.
+    const a = testing.allocator;
+    var px: [40 * 30 * 4]u8 = undefined;
+    var y: usize = 0;
+    while (y < 30) : (y += 1) {
+        var x: usize = 0;
+        while (x < 40) : (x += 1) {
+            const i = (y * 40 + x) * 4;
+            px[i] = @intCast(x * 6);
+            px[i + 1] = @intCast(y * 8);
+            px[i + 2] = @intCast((x + y) * 3);
+            px[i + 3] = 255;
+        }
+    }
+    const src = Image{ .width = 40, .height = 30, .rgba = &px };
+    const whole = try encode(a, src);
+    defer a.free(whole);
+
+    // Parse the encoded PNG into chunks, then re-emit: sig + IHDR +
+    // IDAT re-split into 500-byte frames + IEND.
+    var chunks = std.array_list.Managed(struct { typ: [4]u8, data: []const u8 }).init(a);
+    defer {
+        for (chunks.items) |c| a.free(c.data);
+        chunks.deinit();
+    }
+    var i: usize = 8;
+    while (i + 12 <= whole.len) {
+        const len = std.mem.readInt(u32, whole[i..][0..4], .big);
+        const typ = whole[i + 4 ..][0..4];
+        const data = try a.dupe(u8, whole[i + 8 ..][0..len]);
+        try chunks.append(.{ .typ = typ.*, .data = data });
+        i += 12 + len;
+        if (std.mem.eql(u8, typ[0..], "IEND")) break;
+    }
+
+    // Collect the concatenated IDAT payload.
+    var idat = std.array_list.Managed(u8).init(a);
+    defer idat.deinit();
+    for (chunks.items) |c| {
+        if (std.mem.eql(u8, c.typ[0..], "IDAT")) try idat.appendSlice(c.data);
+    }
+
+    // Re-emit.
+    var out = std.array_list.Managed(u8).init(a);
+    defer out.deinit();
+    try out.appendSlice(&[_]u8{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A });
+    const appendChunk = struct {
+        fn f(o: *std.array_list.Managed(u8), typ: []const u8, data: []const u8) !void {
+            var hdr: [8]u8 = undefined;
+            std.mem.writeInt(u32, hdr[0..4], @intCast(data.len), .big);
+            @memcpy(hdr[4..8], typ);
+            try o.appendSlice(&hdr);
+            try o.appendSlice(data);
+            // PNG CRC covers type+data ONLY (not the length field).
+            var crc_buf = try a.alloc(u8, 4 + data.len);
+            defer a.free(crc_buf);
+            @memcpy(crc_buf[0..4], typ);
+            @memcpy(crc_buf[4..], data);
+            var crc_bytes: [4]u8 = undefined;
+            std.mem.writeInt(u32, &crc_bytes, std.hash.Crc32.hash(crc_buf), .big);
+            try o.appendSlice(&crc_bytes);
+        }
+    }.f;
+    for (chunks.items) |c| {
+        if (std.mem.eql(u8, c.typ[0..], "IHDR")) try appendChunk(&out, c.typ[0..], c.data);
+    }
+    var k: usize = 0;
+    while (k < idat.items.len) {
+        const n = @min(500, idat.items.len - k);
+        try appendChunk(&out, &.{ 'I', 'D', 'A', 'T' }, idat.items[k..][0..n]);
+        k += n;
+    }
+    try appendChunk(&out, &.{ 'I', 'E', 'N', 'D' }, &.{});
+
+    var img = try decode(a, out.items);
+    defer img.deinit(a);
+    try testing.expectEqual(@as(u32, 40), img.width);
+    try testing.expectEqual(@as(u32, 30), img.height);
+    try expectPx(img, 0, 0, 0, 0, 0, 255);
+    try expectPx(img, 39, 29, @intCast(39 * 6), @intCast(29 * 8), @intCast((39 + 29) * 3), 255);
 }
 
 test "png decode: RGBA 8-bit with every filter type (0..4)" {

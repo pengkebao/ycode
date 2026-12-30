@@ -938,6 +938,7 @@ fn runGui(
         .cwd_abs = cwd_abs,
         .home_dir = home_dir,
         .project_trusted = project_trusted,
+        .trust_store = trust_store,
     };
     // YCODE_GUI_TOKEN pins the token for long-running services (docs/remote.md).
     // Malformed values are ignored with a warning — never a weaker token.

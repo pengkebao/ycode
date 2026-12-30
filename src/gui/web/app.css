@@ -1039,6 +1039,16 @@ body.resizing iframe, body.resizing textarea { pointer-events: none; }
 .srow-hint { font-size: 12px; color: var(--ink-dim); }
 .sval { font-size: 13.5px; color: var(--ink); font-family: var(--mono); }
 .smsg { font-size: 13.5px; color: var(--ink-muted); margin: 8px 0; }
+
+/* project trust row (settings › 项目设置): status + the five /trust actions */
+.trust-row {
+  display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+  margin: 10px 0 14px; padding: 10px 12px;
+  border: 1px solid var(--border); border-radius: 8px;
+  background: var(--bg-soft, transparent);
+}
+.trust-acts { display: flex; gap: 8px; flex-wrap: wrap; }
+.trust-acts .btn { font-size: 12.5px; padding: 5px 12px; }
 .sub-h { font-size: 15px; margin: 22px 0 8px; font-weight: 600; }
 
 /* select fields (reuse the app's select styling) */

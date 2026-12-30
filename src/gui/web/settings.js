@@ -984,7 +984,7 @@ function renderMemory(d, el, api2) {
     h.textContent = label;
     el.appendChild(h);
     if (scope === 'project' && !d.projectTrusted) {
-      el.appendChild(elMsg('该项目未信任，项目记忆不可用（在 TUI 里 /trust 后刷新）。'));
+      el.appendChild(elMsg('该项目未信任，项目记忆不可用（在「项目设置」页信任后刷新）。'));
       continue;
     }
     const raw = (mem[scope] || '').trim();
@@ -1793,8 +1793,46 @@ function renderProject(d, el, api2) {
   h.className = 'srow-hint';
   h.textContent = '当前项目：' + (d.projectCwd || '(未知)') + (d.projectTrusted ? '' : '（未信任——项目设置被跳过）');
   el.appendChild(h);
+  // Trust row: decision buttons (pi's five /trust options) shown when the
+  // project is untrusted, plus a compact status + re-decide entry when it
+  // is trusted. set_trust persists through the trust store; the page then
+  // re-reads get_settings so every section reflects the new state.
+  {
+    const row = document.createElement('div');
+    row.className = 'trust-row';
+    const cur = document.createElement('span');
+    cur.className = 'srow-hint';
+    cur.textContent = d.projectTrusted ? '当前：已信任' : '当前：未信任';
+    row.appendChild(cur);
+    const acts = document.createElement('div');
+    acts.className = 'trust-acts';
+    const mk = (kind, label, hint) => {
+      const b = document.createElement('button');
+      b.className = 'btn sbtn';
+      b.textContent = label;
+      if (hint) b.title = hint;
+      b.addEventListener('click', async () => {
+        b.disabled = true;
+        const rr = await api2.rpc('set_trust', { kind, cwd: targetProjectCwd() });
+        if (!rr.success) { api2.toast(rr.error || '信任决策保存失败', true); b.disabled = false; return; }
+        api2.toast('已保存：' + label, false);
+        await refreshSettings(api2);
+      });
+      acts.appendChild(b);
+    };
+    if (!d.projectTrusted) {
+      mk('trust', '信任', '保存信任决策（写入信任存储），本项目的设置/记忆/MCP 生效');
+      mk('trust_parent', '信任父目录', '');
+      mk('trust_session', '仅本会话信任', '不写存储，重开会话后重新询问');
+      mk('distrust_session', '仅本会话不信任', '');
+    } else {
+      mk('distrust', '取消信任', '保存不信任决策');
+    }
+    row.appendChild(acts);
+    el.appendChild(row);
+  }
   if (!d.projectTrusted) {
-    el.appendChild(elMsg('该项目未被信任，项目级设置不生效。在 TUI 里 /trust 信任后刷新本页。'));
+    el.appendChild(elMsg('该项目未被信任，项目级设置不生效。选择上方决策后本页自动刷新（项目级 MCP 需新会话/新标签页加载）。'));
     return;
   }
   // Project-scoped overrides written to <cwd>/.ycode/settings.json (set_setting

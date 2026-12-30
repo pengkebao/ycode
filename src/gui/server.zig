@@ -21,6 +21,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const sse = @import("sse.zig");
 const rpcmod = @import("../core/rpc.zig");
+const trustmod = @import("../core/trust.zig");
 const agent = @import("../core/agent.zig");
 const config = @import("../core/config.zig");
 const tools = @import("../tools/registry.zig");
@@ -222,6 +223,10 @@ pub const TabFactory = struct {
     cwd_abs: []const u8,
     home_dir: ?[]const u8,
     project_trusted: bool,
+    /// The trust store (borrowed from main): per-tab Rpcs carry it so a
+    /// tab's set_trust resolves decisions for projects other than the
+    /// boot cwd too.
+    trust_store: ?*trustmod.Store,
 };
 
 pub const TagSlot = struct {
@@ -1224,7 +1229,11 @@ pub const GuiServer = struct {
         rpc.installContextGuard();
         rpc.installAbortFlag();
         rpc.configureLock(.gui, self.boot_pid);
-        rpc.configureSkills(factory.home_dir, factory.project_trusted);
+        // Trust flag read from the boot Rpc, not the factory snapshot:
+        // a web set_trust (settings page) updates the boot Rpc only, and
+        // tabs opened after that must see the new decision.
+        rpc.configureTrust(factory.trust_store);
+        rpc.configureSkills(factory.home_dir, boot.project_trusted);
 
         // Target: either a fresh session or an existing file.
         const o = switch (obj) {
