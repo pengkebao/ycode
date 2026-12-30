@@ -1,7 +1,7 @@
 <!-- 2026-12-16 07:39:05 -->
 YCODE wrapDescLines CJK 越界修复（7faf889）：老实现 text_buf[512] 按 max_w 字节切 8 槽但换行判定/memcpy 长度用 visualWidth 列数——CJK（2列/3字节）导致槽内覆写和越出 text_buf（static 越界写→UB→/project-settings 菜单 Enter 卡死）。新实现：槽按字节、换行比较字节、超长词截断、max_w clamp 保证 8 槽总在 buffer 内。教训：凡"宽度 vs 字节"混用的 memcpy 都是隐患；renderSettingsView/renderProjSettingsView 共用此函数
 <!-- 2026-12-22 06:39:09 -->
-Gitee v5 release 附件上传路径是 /repos/{owner}/{repo}/releases/{id}/attach_files（不是 /assets！/assets 返回 404/500）。字段名 file，multipart。release 创建字段名是 name（不是 release_name）。Gitee release 页 URL: gitee.com/pkb/ycode/releases/tag/v0.5.1
+Gitee v5 release 附件上传路径是 /repos/{owner}/{repo}/releases/{id}/attach_files（不是 /assets！/assets 返回 404/500）。字段名 file，multipart。release 创建字段名是 name（不是 release_name）+ target_commitish 必填。Gitee release 页 URL: gitee.com/pkb/ycode/releases/tag/v0.5.1。注意：attach_files 可能整体 500（Gitee 服务端故障，2026-12-30 v0.5.15 发布时连续 4 轮 0/9——token 有效、contents API 可写、旧 release 同样 500），此时只能等恢复或网页端登录拖拽；createFile/contents API 正常不代表 attach_files 正常
 <!-- 2026-12-22 07:48:48 -->
 Windows 自我更新锁（commit 93b25c0）：运行中的 exe 被内核锁住，rename 覆盖报 sharing violation。修法=isSelfUpdate 检测自身即目标 → 旧文件先 rename 到 .old（Windows 允许 rename 已打开的 exe，锁在 image 不在目录项）→ 写新 exe → rename 就位 → 尽力删 .old（删不掉无害，下次先删残留）。POSIX 无此问题（inode 引用计数）。改 selfinstall.zig 时注意 zig build-exe 直编不行（缺 build_info module），要用 zig build -Dtarget=x86_64-windows-gnu
 <!-- 2026-12-22 08:59:11 -->
