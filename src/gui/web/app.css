@@ -588,6 +588,14 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 4p
 .send:hover { filter: brightness(1.08); }
 :root[data-theme="light"] .send:hover { filter: brightness(0.92); }
 .send.stop { background: var(--warning); }
+/* 附件按钮（📎）：与 send 同尺寸，但 ghost 底色——它是输入辅助不是主操作，
+   streaming 时 send 变 ■（停止），两个按钮并排不能撞色。 */
+.send.attach {
+  background: var(--bg-raise); color: var(--ink-dim); border: 1px solid var(--line);
+  font-size: 16px;
+}
+.send.attach:hover { filter: brightness(1.08); color: var(--ink); }
+:root[data-theme="light"] .send.attach:hover { filter: brightness(0.95); }
 /* Queued steering / follow-up rows (pi updatePendingMessagesDisplay):
    dim pending lines above the composer, tag-colored, ✕ restores all. */
 .queued-banner { padding: 2px 0 2px; max-width: 100%; }
@@ -794,7 +802,12 @@ kbd { font-family: var(--mono); border: 1px solid var(--line); border-radius: 4p
   .toolbar .spacer { display: none; }
   .toolbar .usage-bar { flex: 1 1 auto; min-width: 0; }
   .toolbar .switch { white-space: nowrap; margin-left: auto; }
-  .msg.assistant, .tool, .thinking { margin-left: 12px; margin-right: 12px; }
+  /* 窄屏内容列：margin 12px 已经给了呼吸空间，assistant 的 24px padding
+     再叠上去就是 36px——用户反馈「总结的内容离左边太远」。padding 归零，
+     只留 margin；user 色块保持 12px（与列对齐）。 */
+  .msg.assistant { padding-left: 0; padding-right: 0; margin-left: 12px; margin-right: 12px; }
+  .msg.system, .msg.error { padding-left: 12px; padding-right: 12px; }
+  .tool, .thinking { margin-left: 12px; margin-right: 12px; }
   .msg.user { padding-left: 12px; padding-right: 12px; }
   .composer-wrap { padding-left: 12px; padding-right: 12px; }
   /* Right pane (files/changes): a fixed drawer like the left one — the

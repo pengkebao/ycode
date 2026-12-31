@@ -966,6 +966,26 @@ sendBtn.addEventListener('click', () => {
   input.value = ''; autosize();
   send(v);
 });
+// 附件按钮（📎）：手机端没有粘贴/拖拽，用系统文件选择器补上图片附件入口。
+// 与 queue-fu 同模式：JS 动态创建插在 send 之前，复用 addImageFiles。
+const attachBtn = document.createElement('button');
+attachBtn.id = 'attach';
+attachBtn.className = 'send attach';
+attachBtn.title = '添加图片附件';
+attachBtn.setAttribute('aria-label', '添加图片附件');
+attachBtn.textContent = '📎';
+const attachInput = document.createElement('input');
+attachInput.type = 'file';
+attachInput.accept = 'image/*';
+attachInput.multiple = true;
+attachInput.hidden = true;
+attachInput.addEventListener('change', () => {
+  addImageFiles([...attachInput.files]);
+  attachInput.value = ''; // 同一张图可重复选
+});
+attachBtn.addEventListener('click', () => attachInput.click());
+sendBtn.before(attachBtn);
+sendBtn.before(attachInput);
 // 排队按钮（streaming 时出现）：把输入框内容作为 follow-up 排队（= alt+enter）
 const queueFuBtn = document.createElement('button');
 queueFuBtn.id = 'queue-fu';
