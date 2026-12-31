@@ -3624,6 +3624,21 @@ pub const Session = struct {
                 };
             }
         }
+        // Abort gate: the stop button sets this session's flag but only the
+        // LLM stream layer reads it. A tool that starts AFTER the user pressed
+        // stop (e.g. the model's second image read, a grep over a huge tree)
+        // would run to completion anyway — the tool round only checks the flag
+        // AFTER all tools return. Fail fast with an error result so the
+        // assistant's tool_call keeps its paired tool result and the turn
+        // settles on the next isAborted() check (agent.zig round boundary).
+        if (self.isAborted()) {
+            return .{
+                .content = std.fmt.allocPrint(self.alloc, "aborted by user", .{}) catch "aborted by user",
+                .is_error = true,
+                .duration_ms = 0,
+            };
+        }
+
         // pi executePreparedToolCall: performance.now() (monotonic) before
         // the call, `Math.round(now - startedAt)` after it.
         const start = ss.monoMs(self.io);
@@ -3771,6 +3786,18 @@ pub const Session = struct {
     }
 
     fn execTool(self: *Session, slot: usize, name: []const u8, call_id: []const u8, args_json: []const u8) tools.ToolResult {
+        // Abort gate (same reason as execToolTimed): a turn whose flag is set
+        // must not START a tool — the LLM stream's abort check only fires on
+        // the next round, so a tool launched after the stop press would run to
+        // completion. Covers the parallel-tool threads too (they reach this
+        // via execToolTimed → toolThreadMain → execTool).
+        if (self.isAborted()) {
+            return .{
+                .content = std.fmt.allocPrint(self.alloc, "aborted by user", .{}) catch "aborted by user",
+                .is_error = true,
+                .duration_ms = 0,
+            };
+        }
         const tool = self.registry.find(name) orelse
             return .{ .content = std.fmt.allocPrint(self.alloc, "unknown tool: {s}", .{name}) catch "", .is_error = true };
         // pi setActiveTools: tools outside the override list are not just

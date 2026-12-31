@@ -39,6 +39,14 @@ pub const Gate = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
     enabled: std.atomic.Value(bool) = .init(false),
+    /// Optional stop-signal probe, read by the parking worker each poll:
+    /// when it returns true (the session's abort flag is set — the stop
+    /// button), a pending approval is released as DENIED so the turn can
+    /// settle instead of hanging on a dialog nobody will click. The server
+    /// wires it to the boot session's isAborted; tabs share the flag with
+    /// the boot session's abort_check (same closure, same ctx).
+    abort_check: ?*const fn (?*anyopaque) bool = null,
+    abort_ctx: ?*anyopaque = null,
     mutex: std.Io.Mutex = .init,
     pending: std.ArrayListUnmanaged(*Pending) = .empty,
     /// Called with the JSON line to broadcast (the approval_required event).
@@ -116,9 +124,25 @@ pub const Gate = struct {
 
         self.publish(item);
 
-        // Park until the user decides (or the switch is turned off).
+        // Park until the user decides, the switch is turned off, or the
+        // session is aborted. A plain wait() would ignore the stop button:
+        // the agent loop's abort checks only fire after tools return, so a
+        // parked approval would hold the worker until the user noticed the
+        // dialog and clicked Deny. Poll in short slices and re-check the
+        // abort flag; a decided item wins over the abort (the user's click
+        // is the final word).
         while (item.decided.load(.acquire) == 0) {
-            item.wake.wait(self.io) catch break;
+            item.wake.waitTimeout(self.io, .{ .duration = .{ .raw = std.Io.Duration.fromMilliseconds(100), .clock = .awake } }) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => break,
+            };
+            if (item.decided.load(.acquire) != 0) break;
+            if (self.abort_check) |f| {
+                if (f(self.abort_ctx)) {
+                    item.decided.store(2, .release); // aborted ⇒ denied
+                    break;
+                }
+            }
         }
         const decision = item.decided.load(.acquire);
 

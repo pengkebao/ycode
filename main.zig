@@ -971,6 +971,13 @@ fn runGui(
     gate.* = gui_approval.Gate.init(alloc, io);
     gate.notify = gui_server.notifyViaHub;
     gate.notify_ctx = &server;
+    // Stop-button probe: a parked approval must die with the turn. The stop
+    // RPC sets the session's abort flag, but the Gate's park loop only wakes
+    // on a user click — wire it to the boot session's isAborted (the tab
+    // factory shares the same boot rpc/flags, so every tab's pending
+    // approval reads the same probe).
+    gate.abort_check = @import("src/core/agent.zig").Session.abortCheckCtx;
+    gate.abort_ctx = session;
     if (events.getGlobal()) |bus| bus.add(gate.listener()) catch {};
     server.approval = gate;
 
