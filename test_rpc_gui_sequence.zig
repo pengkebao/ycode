@@ -469,6 +469,35 @@ test "per-session abort: the session flag stops only its own turn" {
     session.clearAbort();
 }
 
+test "stop button: a tool started after the abort is not executed" {
+    const alloc = std.testing.allocator;
+    const f = try initFixture(alloc);
+    defer {
+        f.deinit();
+        alloc.destroy(f);
+    }
+    // Regression: the stop RPC sets the session's abort flag, but only the
+    // LLM stream layer read it — a tool call that STARTED after the user
+    // pressed stop still ran to completion (the tool round checks the flag
+    // only after all tools return). execToolTimed/execTool now fail fast.
+    // `ls` on the project root would succeed if the tool actually ran.
+    agent.clearAbort();
+    f.session.requestAbort(); // per-session flag (installAbortFlag path)
+    f.session.installAbortFlag();
+    f.session.requestAbort();
+    try std.testing.expect(f.session.isAborted());
+    const res = f.session.execToolTimedPub(0, "ls", "call_1", "{\"path\":\".\"}");
+    try std.testing.expect(res.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, res.content, "aborted by user") != null);
+    alloc.free(res.content); // tool contract: the caller frees content
+    f.session.clearAbort();
+    // And without the flag the same call succeeds (the guard is the flag,
+    // not a hard block).
+    const ok = f.session.execToolTimedPub(0, "ls", "call_2", "{\"path\":\".\"}");
+    try std.testing.expect(!ok.is_error);
+    alloc.free(ok.content);
+}
+
 test "image-only prompt: empty message + images is legal" {
     const alloc = std.testing.allocator;
     const f = try initFixture(alloc);

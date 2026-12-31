@@ -504,7 +504,7 @@ const loop_guard_block_at: u32 = 6;
 fn messageHash(m: *const msg.Message) u64 {
     var h: u64 = 0xcbf29ce484222325;
     h ^= @as(u8, @backingInt(m.role));
-    h *= 0x100000001b3;
+    h = h *% 0x100000001b3;
     for (m.blocks.items) |b| {
         var tag: u8 = 0;
         var s: []const u8 = "";
@@ -520,32 +520,32 @@ fn messageHash(m: *const msg.Message) u64 {
             .tool_call => |tc| {
                 tag = 3;
                 h ^= tag;
-                h *= 0x100000001b3;
+                h = h *% 0x100000001b3;
                 for (tc.id) |c| {
                     h ^= c;
-                    h *= 0x100000001b3;
+                    h = h *% 0x100000001b3;
                 }
                 for (tc.name) |c| {
                     h ^= c;
-                    h *= 0x100000001b3;
+                    h = h *% 0x100000001b3;
                 }
                 for (tc.arguments) |c| {
                     h ^= c;
-                    h *= 0x100000001b3;
+                    h = h *% 0x100000001b3;
                 }
                 continue;
             },
             .tool_result => |tr| {
                 tag = 4;
                 h ^= tag;
-                h *= 0x100000001b3;
+                h = h *% 0x100000001b3;
                 for (tr.tool_call_id) |c| {
                     h ^= c;
-                    h *= 0x100000001b3;
+                    h = h *% 0x100000001b3;
                 }
                 for (tr.content) |c| {
                     h ^= c;
-                    h *= 0x100000001b3;
+                    h = h *% 0x100000001b3;
                 }
                 continue;
             },
@@ -555,10 +555,10 @@ fn messageHash(m: *const msg.Message) u64 {
             },
         }
         h ^= tag;
-        h *= 0x100000001b3;
+        h = h *% 0x100000001b3;
         for (s) |c| {
             h ^= c;
-            h *= 0x100000001b3;
+            h = h *% 0x100000001b3;
         }
     }
     return h;
@@ -1735,6 +1735,13 @@ pub const Session = struct {
     /// set later, and by-value init cannot capture `self`) falls back to
     /// the global SIGINT flag. Without this, the FIRST bash tool call in
     /// any TUI/CLI session dereferenced null and segfaulted the process.
+    /// Test seam: execToolTimed is private (the tool round and toolThreadMain
+    /// call it internally); test_rpc_gui_sequence exercises the abort gate
+    /// through it. Production callers go through executeToolsParallel.
+    pub fn execToolTimedPub(self: *Session, slot: usize, name: []const u8, id: []const u8, args_json: []const u8) tools.ToolResult {
+        return self.execToolTimed(slot, name, id, args_json);
+    }
+
     pub fn abortCheckCtx(ctx: ?*anyopaque) bool {
         if (ctx == null) return isAbortedGlobal();
         const self: *Session = @ptrCast(@alignCast(ctx.?));
@@ -3593,13 +3600,13 @@ pub const Session = struct {
             var h: u64 = 0xcbf29ce484222325;
             for (name) |c| {
                 h ^= c;
-                h *= 0x100000001b3;
+                h = h *% 0x100000001b3;
             }
             h ^= 0;
-            h *= 0x100000001b3;
+            h = h *% 0x100000001b3;
             for (args_json) |c| {
                 h ^= c;
-                h *= 0x100000001b3;
+                h = h *% 0x100000001b3;
             }
             self.loop_guard_mutex.lock(self.io) catch {};
             if (h == self.loop_fp) {
