@@ -5,6 +5,14 @@
 
 ## [Unreleased]
 
+## [0.5.17] - 2026-12-31
+
+### 修复
+
+- **停止按钮（Web ■）不终止工具执行与挂起审批**：停止 RPC 只设置 session 的 abort flag，但工具执行层一处都没读——agent 循环仅在 LLM 流式层（sse/openai/anthropic/google）检查 abort，工具轮只在所有工具返回后才检查。后果：①图片识别（read 大图）/grep/find 等工具执行中途按停止，当前工具跑完才停，多工具轮次里后续工具照常启动；②审批开关开启时工具 park 在 pre_tool_call 等用户点击，停止按钮完全无效。修复：`execToolTimed`/`execTool` 入口检查 `isAborted()` 直接返回错误结果（tool_call 保持配对，轮次边界终止 turn）；审批 Gate 的 park 循环从 `wait()` 改为 `waitTimeout(100ms)` + abort 检查，abort 时释放为 denied。TUI 同样受益（read 大图/grep 无 abort_check 的路径）。
+- **loop guard FNV-1a 乘法 Debug 模式整数溢出**：`execToolTimed` 的循环守卫哈希 `h *= 0x100000001b3` 在 Debug 构建（RuntimeSafety on）溢出 panic——新回归测试第一次直接调用 execToolTimed 暴露（之前没有测试走到过）。FNV-1a 语义本就是 wrap 乘法，全部改 `*%`（含 messageHash 同款 13 处）。
+- **Web 端排队任务「一条一条发」不生效（两条一起发）**：Web 设置页保存 followUpMode/steeringMode 走 `set_setting` → `cmdSetSetting` 只 reload cfg，从不碰 session——而 agent 循环读的是 session 自己的 flag，且两处默认值相反（Session 默认 true=all，Config 默认 false=one-at-a-time），Web 端 session 永远是 all → drainFollowUpAll 一次性取出全部。修复五处同步：Session 默认值对齐 Config；`cmdSetSetting` 保存后同步 session；tab 创建从 live cfg 读模式；runGui + TUI/headless 启动从 cfg 同步；TUI `/reload` 补同步。实证：排队 2 条 follow_up，事件顺序 turn_start → follow_up_started ×2（间隔 12 事件行各自跑完一个 turn）→ turn_end，依次执行 ✅。TUI 设置行本就双写 cfg+session，不受影响。
+
 ## [0.5.16] - 2026-12-31
 
 ### 修复
