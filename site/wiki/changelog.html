@@ -42,6 +42,12 @@
 <p>所有显著变更都会记录在本文件。格式基于 <a href="https://keepachangelog.com/zh-CN/1.1.0/">Keep a Changelog</a>，</p>
 <p>版本号遵循 <a href="https://semver.org/lang/zh-CN/">语义化版本</a>。</p>
 <h2 id="Unreleased">[Unreleased]</h2>
+<h2 id="0.5.16">[0.5.16] - 2026-12-31</h2>
+<h3>修复</h3>
+<ul>
+<li><strong>图片附件（拖图/粘贴/CLI @file）绕过压缩</strong>：<code>runPromptWithImages</code> 把附件直接 dupe 进 user message，完全不走 read 工具的压缩策略——read 压、附件静默不压。新增 <code>resizeImageAttachment</code>：base64 解码 → <code>image_resize.process</code>（2000×2000 / 4.5MB base64，PNG/JPEG 取小）→ base64 重编码回 wire 格式；不支持格式（gif/webp/bmp）与解码失败原样透传（与 read fallback 同语义），<code>no_resize</code> 跟随设置。实证：2600×1400 的 91-IDAT PNG 附件 1.98MB → 72KB JPEG（2000×1077）。</li>
+<li><strong>PNG IDAT 段列表 64 上限（v0.5.15 修复自带的回归）</strong>：上一轮多 IDAT 修复把段列表写成固定 <code>[64]</code> 数组——超过 64 段的图静默丢段，拼接流截断，inflate <code>ReadFailed</code> → Corrupt → 原样发送。2600×1400 截图就有 91 段（217 实机 46 段的图能修好、更大的图仍不压的原因）。改 <code>ArrayList</code> 无界收集，新增「&gt;64 段」回归测试（16 字节重切）。</li>
+</ul>
 <h2 id="0.5.15">[0.5.15] - 2026-12-30</h2>
 <h3>新增</h3>
 <ul>
