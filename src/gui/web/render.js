@@ -682,7 +682,13 @@ export class Renderer {
       if (u.contextWindow) ctx = '?/' + fmtT(u.contextWindow) + (u.autoCompaction ? ' (auto)' : '');
     } else if (u.contextWindow) {
       pct = u.contextTokens * 100 / u.contextWindow;
-      ctx = pct.toFixed(1) + '%/' + fmtT(u.contextWindow) + (u.autoCompaction ? ' (auto)' : '');
+      // Narrow screens: drop the decimal (8.1% → 9%) — the toolbar row 2
+      // carries the usage bar beside the approval switch, and a long
+      // "18.1%/202k (auto)" clips on phones (user report).
+      const pct_s = (typeof window !== 'undefined' && window.innerWidth <= 900)
+        ? String(Math.round(pct))
+        : pct.toFixed(1);
+      ctx = pct_s + '%/' + fmtT(u.contextWindow) + (u.autoCompaction ? ' (auto)' : '');
     } else if (u.contextTokens) {
       ctx = fmtT(u.contextTokens);
     }
@@ -772,7 +778,10 @@ export class Renderer {
     // report); the @/slash/shift+enter hints live in the static title
     // tooltip (index.html) instead. Streaming keeps its operational hint
     // (it tells the user how to queue mid-turn) but stays one line.
-    this.el.input.placeholder = locked ? '此会话正在其它窗口中使用' : (s.zeroModel ? '还没有配置模型' : (s.streaming ? '流式中：Enter 插队 · Alt+Enter 排队' : '输入消息…'));
+    // Narrow screens: the streaming hint clips on phones — keep only the
+    // primary action (Enter 插队); the queue button (⏭ 排队) covers Alt+Enter.
+    const narrow = typeof window !== 'undefined' && window.innerWidth <= 900;
+    this.el.input.placeholder = locked ? '此会话正在其它窗口中使用' : (s.zeroModel ? '还没有配置模型' : (s.streaming ? (narrow ? '回车插队' : '流式中：Enter 插队 · Alt+Enter 排队') : '输入消息…'));
     // The follow-up queue button only makes sense while a turn is running.
     const qfu = this.doc.getElementById('queue-fu');
     if (qfu) qfu.hidden = !s.streaming || locked;

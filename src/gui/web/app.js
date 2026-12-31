@@ -1223,9 +1223,15 @@ window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && themeOpen)
   const apply = (key, cssVar, v) => { root.style.setProperty(cssVar, v + 'px'); localStorage.setItem(key, String(v)); };
   const saved = localStorage.getItem('ycode.sideW'); if (saved) root.style.setProperty('--side-w', clamp(+saved) + 'px');
   const savedR = localStorage.getItem('ycode.rightW'); if (savedR) root.style.setProperty('--right-w', clamp(+savedR) + 'px');
+  let resize_paint_t = 0;
   window.addEventListener('resize', () => { // the window may have shrunk
     const a = root.style.getPropertyValue('--side-w'); if (a) root.style.setProperty('--side-w', clamp(parseInt(a, 10) || MIN) + 'px');
     const b = root.style.getPropertyValue('--right-w'); if (b) root.style.setProperty('--right-w', clamp(parseInt(b, 10) || MIN) + 'px');
+    // Repaint the chrome (usage bar / input placeholder read window.innerWidth
+    // to pick the narrow-screen short forms) — debounced so a drag does not
+    // repaint every frame.
+    clearTimeout(resize_paint_t);
+    resize_paint_t = setTimeout(() => paint(), 150);
   });
   const bind = (id, cssVar, key, fromRight) => {
     const h = document.getElementById(id);
