@@ -233,6 +233,42 @@ pub const Registry = struct {
         return self.toolSchemasJsonFiltered(alloc, null);
     }
 
+    /// Declare EVERY registered tool in the wire request, active or not —
+    /// the declared tool set is then CONSTANT for the whole session, so a
+    /// tool_search that loads a deferred/codemode tool (flipping `active`)
+    /// no longer changes the top-level `tools` array and the provider's
+    /// prompt-cache prefix survives the load instead of forcing a full
+    /// re-prefill of the whole context (measured: a tool_search turn went
+    /// from cached=0 / ~3k fresh tokens to ~20 fresh tokens once the array
+    /// stopped changing). `active` keeps its meaning on the EXECUTION side:
+    /// execTool still rejects a call to a not-yet-loaded tool, so the model
+    /// learns it must tool_search first. No defer_loading marker is emitted:
+    /// qwen4's chat template (and most non-native templates) render deferred
+    /// schemas anyway and reject tool_reference parts, so the marker would
+    /// only add bytes. `hidden` still filters (codemode "only" mode).
+    pub fn toolSchemasJsonAll(self: *const Registry, alloc: std.mem.Allocator, hidden: ?*const fn (name: []const u8) bool) ![]u8 {
+        var out = std.array_list.Managed(u8).init(alloc);
+        defer out.deinit();
+        try out.append('[');
+        var first = true;
+        for (self.tools.items) |tool| {
+            if (hidden) |h| {
+                if (h(tool.name)) continue;
+            }
+            if (!first) try out.append(',');
+            first = false;
+            try out.appendSlice("{\"type\":\"function\",\"function\":{\"name\":");
+            try appendJsonString(&out, tool.name);
+            try out.appendSlice(",\"description\":");
+            try appendJsonString(&out, tool.description);
+            try out.appendSlice(",\"parameters\":");
+            try out.appendSlice(tool.parameters_json);
+            try out.appendSlice("}}");
+        }
+        try out.append(']');
+        return try out.toOwnedSlice();
+    }
+
     /// pi setActiveTools: only the named tools go out in the wire request
     /// (null names = no filtering, same as toolSchemasJson). Unknown names in
     /// the list are ignored (nothing to match).

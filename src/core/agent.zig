@@ -10,6 +10,7 @@ const stream_guard = @import("../ai/stream_guard.zig");
 const sse = @import("../ai/sse.zig");
 const events = @import("events.zig");
 const tools = @import("../tools/registry.zig");
+const tool_search = @import("../tools/tool_search.zig");
 const image_resize = @import("../tools/image_resize.zig");
 /// The TUI's y/n approval channel (src/ui/approval.zig); sessions hold a
 /// pointer so execTool can park a rule's "ask" on a human decision.
@@ -2950,11 +2951,16 @@ pub const Session = struct {
                 try self.buildWireMessages(&wire_msgs);
 
                 // Build tools: the override list (plan mode / setActiveTools)
-                // wins; otherwise every active tool is declared.
+                // wins; otherwise EVERY registered tool is declared (active or
+                // not) so the wire `tools` array stays CONSTANT for the whole
+                // session — a tool_search load flips `active` (execution gate)
+                // without touching the array, keeping the provider's prompt-
+                // cache prefix intact instead of forcing a full re-prefill.
+                // execTool still rejects a call to a not-yet-loaded tool.
                 const tools_json = if (self.active_tool_override) |ov|
                     try self.registry.toolSchemasJsonAllow(self.alloc, ov.items)
                 else
-                    try self.registry.toolSchemasJson(self.alloc);
+                    try self.registry.toolSchemasJsonAll(self.alloc, null);
                 defer self.alloc.free(tools_json);
 
                 // Streaming buffers
@@ -3823,7 +3829,17 @@ pub const Session = struct {
         // tool list — and must NOT run. Until now this gate only consulted
         // the setActiveTools override; with it null (the normal case) a
         // switched-off tool executed anyway if the model named it.
+        //
+        // With the constant wire tools array (toolSchemasJsonAll) an inactive
+        // deferred/codemode tool IS declared (so the model can see its schema
+        // and name it), which makes this gate the load checkpoint: route the
+        // model to tool_search instead of the generic "switched off" wording
+        // (which would send it hunting through settings). A direct tool that
+        // settings turned off keeps the original message.
         if (!tool.active) {
+            if (tool_search.isSearchable(tool.exposure)) {
+                return .{ .content = std.fmt.allocPrint(self.alloc, "tool \"{s}\" is declared but not loaded yet — call tool_search (query: \"{s}\") to load it, then call it again.", .{ name, name }) catch "tool not loaded", .is_error = true };
+            }
             return .{ .content = std.fmt.allocPrint(self.alloc, "tool \"{s}\" is switched off in settings (Tools)", .{name}) catch "tool switched off", .is_error = true };
         }
         // Native permission engine (settings.permission): allow runs, deny

@@ -72,3 +72,50 @@ test "tool_search result: first sentence, capped" {
     try std.testing.expectEqual(@as(usize, 1), repeats);
     try std.testing.expect(registry.find("mcp__w__current").?.active);
 }
+
+test "toolSchemasJsonAll declares inactive tools too (constant wire array)" {
+    var registry = tools.Registry.init(std.testing.allocator);
+    defer registry.deinit();
+    try registry.register(.{ .name = "read", .description = "read files", .parameters_json = "{}", .execute = noopExecute, .active = true });
+    try registry.register(.{ .name = "mcp__w__current", .description = "Current weather", .parameters_json = "{}", .execute = noopExecute, .exposure = "deferred", .active = false });
+
+    // Old behavior: only active tools are declared.
+    const old_way = try registry.toolSchemasJson(std.testing.allocator);
+    defer std.testing.allocator.free(old_way);
+    try std.testing.expect(std.mem.indexOf(u8, old_way, "read") != null);
+    try std.testing.expect(std.mem.indexOf(u8, old_way, "mcp__w__current") == null);
+
+    // New behavior: EVERY registered tool is declared, so a tool_search load
+    // (flipping `active`) leaves the wire `tools` array byte-identical and the
+    // provider's prompt-cache prefix survives the load.
+    const new_way = try registry.toolSchemasJsonAll(std.testing.allocator, null);
+    defer std.testing.allocator.free(new_way);
+    try std.testing.expect(std.mem.indexOf(u8, new_way, "read") != null);
+    try std.testing.expect(std.mem.indexOf(u8, new_way, "mcp__w__current") != null);
+
+    // The array is stable across an activation: declaring before and after
+    // tool_search loads the tool produces the SAME bytes.
+    const before = try registry.toolSchemasJsonAll(std.testing.allocator, null);
+    defer std.testing.allocator.free(before);
+    _ = registry.setActive("mcp__w__current", true);
+    const after = try registry.toolSchemasJsonAll(std.testing.allocator, null);
+    defer std.testing.allocator.free(after);
+    try std.testing.expectEqualStrings(before, after);
+}
+
+test "toolSchemasJsonAll hidden filter still applies" {
+    var registry = tools.Registry.init(std.testing.allocator);
+    defer registry.deinit();
+    try registry.register(.{ .name = "codemode", .description = "codemode tool", .parameters_json = "{}", .execute = noopExecute, .active = true });
+    try registry.register(.{ .name = "some_direct", .description = "direct tool", .parameters_json = "{}", .execute = noopExecute, .active = true });
+
+    const hideDirect = struct {
+        fn h(name: []const u8) bool {
+            return !std.mem.eql(u8, name, "codemode");
+        }
+    }.h;
+    const out = try registry.toolSchemasJsonAll(std.testing.allocator, hideDirect);
+    defer std.testing.allocator.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "codemode") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "some_direct") == null);
+}

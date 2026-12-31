@@ -291,6 +291,16 @@ pub fn build(b: *std.Build) void {
     const test_tool_switch_step = b.step("test:tool-switch", "Run the tool on/off switch tests");
     test_tool_switch_step.dependOn(&b.addRunArtifact(tool_switch_tests).step);
 
+    // tool_search: BM25 discovery + the constant wire tools array
+    // (toolSchemasJsonAll declares inactive tools too, so a load never
+    // changes the prompt-cache prefix).
+    const tool_search_tests = b.addTest(.{
+        .name = "tool-search",
+        .root_module = b.createModule(.{ .root_source_file = b.path("test_tool_search.zig"), .target = target, .link_libc = true }),
+    });
+    const test_tool_search_step = b.step("test:tool-search", "Run the tool_search discovery + wire-array tests");
+    test_tool_search_step.dependOn(&b.addRunArtifact(tool_search_tests).step);
+
     // memory: MEMORY.md/scratchpad/daily + context block.
     const memory_tests = b.addTest(.{
         .name = "memory",

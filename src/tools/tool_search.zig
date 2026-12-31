@@ -756,7 +756,7 @@ fn err(alloc: std.mem.Allocator, msg: []const u8) tools.ToolResult {
 pub fn registerToolSearch(registry: *tools.Registry) !void {
     try registry.register(.{
         .name = TOOL_SEARCH_TOOL_NAME,
-        .description = "# Tool discovery\n\nSearches over deferred tool metadata with BM25 and exposes matching tools for the next model call.\n\nSome of the tools, such as tools of MCP servers, may not have been provided to you upfront, and you should use this tool (`tool_search`) to search for the required tools. For MCP tool discovery, always use `tool_search`.",
+        .description = "# Tool discovery\n\nSearches over deferred tool metadata with BM25 and loads matching tools so they become callable.\n\nMCP-server tools (and other deferred tools) are declared in your tool list so you can see their names and schemas, but they are NOT callable until loaded here: calling one before it is loaded returns an error telling you to load it. Use `tool_search` to load the tool you need, then call it. For MCP tool discovery, always use `tool_search` first.",
         .parameters_json = SEARCH_SCHEMA,
         .execute = executeSearch,
         .exposure = "model-only",

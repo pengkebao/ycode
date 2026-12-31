@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+## [0.5.18] - 2026-12-31
+
+### 优化
+
+- **tool_search 加载工具不再打断 prompt cache（恒定 wire tools 数组）**：之前 `toolSchemasJson` 只声明 active 工具，tool_search 加载一个 deferred/codemode 工具（`setActive`）后，下一轮请求的顶层 `tools` 数组随之变化——OpenAI 兼容 API 的 prompt cache key 含 tools，**KV cache 全断，那一轮全量 re-prefill 整个上下文**。实测（直联 llama-server b13562 + qwen4）：tool_search 加载那轮 cached=0、新算 ~3k tokens；而 tools 数组恒定时每轮只新算 ~20 tokens（cache 命中快 66 倍）。修复：新增 `registry.toolSchemasJsonAll`——声明**全部已注册工具**（active + inactive 都带完整 schema），wire `tools` 数组从会话开始就字节恒定；`active` 保留在执行层语义（`execTool` 仍拒绝未加载工具的调用，引导模型先 tool_search）。不发 `defer_loading` 标记：qwen4 的 chat template（及多数非原生模板）照常渲染 deferred schema 且拒绝 `tool_reference` content part，标记只增字节无收益。plan mode / setActiveTools 的 override 列表仍走 `toolSchemasJsonAllow` 不变。实证（ycode 真实会话 + 直联 Line-Yuma）：7 轮 wire body 的 tools-hash 全同（`43d421ce7307`，38 工具），tool_search 加载 8 个 playwright 工具那轮 cacheRead=10717/11233（95.4%），全程每轮新算仅 59~516 tokens。配套：execTool 对未加载的 searchable 工具返回「call tool_search to load it」而非泛泛的「switched off in settings」；tool_search 描述同步说明「工具已声明但需加载才可调用」。新增 `test:tool-search` build step（19 个测试，含恒定数组 + hidden 过滤回归）。
+
 ## [0.5.17] - 2026-12-31
 
 ### 修复
