@@ -868,6 +868,13 @@ pub const Session = struct {
     /// unknown (footer shows `?/window`) until the next assistant response
     /// with usage arrives.
     context_unknown: bool = false,
+    /// Set when a resume/cold-start replay put image blocks into the context
+    /// (a resumed session can carry dozens of read-tool screenshots). The
+    /// NEXT request degrades every image to a text placeholder (image budget
+    /// 0) so megabytes of historical base64 are not re-prefilled on the first
+    /// turn; the turn after that goes back to the normal budget. Cleared once
+    /// consumed.
+    degrade_images_first_request: bool = false,
     /// Session persistence (B); null = --no-session.
     store: ?*ss.Store = null,
     /// Background cache warmer (M4); keeps the last prompt's cache entry alive
@@ -2988,6 +2995,18 @@ pub const Session = struct {
                 // blocks from every request even when the model has vision.
                 const wire: []ai.OpenAiProvider.ChatMessage = if (round_model.supports_images and !tools.image_policy.block_images) wire_msgs.items else self.withoutImages(wire_msgs.items, tools.image_policy.block_images);
 
+                // Resume first-request image degradation: a resumed session's
+                // replayed context can carry dozens of read-tool screenshots
+                // (megabytes of base64). For the FIRST request after such a
+                // replay, send every image as a text placeholder (budget 0) so
+                // the prefill is text-only; the flag is consumed only after the
+                // request SUCCEEDS, so a transport retry of this same first
+                // request stays degraded too.
+                if (self.degrade_images_first_request) {
+                    if (round_provider == .openai_completions)
+                        round_provider.openai_completions.image_budget_override = 0;
+                }
+
                 // Cache warming (pi streamFn wraps the send): start/replace the
                 // warmer with a snapshot of THIS request before sending it, so the
                 // entry it writes stays alive if the run stalls or settles.
@@ -3087,6 +3106,16 @@ pub const Session = struct {
                     if (e == error.Aborted) return;
                     return e;
                 };
+
+                // The first (degraded) request succeeded: consume the flag and
+                // drop the override so the NEXT request goes back to the normal
+                // image budget. A retry above (continue) never reaches here, so
+                // it stays degraded.
+                if (self.degrade_images_first_request) {
+                    self.degrade_images_first_request = false;
+                    if (round_provider == .openai_completions)
+                        round_provider.openai_completions.image_budget_override = null;
+                }
 
                 // Build assistant message: thinking → text → tool_calls
                 var assistant_msg = msg.Message.init(self.alloc);

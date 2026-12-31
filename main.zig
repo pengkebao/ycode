@@ -2663,6 +2663,20 @@ pub fn main(init: std.process.Init) !void {
                 if (m.role != .assistant) continue;
                 if (m.usage) |u| session.totals.add(u);
             }
+            // Resume image degradation: if the replayed branch carries any image
+            // blocks (read-tool screenshots, pasted attachments), mark the next
+            // request to degrade them all to text placeholders — a resumed
+            // history can hold megabytes of base64 that would otherwise be
+            // re-prefilled on the first turn (see Session.degrade_images_first_request).
+            for (branch.messages) |m| {
+                for (m.blocks.items) |b| {
+                    if (b == .image) {
+                        session.degrade_images_first_request = true;
+                        break;
+                    }
+                }
+                if (session.degrade_images_first_request) break;
+            }
             if (session_name) |n| st.recordSessionInfo(n);
             // pi: restore the session's model and thinking level (last
             // model_change / thinking_level_change on the leaf path), unless

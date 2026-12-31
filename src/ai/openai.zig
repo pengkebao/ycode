@@ -74,6 +74,15 @@ pub const OpenAiProvider = struct {
     /// visible notice) still applies if configured.
     connect_budget_killed: bool = false,
 
+    /// Per-request override for the image budget (max images sent as image_url
+    /// parts). null = use the base-URL default (8, or 4 on zai/bigmodel).
+    /// Set to 0 by the agent for the FIRST request after a resume/cold-start
+    /// replay: a resumed session's history can carry dozens of read-tool
+    /// screenshots (megabytes of base64), and re-prefilling them on the first
+    /// turn is pure latency — the text placeholders still tell the model a
+    /// picture was there. Cleared right after that one request goes out.
+    image_budget_override: ?usize = null,
+
     pub fn lastErrorText(self: *const OpenAiProvider) []const u8 {
         return self.last_error_buf[0..self.last_error_len];
     }
@@ -557,9 +566,14 @@ pub const OpenAiProvider = struct {
     ) !void {
         // Image budget: only the newest K image blocks go out as image_url
         // parts; older ones become a text placeholder (see ImageBudget).
+        // A per-request override (image_budget_override) wins over the
+        // base-URL default — the agent sets it to 0 for the first request
+        // after a resume replay so megabytes of historical screenshots are
+        // not re-prefilled (see the field docs).
         const is_zai = std.mem.indexOf(u8, self.base_url, "api.z.ai") != null or
             std.mem.indexOf(u8, self.base_url, "open.bigmodel.cn") != null;
-        const max_images: usize = if (is_zai) ZAI_MAX_IMAGES_PER_REQUEST else DEFAULT_MAX_IMAGES_PER_REQUEST;
+        const max_images: usize = self.image_budget_override orelse
+            (if (is_zai) ZAI_MAX_IMAGES_PER_REQUEST else DEFAULT_MAX_IMAGES_PER_REQUEST);
         const budget = OpenAiProvider.ImageBudget.compute(messages, max_images);
         var img_ordinal: usize = 0;
 
@@ -1391,4 +1405,67 @@ test "ImageBudget.compute math" {
     // 1 image, cap 0 → dropped
     const b0 = B.compute(&msgs, 0);
     try std.testing.expect(!b0.keeps(0));
+}
+
+test "buildBody image_budget_override=0 degrades every image to a placeholder" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    // Non-zai URL: default would be 8, but the override forces 0.
+    var p = try OpenAiProvider.init(alloc, io, "https://api.example.com/v1", "k");
+    defer p.deinit();
+    // 10 user messages, each one image + text.
+    var msgs: [10]OpenAiProvider.ChatMessage = undefined;
+    var blocks: [10][2]msg.ContentBlock = undefined;
+    for (0..10) |i| {
+        blocks[i][0] = .{ .text = "see" };
+        blocks[i][1] = .{ .image = .{ .data = @constCast("aGk="), .mime = @constCast("image/png") } };
+        msgs[i] = .{ .role = .user, .blocks = &blocks[i] };
+    }
+    // Override to 0 → every image becomes a placeholder, none ride as image_url.
+    p.image_budget_override = 0;
+    var body = std.array_list.Managed(u8).init(alloc);
+    defer body.deinit();
+    try p.buildBody(&body, "qwen4", &msgs, "", true, .off, .{}, 1024);
+    const s = body.items;
+    var n_img: usize = 0;
+    var idx: usize = 0;
+    while (std.mem.indexOfPos(u8, s, idx, "\"type\":\"image_url\"")) |k| {
+        n_img += 1;
+        idx = k + 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), n_img);
+    var n_ph: usize = 0;
+    idx = 0;
+    while (std.mem.indexOfPos(u8, s, idx, "[image omitted")) |k| {
+        n_ph += 1;
+        idx = k + 1;
+    }
+    try std.testing.expectEqual(@as(usize, 10), n_ph);
+}
+
+test "buildBody image_budget_override=null uses the base-url default" {
+    const alloc = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    // Non-zai URL with no override → default cap 8 → 2 of 10 images ride.
+    var p = try OpenAiProvider.init(alloc, io, "https://api.example.com/v1", "k");
+    defer p.deinit();
+    try std.testing.expectEqual(@as(?usize, null), p.image_budget_override);
+    var msgs: [10]OpenAiProvider.ChatMessage = undefined;
+    var blocks: [10][2]msg.ContentBlock = undefined;
+    for (0..10) |i| {
+        blocks[i][0] = .{ .text = "see" };
+        blocks[i][1] = .{ .image = .{ .data = @constCast("aGk="), .mime = @constCast("image/png") } };
+        msgs[i] = .{ .role = .user, .blocks = &blocks[i] };
+    }
+    var body = std.array_list.Managed(u8).init(alloc);
+    defer body.deinit();
+    try p.buildBody(&body, "qwen4", &msgs, "", true, .off, .{}, 1024);
+    const s = body.items;
+    var n_img: usize = 0;
+    var idx: usize = 0;
+    while (std.mem.indexOfPos(u8, s, idx, "\"type\":\"image_url\"")) |k| {
+        n_img += 1;
+        idx = k + 1;
+    }
+    try std.testing.expectEqual(@as(usize, 8), n_img);
 }
