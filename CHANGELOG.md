@@ -5,6 +5,13 @@
 
 ## [Unreleased]
 
+## [0.5.16] - 2026-12-31
+
+### 修复
+
+- **图片附件（拖图/粘贴/CLI @file）绕过压缩**：`runPromptWithImages` 把附件直接 dupe 进 user message，完全不走 read 工具的压缩策略——read 压、附件静默不压。新增 `resizeImageAttachment`：base64 解码 → `image_resize.process`（2000×2000 / 4.5MB base64，PNG/JPEG 取小）→ base64 重编码回 wire 格式；不支持格式（gif/webp/bmp）与解码失败原样透传（与 read fallback 同语义），`no_resize` 跟随设置。实证：2600×1400 的 91-IDAT PNG 附件 1.98MB → 72KB JPEG（2000×1077）。
+- **PNG IDAT 段列表 64 上限（v0.5.15 修复自带的回归）**：上一轮多 IDAT 修复把段列表写成固定 `[64]` 数组——超过 64 段的图静默丢段，拼接流截断，inflate `ReadFailed` → Corrupt → 原样发送。2600×1400 截图就有 91 段（217 实机 46 段的图能修好、更大的图仍不压的原因）。改 `ArrayList` 无界收集，新增「>64 段」回归测试（16 字节重切）。
+
 ## [0.5.15] - 2026-12-30
 
 ### 新增
