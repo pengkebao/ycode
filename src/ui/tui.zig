@@ -12231,6 +12231,11 @@ pub const TUI = struct {
             self.session.permission = &cfg.permission;
             self.session.permission_strict_ask = self.session.permission_strict_ask and cfg.permission_mode == .strict;
             self.session.setCacheWarmMode(agent.cacheWarmFromConfig(cfg.*));
+            // Queue delivery modes (settings.json steeringMode/followUpMode):
+            // a /reload that changed either must reach the session too (the
+            // settings-menu cycle paths write both sides; /reload only cfg).
+            self.session.steering_mode_all = cfg.steering_mode_all;
+            self.session.follow_up_mode_all = cfg.follow_up_mode_all;
             cfg.syncWebSettings();
             web_tools.installWebSettings(&cfg.web_settings);
             // Context-files toggle: re-run the context-file injection part

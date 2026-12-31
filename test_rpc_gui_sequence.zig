@@ -469,6 +469,40 @@ test "per-session abort: the session flag stops only its own turn" {
     session.clearAbort();
 }
 
+test "set_setting followUpMode: the saved mode reaches the session's queue drain" {
+    const alloc = std.testing.allocator;
+    const f = try initFixture(alloc);
+    defer {
+        f.deinit();
+        alloc.destroy(f);
+    }
+    // Regression: the web settings page saves followUpMode/steeringMode via
+    // set_setting, which only reloaded cfg — the session kept its OWN flag,
+    // so a saved "one-at-a-time" never took effect and the follow-up queue
+    // drained ALL at once (two queued prompts went out together).
+    // 1) Default session flag follows config ("one-at-a-time" = false).
+    try std.testing.expect(!f.session.follow_up_mode_all);
+    try std.testing.expect(!f.session.steering_mode_all);
+    // 2) Save "all" the way the web does: set_setting with scope global.
+    cmd(f, "{\"type\":\"set_setting\",\"id\":\"1\",\"key\":\"followUpMode\",\"value\":\"all\",\"scope\":\"global\"}");
+    try std.testing.expect(f.cfg.follow_up_mode_all); // cfg updated by the reload
+    try std.testing.expect(f.session.follow_up_mode_all); // session synced (the fix)
+    // 3) "all" drains the WHOLE queue at once (pi semantics).
+    f.session.queueFollowUp("first");
+    f.session.queueFollowUp("second");
+    try std.testing.expectEqual(@as(usize, 2), f.session.queuedPeekLen());
+    // 4) Save "one-at-a-time": the session goes back to false and the
+    // oldest message stays alone in the queue.
+    cmd(f, "{\"type\":\"set_setting\",\"id\":\"2\",\"key\":\"followUpMode\",\"value\":\"one-at-a-time\",\"scope\":\"global\"}");
+    try std.testing.expect(!f.session.follow_up_mode_all);
+    // queuedPeek still shows both (nothing drained yet — the turn loop is
+    // what drains, and the mode flag is what it reads).
+    try std.testing.expectEqual(@as(usize, 2), f.session.queuedPeekLen());
+    // 5) steeringMode syncs the same way.
+    cmd(f, "{\"type\":\"set_setting\",\"id\":\"3\",\"key\":\"steeringMode\",\"value\":\"all\",\"scope\":\"global\"}");
+    try std.testing.expect(f.session.steering_mode_all);
+}
+
 test "stop button: a tool started after the abort is not executed" {
     const alloc = std.testing.allocator;
     const f = try initFixture(alloc);

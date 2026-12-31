@@ -901,6 +901,12 @@ fn runGui(
     session.permission_strict_ask = false;
     session.permission_mode = &cfg.permission_mode;
     session.permission_debug = platform.envContains(cfg.environ, "YCODE_DEBUG");
+    // Queue delivery modes (settings.json steeringMode/followUpMode): the
+    // session reads its OWN flags, so sync from cfg at boot — the web
+    // settings page saves via set_setting (cmdSetSetting syncs the boot
+    // session on save) and a tab reads the live cfg (handleOpenTab).
+    session.steering_mode_all = cfg.steering_mode_all;
+    session.follow_up_mode_all = cfg.follow_up_mode_all;
     // Structured events go to the hub (both the agent's jsonEvent stream and
     // Rpc's responses), never to stdout — the terminal only shows the URL.
     const rpc = alloc.create(rpcmod.Rpc) catch {
@@ -2414,6 +2420,11 @@ pub fn main(init: std.process.Init) !void {
     alloc.free(system_prompt);
     session.compaction = cfg.compaction;
     session.retry_cfg = cfg.retry;
+    // Queue delivery modes (settings.json steeringMode/followUpMode): the
+    // TUI/headless session starts from cfg's values; the TUI settings row
+    // (and /reload) re-syncs both sides on change.
+    session.steering_mode_all = cfg.steering_mode_all;
+    session.follow_up_mode_all = cfg.follow_up_mode_all;
     // Native permission engine (settings.permission): the session borrows
     // cfg's engine (cfg outlives the session). TUI/headless have no
     // interactive approval channel: --strict-permissions turns ask→deny;

@@ -1222,6 +1222,12 @@ pub const GuiServer = struct {
         session.permission = &factory.cfg.permission;
         session.permission_mode = &factory.cfg.permission_mode;
         session.permission_debug = @import("../platform.zig").envContains(factory.cfg.environ, "YCODE_DEBUG");
+        // Queue delivery modes: read from the live cfg so a tab opened after
+        // the settings page saved "one-at-a-time" inherits it (the boot
+        // session syncs in cmdSetSetting; a fresh tab would otherwise start
+        // at the Session default).
+        session.steering_mode_all = factory.cfg.steering_mode_all;
+        session.follow_up_mode_all = factory.cfg.follow_up_mode_all;
 
         const rpc = try alloc.create(rpcmod.Rpc);
         errdefer alloc.destroy(rpc);

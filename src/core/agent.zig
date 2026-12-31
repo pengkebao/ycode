@@ -1055,13 +1055,18 @@ pub const Session = struct {
     /// boundary can run), so this list is only ever released in deinit.
     retired_providers: std.ArrayListUnmanaged(aiprovider.AnyProvider) = .empty,
     steering_queue: std.ArrayListUnmanaged([]u8) = .empty,
-    /// pi steeringMode: "all" (default) delivers every queued steering
-    /// message before the next LLM request; "one-at-a-time" delivers one
-    /// and waits for the response.
-    steering_mode_all: bool = true,
+    /// pi steeringMode: "all" delivers every queued steering message before
+    /// the next LLM request; "one-at-a-time" delivers one and waits for the
+    /// response. Default MATCHES config.Config ("one-at-a-time"): the web
+    /// settings page saves steeringMode/followUpMode via set_setting, which
+    /// reloads cfg but never touched the session — a session left at the old
+    /// default `true` ignored the saved "one-at-a-time" and drained the whole
+    /// queue at once (two follow-ups went out together).
+    steering_mode_all: bool = false,
     /// pi followUpMode: "all" drains follow-ups as consecutive new turns;
     /// "one-at-a-time" starts one follow-up turn per settled round.
-    follow_up_mode_all: bool = true,
+    /// Default MATCHES config.Config ("one-at-a-time").
+    follow_up_mode_all: bool = false,
     queue_mutex: std.Io.Mutex = std.Io.Mutex.init,
     /// Messages queued to start a NEW turn after the current one ends
     /// (pi: followUpQueue, alt+enter).

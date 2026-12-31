@@ -3279,6 +3279,17 @@ pub const Rpc = struct {
         if (std.mem.eql(u8, key, "defaultTools") and std.mem.eql(u8, job.mode orelse "global", "global")) {
             self.applyDefaultTools();
         }
+        // steeringMode / followUpMode are SESSION fields, not cfg fields —
+        // the reload above updated cfg, but the agent loop reads
+        // session.steering_mode_all / session.follow_up_mode_all. Sync them
+        // (the TUI does the same in its settings row) or a web save of
+        // "one-at-a-time" would leave the session at the default and the
+        // follow-up queue would still drain all at once.
+        if (std.mem.eql(u8, key, "steeringMode")) {
+            self.session.steering_mode_all = self.cfg.steering_mode_all;
+        } else if (std.mem.eql(u8, key, "followUpMode")) {
+            self.session.follow_up_mode_all = self.cfg.follow_up_mode_all;
+        }
         self.ok(job.id, "set_setting") catch {};
     }
 
