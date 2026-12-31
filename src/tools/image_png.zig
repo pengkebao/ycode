@@ -53,8 +53,14 @@ pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) Error!Image {
     // multi-IDAT PNG failed as Corrupt, silently falling back to sending
     // the ORIGINAL (uncompressed) bytes to the model. We keep the segments
     // and concatenate right before inflate instead.
-    var idat_segs: [64]struct { off: usize, len: usize } = undefined;
-    var idat_nseg: usize = 0;
+    //
+    // The list is UNBOUNDED: a fixed cap (the first cut used 64) silently
+    // drops segments past the limit — the concatenated stream is then
+    // truncated, inflate fails with ReadFailed, and the image falls back to
+    // the original bytes (the very bug we are fixing). 2600x1400 screenshots
+    // already emit 91 chunks.
+    var idat_segs = std.array_list.Managed(struct { off: usize, len: usize }).init(alloc);
+    defer idat_segs.deinit();
 
     var i: usize = 8;
     while (i + 12 <= bytes.len) {
@@ -109,27 +115,22 @@ pub fn decode(alloc: std.mem.Allocator, bytes: []const u8) Error!Image {
                 trns_rgb = .{ std.mem.readInt(u16, data[0..2], .big), 0, 0, 0, 0, 0 };
             }
         } else if (std.mem.eql(u8, ctype, "IDAT")) {
-            if (idat_nseg < idat_segs.len) {
-                idat_segs[idat_nseg] = .{ .off = data_start, .len = len };
-                idat_nseg += 1;
-            }
-            // Beyond the cap: keep scanning (chunks still validated by CRC
-            // above); the concat below takes what it has.
+            idat_segs.append(.{ .off = data_start, .len = len }) catch return error.OutOfMemory;
         } else if (std.mem.eql(u8, ctype, "IEND")) {
             break;
         }
         i = data_start + len + 4;
     }
-    if (!have_ihdr or idat_nseg == 0) return error.Corrupt;
+    if (!have_ihdr or idat_segs.items.len == 0) return error.Corrupt;
 
     // Concatenate the IDAT segments (usually 1 for small PNGs, 20+ for
     // real screenshots) into one contiguous zlib stream.
     var total: usize = 0;
-    for (idat_segs[0..idat_nseg]) |seg| total += seg.len;
+    for (idat_segs.items) |seg| total += seg.len;
     const idat_buf = try alloc.alloc(u8, total);
     errdefer alloc.free(idat_buf);
     var copy_at: usize = 0;
-    for (idat_segs[0..idat_nseg]) |seg| {
+    for (idat_segs.items) |seg| {
         @memcpy(idat_buf[copy_at..][0..seg.len], bytes[seg.off..][0..seg.len]);
         copy_at += seg.len;
     }
@@ -521,6 +522,87 @@ test "png decode: multi-IDAT chunks (real screenshots split at 16 KB)" {
         k += n;
     }
     try appendChunk(&out, &.{ 'I', 'E', 'N', 'D' }, &.{});
+
+    var img = try decode(a, out.items);
+    defer img.deinit(a);
+    try testing.expectEqual(@as(u32, 40), img.width);
+    try testing.expectEqual(@as(u32, 30), img.height);
+    try expectPx(img, 0, 0, 0, 0, 0, 255);
+    try expectPx(img, 39, 29, @intCast(39 * 6), @intCast(29 * 8), @intCast((39 + 29) * 3), 255);
+}
+
+test "png decode: more than 64 IDAT chunks (unbounded segment list)" {
+    // Regression: the segment list was a fixed [64] array; anything past
+    // 64 chunks was silently dropped, the concatenated stream truncated,
+    // inflate failed ReadFailed → Corrupt → the image fell back to the
+    // ORIGINAL bytes. A 2600x1400 screenshot already emits 91 chunks at
+    // 16 KB. Re-emit the encoded PNG with tiny chunks so the count blows
+    // past 64 without needing a huge file.
+    const a = testing.allocator;
+    var px: [40 * 30 * 4]u8 = undefined;
+    var y: usize = 0;
+    while (y < 30) : (y += 1) {
+        var x: usize = 0;
+        while (x < 40) : (x += 1) {
+            const i = (y * 40 + x) * 4;
+            px[i] = @intCast(x * 6);
+            px[i + 1] = @intCast(y * 8);
+            px[i + 2] = @intCast((x + y) * 3);
+            px[i + 3] = 255;
+        }
+    }
+    const src = Image{ .width = 40, .height = 30, .rgba = &px };
+    const whole = try encode(a, src);
+    defer a.free(whole);
+
+    // Collect the IDAT payload, then re-emit as 16-byte chunks (~90+ for a
+    // 40x30 RGBA image: stride 160 x 30 rows = 4800 raw bytes, zlib'd
+    // well under 2 KB → 16-byte chunks yield >100 IDAT frames).
+    var idat = std.array_list.Managed(u8).init(a);
+    defer idat.deinit();
+    var i: usize = 8;
+    var ihdr: []const u8 = &.{};
+    while (i + 12 <= whole.len) {
+        const len = std.mem.readInt(u32, whole[i..][0..4], .big);
+        const typ = whole[i + 4 ..][0..4];
+        if (std.mem.eql(u8, typ[0..], "IHDR")) {
+            ihdr = try a.dupe(u8, whole[i + 8 ..][0..len]);
+        } else if (std.mem.eql(u8, typ[0..], "IDAT")) {
+            try idat.appendSlice(whole[i + 8 ..][0..len]);
+        }
+        i += 12 + len;
+        if (std.mem.eql(u8, typ[0..], "IEND")) break;
+    }
+    try testing.expect(idat.items.len > 64 * 16); // ensure >64 chunks at 16 B
+    defer a.free(ihdr);
+
+    var out = std.array_list.Managed(u8).init(a);
+    defer out.deinit();
+    try out.appendSlice(&[_]u8{ 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A });
+    const appendChunk = struct {
+        fn f(o: *std.array_list.Managed(u8), alloc: std.mem.Allocator, typ: []const u8, data: []const u8) !void {
+            var hdr: [8]u8 = undefined;
+            std.mem.writeInt(u32, hdr[0..4], @intCast(data.len), .big);
+            @memcpy(hdr[4..8], typ);
+            try o.appendSlice(&hdr);
+            try o.appendSlice(data);
+            var crc_buf = try alloc.alloc(u8, 4 + data.len);
+            defer alloc.free(crc_buf);
+            @memcpy(crc_buf[0..4], typ);
+            @memcpy(crc_buf[4..], data);
+            var crc_bytes: [4]u8 = undefined;
+            std.mem.writeInt(u32, &crc_bytes, std.hash.Crc32.hash(crc_buf), .big);
+            try o.appendSlice(&crc_bytes);
+        }
+    }.f;
+    try appendChunk(&out, a, &.{ 'I', 'H', 'D', 'R' }, ihdr);
+    var k: usize = 0;
+    while (k < idat.items.len) {
+        const n = @min(16, idat.items.len - k);
+        try appendChunk(&out, a, &.{ 'I', 'D', 'A', 'T' }, idat.items[k..][0..n]);
+        k += n;
+    }
+    try appendChunk(&out, a, &.{ 'I', 'E', 'N', 'D' }, &.{});
 
     var img = try decode(a, out.items);
     defer img.deinit(a);

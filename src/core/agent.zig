@@ -10,6 +10,7 @@ const stream_guard = @import("../ai/stream_guard.zig");
 const sse = @import("../ai/sse.zig");
 const events = @import("events.zig");
 const tools = @import("../tools/registry.zig");
+const image_resize = @import("../tools/image_resize.zig");
 /// The TUI's y/n approval channel (src/ui/approval.zig); sessions hold a
 /// pointer so execTool can park a rule's "ask" on a human decision.
 pub const ApprovalChannel = @import("../ui/approval.zig").Channel;
@@ -2706,13 +2707,65 @@ pub const Session = struct {
     }
 
     /// Run a user prompt through the agent loop.
-    /// Run a user prompt with image attachments (CLI @file images).
-    /// images are owned by the caller; blocks copy them into the message.
+    /// Run a user prompt with image attachments (CLI @file images, web
+    /// prompt `images` field). images are owned by the caller; blocks copy
+    /// them into the message. Attachments go through the SAME resize policy
+    /// as the read tool's image path (2000x2000 / 4.5 MB base64, PNG/JPEG
+    /// pick-the-smaller): an oversized web paste used to ride into the
+    /// context at full size — the read tool compresses, the attachment path
+    /// silently did not.
     pub fn runPromptWithImages(self: *Session, prompt: []const u8, images: []const msg.ImageBlock) !void {
         // Stash images for the user-message construction inside runPrompt.
         self.pending_images = images;
         defer self.pending_images = null;
         return self.runPrompt(prompt);
+    }
+
+    /// Normalize one attachment through the read tool's resize policy.
+    /// PNG/JPEG that fit every limit pass through byte-for-byte (mime
+    /// unchanged); PNG/JPEG over a limit come back re-encoded (the smaller
+    /// of PNG and JPEG); formats this module cannot decode (gif/webp/bmp)
+    /// pass through unchanged, exactly like the read tool's fallback. A
+    /// resize failure (corrupt stream) also passes through — a broken
+    /// attachment still rides the message instead of killing the turn.
+    /// Returns the (owned) data + mime to store in the message block.
+    /// Normalize one attachment through the read tool's resize policy.
+    /// `data` is the WIRE base64 (msg.ImageBlock carries base64 on both
+    /// sides); decode → resize → re-encode. PNG/JPEG that fit every limit
+    /// pass through byte-for-byte (mime unchanged); PNG/JPEG over a limit
+    /// come back re-encoded (the smaller of PNG and JPEG); formats the
+    /// resizer cannot decode (gif/webp/bmp) pass through unchanged, and a
+    /// resize failure keeps the original — a broken attachment still rides
+    /// the message instead of killing the turn (same policy as executeRead).
+    fn resizeImageAttachment(self: *Session, data: []const u8, mime: []const u8) struct { data: []u8, mime: []const u8 } {
+        // Wire format is base64: decode before the resizer sees raw bytes.
+        const raw = blk: {
+            const n = std.base64.standard.Decoder.calcSizeForSlice(data) catch break :blk null;
+            const buf = self.alloc.alloc(u8, n) catch break :blk null;
+            std.base64.standard.Decoder.decode(buf, data) catch {
+                self.alloc.free(buf);
+                break :blk null;
+            };
+            break :blk buf;
+        };
+        if (raw == null) {
+            // Not valid base64: nothing to normalize; hand it back as-is.
+            return .{ .data = self.alloc.dupe(u8, data) catch @constCast(data), .mime = mime };
+        }
+        defer self.alloc.free(raw.?);
+        const r = image_resize.process(self.alloc, raw.?, mime, .{ .no_resize = !tools.image_policy.auto_resize }) catch {
+            // Unsupported / corrupt / too-large-after-shrink: keep the original.
+            return .{ .data = self.alloc.dupe(u8, data) catch @constCast(data), .mime = mime };
+        };
+        // Re-encode for the wire (ImageBlock.data is base64 everywhere).
+        const enc = std.base64.standard.Encoder;
+        const b64 = self.alloc.alloc(u8, enc.calcSize(r.data.len)) catch {
+            self.alloc.free(r.data);
+            return .{ .data = self.alloc.dupe(u8, data) catch @constCast(data), .mime = mime };
+        };
+        _ = enc.encode(b64, r.data);
+        self.alloc.free(r.data);
+        return .{ .data = b64, .mime = r.mime };
     }
 
     pub fn runPrompt(self: *Session, prompt: []const u8) !void {
@@ -2847,9 +2900,14 @@ pub const Session = struct {
                     try user_msg.blocks.append(.{ .text = prompt_copy });
                     if (self.pending_images) |imgs| {
                         for (imgs) |img| {
+                            // Resize first (read-tool policy), then dupe the
+                            // result into the block: a caller-owned slice
+                            // could dangle once runPromptWithImages returns.
+                            const rr = self.resizeImageAttachment(img.data, img.mime);
+                            defer self.alloc.free(rr.data);
                             try user_msg.blocks.append(.{ .image = .{
-                                .data = self.alloc.dupe(u8, img.data) catch break,
-                                .mime = self.alloc.dupe(u8, img.mime) catch break,
+                                .data = self.alloc.dupe(u8, rr.data) catch break,
+                                .mime = self.alloc.dupe(u8, rr.mime) catch break,
                             } });
                         }
                         // Attach initial images to the first prompt only; never
