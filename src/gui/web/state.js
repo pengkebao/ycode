@@ -796,6 +796,13 @@ function applyCompactData(state, rtag, isView, data) {
         if (data.note) appendSystem(state, data.note);
         state.syncViewBusy();
       }
+      // /rewind answered inline (cmdPrompt intercept): {note} only — list
+      // or restore result. No other field, so it must not fall into the
+      // empty-object /compact no-op branch below; echo the note as a system
+      // row (the TUI does the same via self.note).
+      if (data && typeof data.note === 'string' && data.planMode == null && data.tokensBefore == null) {
+        appendSystem(state, data.note);
+      }
       // /compact answered inline too (cmdPrompt intercept, same impl and
       // response shape as the `compact` RPC): apply the post-compaction
       // usage block exactly like case 'compact' below.
