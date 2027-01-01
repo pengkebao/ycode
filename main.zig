@@ -1375,6 +1375,22 @@ pub fn main(init: std.process.Init) !void {
     var append_system_prompt: ?[]const u8 = null;
     var system_prompt_override: ?[]const u8 = null;
 
+    // `ycode rpc` (subcommand form of `--mode rpc`): the JSONL command stream
+    // on stdin. Consumed here — BEFORE the main parser — so `rpc` is not
+    // mistaken for a positional prompt (which would silently drop into print
+    // mode with the literal text "rpc" and pre-read stdin as the prompt).
+    // Everything after `rpc` stays in argv for the main parser, so
+    // `ycode rpc -c --cwd X` works exactly like `ycode --mode rpc -c --cwd X`.
+    if (argv.items.len >= 2 and std.mem.eql(u8, argv.items[1], "rpc")) {
+        mode_rpc = true;
+        print_mode = true;
+        var rest = std.array_list.Managed([]const u8).init(alloc);
+        try rest.append(alloc.dupe(u8, argv.items[0]) catch argv.items[0]);
+        for (argv.items[2..]) |a| try rest.append(alloc.dupe(u8, a) catch a);
+        gui_original = argv; // freed by the shared defer below
+        argv = rest;
+    }
+
     var i: usize = 1;
     while (i < argv.items.len) : (i += 1) {
         const arg = argv.items[i];
