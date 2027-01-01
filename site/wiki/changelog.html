@@ -42,6 +42,15 @@
 <p>所有显著变更都会记录在本文件。格式基于 <a href="https://keepachangelog.com/zh-CN/1.1.0/">Keep a Changelog</a>，</p>
 <p>版本号遵循 <a href="https://semver.org/lang/zh-CN/">语义化版本</a>。</p>
 <h2 id="Unreleased">[Unreleased]</h2>
+<h2 id="0.5.19">[0.5.19] - 2027-01-01</h2>
+<h3>优化</h3>
+<ul>
+<li><strong>resume/冷启动后第一次请求不再重新 prefill 历史图片</strong>：一个 resume 的会话历史里可能带着几十张 read 工具截图（rpi-zig 主会话 101 个 image block / 16 MB base64）。resume 时 <code>branchMessages</code> 把它们 replay 进 context，第一次请求会把 ImageBudget 最新的 K 张（默认 8）作为 image_url 重新发出——该会话实测 2.46 MB base64（其中一张 1.16 MB），第一轮 prefill 白白背上几兆历史截图。文本占位符本就告诉模型「这里有张图、约 N KB」，所以第一轮全部降级成占位符几乎零成本，prefill 变纯文本。实现：<code>openai.OpenAiProvider.image_budget_override</code>（?usize，null=按 base URL 默认 8/zai 4），buildBody 优先用它；<code>agent.Session.degrade_images_first_request</code> 在 resume replay 后检测到 image block 时置位，第一次 streamDispatch 前把 override 设 0，<strong>请求成功后才消费</strong>（传输重试仍保持降级）；main.zig 在 resume replay 后扫描 branch 是否含 image block 并置位。实证（GUI RPC resume 4 图会话 + YCODE_DEBUG_BODY）：第一次请求 image_url=0 / placeholder=4，第二次请求恢复 image_url=4 / placeholder=0。</li>
+</ul>
+<h3>修复</h3>
+<ul>
+<li><strong><code>ycode rpc</code> 子命令误入 print 模式</strong>：<code>mode_rpc</code> 只在 <code>--mode rpc</code> 分支置位，<code>ycode rpc</code>（子命令拼写）的 <code>rpc</code> 被主参数循环的 positional fallback 当成 prompt 文本——mode_rpc 仍是 false，main() 顶部的 stdin 预读（<code>!mode_rpc</code> 判断）没跳过，把 JSONL 命令流当成那条 prompt 的正文读走。模型还能「碰巧能用」（从原始 JSON 里读出 message 字段），但 context 存的是原始 JSON 行、输出是纯文本而非 JSONL 事件流。修复：在主参数循环之前消费 <code>rpc</code> 子命令（镜像 gui/doctor/mcp），置位 mode_rpc+print_mode、去掉 argv[1]、其余留给主 parser（<code>ycode rpc -c --cwd X</code> 与 <code>ycode --mode rpc -c --cwd X</code> 完全等价），原 argv 挂到 gui_original 由共享 defer 释放。<code>--mode rpc</code> 本就正确，只有子命令拼写坏了。实证：<code>ycode rpc</code> / <code>ycode rpc -c</code> 现在输出 JSONL 事件流（session/agent_start/turn_start/message_update/response）并正确解析 stdin 命令；test_rpc 218 / test_rpc_gui_sequence 237 / test_gui_server 247 / test:prompt/sse/web 全绿。</li>
+</ul>
 <h2 id="0.5.18">[0.5.18] - 2026-12-31</h2>
 <h3>优化</h3>
 <ul>

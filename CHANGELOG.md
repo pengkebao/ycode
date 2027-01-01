@@ -5,6 +5,16 @@
 
 ## [Unreleased]
 
+## [0.5.19] - 2027-01-01
+
+### 优化
+
+- **resume/冷启动后第一次请求不再重新 prefill 历史图片**：一个 resume 的会话历史里可能带着几十张 read 工具截图（rpi-zig 主会话 101 个 image block / 16 MB base64）。resume 时 `branchMessages` 把它们 replay 进 context，第一次请求会把 ImageBudget 最新的 K 张（默认 8）作为 image_url 重新发出——该会话实测 2.46 MB base64（其中一张 1.16 MB），第一轮 prefill 白白背上几兆历史截图。文本占位符本就告诉模型「这里有张图、约 N KB」，所以第一轮全部降级成占位符几乎零成本，prefill 变纯文本。实现：`openai.OpenAiProvider.image_budget_override`（?usize，null=按 base URL 默认 8/zai 4），buildBody 优先用它；`agent.Session.degrade_images_first_request` 在 resume replay 后检测到 image block 时置位，第一次 streamDispatch 前把 override 设 0，**请求成功后才消费**（传输重试仍保持降级）；main.zig 在 resume replay 后扫描 branch 是否含 image block 并置位。实证（GUI RPC resume 4 图会话 + YCODE_DEBUG_BODY）：第一次请求 image_url=0 / placeholder=4，第二次请求恢复 image_url=4 / placeholder=0。
+
+### 修复
+
+- **`ycode rpc` 子命令误入 print 模式**：`mode_rpc` 只在 `--mode rpc` 分支置位，`ycode rpc`（子命令拼写）的 `rpc` 被主参数循环的 positional fallback 当成 prompt 文本——mode_rpc 仍是 false，main() 顶部的 stdin 预读（`!mode_rpc` 判断）没跳过，把 JSONL 命令流当成那条 prompt 的正文读走。模型还能「碰巧能用」（从原始 JSON 里读出 message 字段），但 context 存的是原始 JSON 行、输出是纯文本而非 JSONL 事件流。修复：在主参数循环之前消费 `rpc` 子命令（镜像 gui/doctor/mcp），置位 mode_rpc+print_mode、去掉 argv[1]、其余留给主 parser（`ycode rpc -c --cwd X` 与 `ycode --mode rpc -c --cwd X` 完全等价），原 argv 挂到 gui_original 由共享 defer 释放。`--mode rpc` 本就正确，只有子命令拼写坏了。实证：`ycode rpc` / `ycode rpc -c` 现在输出 JSONL 事件流（session/agent_start/turn_start/message_update/response）并正确解析 stdin 命令；test_rpc 218 / test_rpc_gui_sequence 237 / test_gui_server 247 / test:prompt/sse/web 全绿。
+
 ## [0.5.18] - 2026-12-31
 
 ### 优化
