@@ -2204,6 +2204,101 @@ test "image: tall image height-capped at pi defaultMaxHeight (meta registered)" 
     try std.testing.expect(!tui.TUI.frameHasImage(&[_][]const u8{one}, 1));
 }
 
+// Scrolling PARTIALLY into an image must still show its visible tail. The
+// model row scrolls above the viewport while its spacer rows still reach
+// into the window; buildTranscript's crop search must re-anchor the cropped
+// placement on the first window row. Regression: with the search bounded to
+// `max_live_rows - 1` rows back from scroll_top, a window whose first row is
+// NOT blank (or a start near the document head) dropped the crop and the
+// image vanished the moment any part of it scrolled away.
+test "image: partial scroll shows the visible tail (crop search)" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const alloc = std.heap.page_allocator;
+    var model: config.Config.Model = .{
+        .provider = try alloc.dupe(u8, "test"),
+        .id = try alloc.dupe(u8, "test-id"),
+        .name = try alloc.dupe(u8, "test-model"),
+        .base_url = try alloc.dupe(u8, "http://localhost:8080/v1"),
+        .api_key = try alloc.dupe(u8, ""),
+        .api = try alloc.dupe(u8, "openai-completions"),
+    };
+    const provider = try aiprovider.buildFromModel(alloc, io, &model);
+    var registry = tools.Registry.init(alloc);
+    try tools.registerAll(&registry);
+    var session = try agent.Session.init(alloc, io, &model, &registry, provider, "test");
+    var t = tui.TUI.init(io, alloc, &session, "test-model", "/tmp/sessions", "/tmp", null, null, .empty, null, null);
+    t.image_caps = .{ .images = .kitty };
+    t.width = 60;
+
+    // A tall image: many rows, so a partial scroll lands inside the block.
+    t.addPendingTool(.{
+        .id = try alloc.dupe(u8, "imgtall"),
+        .name = try alloc.dupe(u8, "read"),
+        .arguments = try alloc.dupe(u8, "{\"path\":\"t.png\"}"),
+    });
+    t.finishTool(.{
+        .id = try alloc.dupe(u8, "imgtall"),
+        .content = try alloc.dupe(u8, "Read image file [image/png]"),
+        .is_error = false,
+        .duration_ms = 10,
+        .image_data = try alloc.dupe(u8, TALL_PNG_B64),
+        .image_mime = try alloc.dupe(u8, "image/png"),
+    });
+    t.render_mutex.lock(t.io) catch {};
+    t.rerenderAtWidth();
+    t.render_mutex.unlock(t.io);
+
+    const e = &t.tool_calls.items[0];
+    const rows = e.image_rows;
+    try std.testing.expect(rows > 4); // tall enough for a partial scroll
+
+    // Build the document the way the transcript does: some text above, the
+    // image block (model row + spacers), some text below.
+    t.doc_lines.clearRetainingCapacity();
+    for (0..5) |i| {
+        const l = try std.fmt.allocPrint(alloc, "line before {d}", .{i});
+        try t.doc_lines.append(alloc, l);
+    }
+    // The image model row (verbatim, untruncated).
+    try t.doc_lines.append(alloc, try alloc.dupe(u8, e.image_line.?));
+    for (0..rows - 1) |_| {
+        try t.doc_lines.append(alloc, try alloc.dupe(u8, ""));
+    }
+    for (0..5) |i| {
+        const l = try std.fmt.allocPrint(alloc, "line after {d}", .{i});
+        try t.doc_lines.append(alloc, l);
+    }
+    // doc layout: [0..5) text, [5] image model, [6..5+rows) spacers, [..] text
+    const img_row: usize = 5;
+
+    // Stop following the end so updateLayout does not clamp scroll_top to the
+    // document bottom, then park the window 3 rows INTO the image block: the
+    // model row is 3 rows above the viewport, its tail still fills the window
+    // top (the partial-scroll case the user reported).
+    t.sv.following_end = false;
+    t.sv.scroll_top = img_row + 3;
+    const transcript_h: usize = 20;
+    var frame: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (frame.items) |l| alloc.free(l);
+        frame.deinit(alloc);
+    }
+    try t.buildTranscriptForTest(&frame, transcript_h);
+
+    // The first window row must carry the CROPPED placement (tail re-anchored
+    // at the viewport top), not blank.
+    try std.testing.expect(frame.items.len > 0);
+    try std.testing.expect(image.isImageLine(frame.items[0]));
+    try std.testing.expect(image.isCropped(frame.items[0]));
+    const crop_rows = image.rowsOf(frame.items[0]) orelse 0;
+    // pi paintBox: visibleRows = min(viewport height, remaining rows) — the
+    // tail is clipped at BOTH edges: 3 hidden at the top, the rest capped at
+    // the 20-row viewport here.
+    try std.testing.expectEqual(@as(u32, @min(20, rows - 3)), crop_rows);
+    // And it carries the same placement id (re-anchor, not a re-send).
+    try std.testing.expectEqual(e.image_id.?, image.imageId(frame.items[0]) orelse 0);
+}
+
 test "frameHasImage: every multi-row placement blocks native scroll" {
     // pi getKittyImageReservedRows > 1 blocks the scroll path regardless of
     // viewport fit: the placement is a floating layer anchored at a screen

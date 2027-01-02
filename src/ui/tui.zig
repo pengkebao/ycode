@@ -9386,13 +9386,16 @@ pub const TUI = struct {
                 // pi paintBox: visibleRows = min(viewport height, remaining
                 // placement rows) — the tail is clipped at both edges.
                 const visible: u32 = @min(@as(u32, @intCast(transcript_h)), r - hidden);
+                // pi paintBox: the cropped tail OVERWRITES the first window
+                // row (the placement is a floating layer re-anchored at the
+                // viewport top) — not only when that row happens to be blank.
+                // A blank spacer row still carries the left margin after
+                // padMargin, so a len==0 test would never fire and the crop
+                // would be dropped (the image vanished as soon as any part of
+                // it scrolled away).
                 if (image.cropKitty(self.alloc, cand, meta, hidden, visible)) |cropped| {
-                    if (frame.items[0].len == 0) {
-                        self.alloc.free(frame.items[0]);
-                        frame.items[0] = cropped;
-                    } else {
-                        self.alloc.free(cropped);
-                    }
+                    self.alloc.free(frame.items[0]);
+                    frame.items[0] = cropped;
                 }
                 break;
             }
@@ -9923,6 +9926,13 @@ pub const TUI = struct {
             }
         }
         return false;
+    }
+
+    /// Test hook: build the transcript window over the current document at
+    /// the current scroll_top (the crop-search path under test). Owned by the
+    /// caller's frame.
+    pub fn buildTranscriptForTest(self: *TUI, frame: *std.ArrayListUnmanaged([]u8), transcript_h: usize) !void {
+        return self.buildTranscript(frame, transcript_h);
     }
 
     /// Collect the distinct Kitty placement ids present in `lines` (pi
