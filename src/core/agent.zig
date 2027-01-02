@@ -1974,6 +1974,17 @@ pub const Session = struct {
     /// Walks backward from newest accumulating chars/4 estimates until
     /// keep_recent_tokens is reached, then snaps to the closest valid cut point
     /// (a user/assistant message, never a bare tool result).
+    ///
+    /// Small-window edge (pi parity): shouldCompact triggers on
+    /// `ctx + reserve > window`, but this function cuts on keep_recent_tokens.
+    /// When the whole context is smaller than keep_recent_tokens (window <
+    /// keep + reserve, i.e. tiny local models or a lowered contextWindow) the
+    /// backward walk never reaches the threshold, `cut` stayed at the first cut
+    /// point (usually 0), and runCompactionReasoned bailed on `cut <= boundary`
+    /// — auto-compaction spun every round without compacting. In that case the
+    /// retention budget shrinks to what the window actually affords
+    /// (`ctx - reserve`, floored at 1) so the walk terminates at a real cut and
+    /// the compaction does its job.
     fn findCutIndex(self: *Session) usize {
         const msgs = self.context.messages.items;
         const L: usize = msgs.len;
@@ -1985,6 +1996,24 @@ pub const Session = struct {
             }
         }
         if (cut_points.items.len == 0) return 0;
+        // Effective retention target: keep_recent_tokens, but never more than
+        // the window affords once compaction has been triggered (see above).
+        // The budget must be measured in the SAME unit the backward walk
+        // accumulates (estimateTokens = chars/4 per message), not
+        // estimateContextTokens (which trusts the last assistant usage.total —
+        // a much larger number that includes the system prompt and tool
+        // schemas). Mixing the two made the target unreachable in the small
+        // -window case, so the walk still ran to the start and returned cut=0.
+        var target: u64 = self.compaction.keep_recent_tokens;
+        if (target > 1) {
+            var walk_total: u64 = 0;
+            for (msgs) |m| walk_total += compact.estimateTokens(&m);
+            const afford = if (walk_total > self.compaction.reserve_tokens)
+                walk_total - self.compaction.reserve_tokens
+            else
+                1;
+            if (afford < target) target = afford;
+        }
         var accumulated: u64 = 0;
         var cut: usize = cut_points.items[0];
         var i: usize = L;
@@ -1993,7 +2022,7 @@ pub const Session = struct {
             const tok = compact.estimateTokens(&msgs[i]);
             if (tok == 0) continue;
             accumulated += tok;
-            if (accumulated >= self.compaction.keep_recent_tokens) {
+            if (accumulated >= target) {
                 var found = false;
                 for (cut_points.items) |cp| {
                     if (cp >= i) {
@@ -4258,4 +4287,78 @@ test "a tool switched OFF in settings is rejected at execute time" {
     // A tool that is still ON is untouched by the gate.
     const still_on = session.execTool(0, "read", "t3", "{}");
     try std.testing.expect(std.mem.indexOf(u8, still_on.content, "switched off") == null);
+}
+
+// ---- findCutIndex small-window edge (compaction spin fix) --------------
+
+fn cutTestMsg(alloc: std.mem.Allocator, role: msg.Role, text: []const u8) !msg.Message {
+    var m = msg.Message.init(alloc);
+    m.role = role;
+    const owned = try alloc.dupe(u8, text);
+    try m.blocks.append(.{ .text = owned });
+    return m;
+}
+
+test "findCutIndex: large context keeps the keep_recent_tokens window" {
+    const alloc = std.heap.page_allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var model = try switchTestModel(alloc);
+    var registry = tools.Registry.init(alloc);
+    var session = try switchTestSession(alloc, io, &model, &registry);
+    defer session.deinit();
+
+    // 10 messages, each ~big enough that the walk crosses keep_recent_tokens
+    // well before the start. keep_recent_tokens = 20000 (default); give each
+    // message ~5000 tokens (20000 chars / 4) so 4-5 messages fill the budget.
+    session.compaction.keep_recent_tokens = 20000;
+    session.compaction.reserve_tokens = 16384;
+    var chunk_buf: [20000]u8 = undefined;
+    @memset(&chunk_buf, 'x');
+    const chunk: []const u8 = &chunk_buf; // ~5000 tokens each
+    var i: usize = 0;
+    while (i < 10) : (i += 1) {
+        const role: msg.Role = if (i % 2 == 0) .user else .assistant;
+        try session.context.messages.append(try cutTestMsg(alloc, role, chunk));
+    }
+
+    const cut = session.findCutIndex();
+    // The walk accumulates from the newest backward; it should stop once the
+    // accumulated tokens reach keep_recent_tokens (20000), i.e. after ~4
+    // messages, landing the cut a few messages from the end — NOT at 0.
+    try std.testing.expect(cut > 0);
+    try std.testing.expect(cut <= 10);
+}
+
+test "findCutIndex: tiny context (window < keep+reserve) still finds a real cut" {
+    const alloc = std.heap.page_allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var model = try switchTestModel(alloc);
+    var registry = tools.Registry.init(alloc);
+    var session = try switchTestSession(alloc, io, &model, &registry);
+    defer session.deinit();
+
+    // The bug scenario: whole context smaller than keep_recent_tokens, so the
+    // backward walk never reaches the threshold. Before the fix, cut stayed at
+    // cut_points[0] (= 0) and runCompactionReasoned bailed on cut <= boundary
+    // (auto-compaction spun). After the fix the retention budget shrinks to
+    // ctx - reserve, so the walk terminates at a real cut > 0.
+    session.compaction.keep_recent_tokens = 20000;
+    session.compaction.reserve_tokens = 500;
+    // 6 small messages, ~200 tokens each → total ~1200 << 20000.
+    var small_buf: [800]u8 = undefined;
+    @memset(&small_buf, 'y');
+    const small: []const u8 = &small_buf; // ~200 tokens each
+    var i: usize = 0;
+    while (i < 6) : (i += 1) {
+        const role: msg.Role = if (i % 2 == 0) .user else .assistant;
+        try session.context.messages.append(try cutTestMsg(alloc, role, small));
+    }
+    const ctx = compact.estimateContextTokens(session.context.messages.items);
+    try std.testing.expect(ctx < 20000); // sanity: this IS the tiny-context case
+
+    const cut = session.findCutIndex();
+    // Fixed: cut lands on a real cut point (>= the second message), not 0.
+    // target = min(20000, ctx - 500) ≈ ctx - 500; the walk accumulates from the
+    // end until it reaches that, snapping to the nearest user/assistant index.
+    try std.testing.expect(cut > 0);
 }
