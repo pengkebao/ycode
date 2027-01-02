@@ -335,8 +335,11 @@ test "selection: drag selects doc text, highlight reverses the range" {
     t.redraw(); // fills the doc cache and transcript_h
     try std.testing.expect(t.transcript_h > 0);
 
-    // Drag from 's' of 'selected' to the 'd' of 'middle'.
-    _ = t.handlePress(6, 0, 1);
+    // Drag from 's' of 'selected' to the 'e' of 'middle'. The mouse reports
+    // SCREEN columns and the frame row carries the output_pad (1) left margin,
+    // so doc columns [6,21) map to screen [7,22): press at screen 7, drag to
+    // screen 21 (inclusive end -> doc_end 21).
+    _ = t.handlePress(7, 0, 1);
     _ = t.handleDrag(21, 0);
     const text = t.selectionText().?;
     defer alloc.free(text);
@@ -360,9 +363,61 @@ test "selection: drag selects doc text, highlight reverses the range" {
     try std.testing.expect(std.mem.indexOf(u8, frame.items[0], "omega") != null);
 
     // A release on the press point is a click: it clears the selection.
-    _ = t.handleDrag(6, 0);
-    _ = t.handleRelease(6, 0);
+    _ = t.handleDrag(7, 0);
+    _ = t.handleRelease(7, 0);
     try std.testing.expect(t.selBounds() == null);
+}
+
+// Regression: a REAL drag delivers SCREEN columns (the frame row carries the
+// output_pad left margin), but selectionText sliced the RAW doc line with
+// those screen columns — so the copied text was shifted right by one column
+// (select "eaa54", paste "aa547"). The test above feeds doc coordinates and
+// so happened to pass; this one feeds screen coordinates the way the mouse
+// does and pins the margin compensation.
+test "selection: screen-column drag copies the clicked text (margin compensated)" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const alloc = std.heap.page_allocator;
+    var model: config.Config.Model = .{
+        .provider = try alloc.dupe(u8, "test"),
+        .id = try alloc.dupe(u8, "test-id"),
+        .name = try alloc.dupe(u8, "test-model"),
+        .base_url = try alloc.dupe(u8, "http://localhost:8080/v1"),
+        .api_key = try alloc.dupe(u8, ""),
+        .api = try alloc.dupe(u8, "openai-completions"),
+    };
+    const provider = try aiprovider.buildFromModel(alloc, io, &model);
+    var registry = tools.Registry.init(alloc);
+    try tools.registerAll(&registry);
+    var session = try agent.Session.init(alloc, io, &model, &registry, provider, "test");
+    var t = tui.TUI.init(io, alloc, &session, "test-model", "/tmp/sessions", "/tmp", null, null, .empty, null, null);
+    defer t.deinit();
+
+    t.width = 40;
+    t.height = 24;
+    t.addMessage("alpha selected middle omega");
+    t.redraw();
+    try std.testing.expect(t.transcript_h > 0);
+
+    // The rendered frame row is " alpha selected middle omega" (one margin
+    // space). 'selected' occupies doc columns [6,14) = SCREEN columns [7,15).
+    // A real mouse drag reports screen columns, so press at 7 ('s') and drag
+    // to 14 ('d' of middle is doc[20], screen[21]; here we select just
+    // 'selected': doc[6..14) -> screen[7..15), end inclusive = 14).
+    _ = t.handlePress(7, 0, 1);
+    _ = t.handleDrag(14, 0);
+    const text = t.selectionText().?;
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("selected", text);
+
+    // Double-click word selection uses the same screen column: clicking the
+    // 'middle' word (doc[15..21) = screen[16..22), pick screen 18 inside it)
+    // must select exactly "middle", not a neighbour shifted by the margin.
+    t.sel_anchor = null;
+    t.sel_focus = null;
+    _ = t.handlePress(18, 0, 2);
+    const word = t.selectionText().?;
+    defer alloc.free(word);
+    try std.testing.expectEqualStrings("middle", word);
 }
 
 test "streaming: the document size does not depend on the viewport" {

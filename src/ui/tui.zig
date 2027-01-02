@@ -8852,6 +8852,15 @@ pub const TUI = struct {
     pub fn selectionText(self: *TUI) ?[]u8 {
         const b = self.selBounds() orelse return null;
         const last_col = self.width -| 1;
+        // sel_anchor/sel_focus carry SCREEN columns (the mouse reports them,
+        // and the frame row carries the output_pad left margin). The doc
+        // lines are the RAW block rows WITHOUT that margin (padMargin is
+        // applied later, in buildTranscript), so slicing them with screen
+        // columns shifted every copy one column to the right (select
+        // "eaa54", paste "aa547"). Compensate by the margin here; the
+        // highlight path (applySelectionToFrame) slices the PADDED frame and
+        // needs no compensation.
+        const pad: usize = if (self.cfg) |c| c.output_pad else 1;
         var out: std.ArrayListUnmanaged(u8) = .empty;
         errdefer out.deinit(self.alloc);
         var row = b.start.row;
@@ -8867,8 +8876,12 @@ pub const TUI = struct {
             } orelse break;
             const start_col = if (row == b.start.row) @min(b.start.col, last_col) else 0;
             const end_col = if (row == b.end.row) @min(b.end.col + 1, last_col) else last_col;
-            if (end_col > start_col) {
-                const seg = overlay.sliceByColumn(self.alloc, line, start_col, end_col - start_col) catch break;
+            // Screen -> doc column, clamped at 0 (a selection starting in the
+            // margin column maps to the line's first cell).
+            const doc_start = start_col -| pad;
+            const doc_end = end_col -| pad;
+            if (doc_end > doc_start) {
+                const seg = overlay.sliceByColumn(self.alloc, line, doc_start, doc_end - doc_start) catch break;
                 defer self.alloc.free(seg);
                 const plain0 = overlay.stripSequences(self.alloc, seg) catch break;
                 defer self.alloc.free(plain0);
@@ -8898,12 +8911,19 @@ pub const TUI = struct {
         };
         const plain = overlay.stripSequences(self.alloc, line) catch return;
         defer self.alloc.free(plain);
+        // p.col is a SCREEN column (the frame row carries the output_pad left
+        // margin); the plain text is the RAW doc line without it, so the walk
+        // target is the margin-compensated column. Without this the clicked
+        // cell landed one character to the right and the wrong word (or a
+        // one-cell-off run) was selected.
+        const pad: usize = if (self.cfg) |c| c.output_pad else 1;
+        const target_col = p.col -| pad;
         // Visual column → plain-text index (cells; CJK counts 2).
         var idx: usize = 0;
         var w: usize = 0;
-        while (idx < plain.len and w < p.col) {
+        while (idx < plain.len and w < target_col) {
             const cw = wmod.visualWidth(plain[idx..wmod.nextCharEnd(plain, idx)]);
-            if (w + cw > p.col) break;
+            if (w + cw > target_col) break;
             w += cw;
             idx = wmod.nextCharEnd(plain, idx);
         }
@@ -8935,8 +8955,11 @@ pub const TUI = struct {
         if (e0 <= s0) return;
         // The selection spans cells [s0_cell, e0_cell); end col is inclusive
         // in SelPoint terms (applySelection uses end.col + 1), so -1.
-        const start_cell = wmod.visualWidth(plain[0..s0]);
-        const end_cell = wmod.visualWidth(plain[0..e0]);
+        // start_cell/end_cell are DOC columns; sel_anchor/sel_focus carry
+        // SCREEN columns everywhere else (drag path + selectionText's
+        // compensation), so add the margin back here.
+        const start_cell = wmod.visualWidth(plain[0..s0]) + pad;
+        const end_cell = wmod.visualWidth(plain[0..e0]) + pad;
         self.sel_anchor = .{ .row = p.row, .col = start_cell };
         self.sel_focus = .{ .row = p.row, .col = end_cell -| 1 };
     }
@@ -9135,6 +9158,11 @@ pub const TUI = struct {
         // cache rows churn every frame and need not stay valid.
         if (doc_row >= self.doc_lines.items.len) return null;
         const line = self.doc_lines.items[doc_row];
+        // col is a SCREEN column; the doc line carries no left margin (the
+        // frame's output_pad is added later in buildTranscript), so the walk
+        // target is margin-compensated — same convention as selectionText.
+        const pad: usize = if (self.cfg) |c| c.output_pad else 1;
+        const target_col = col -| pad;
         var active: ?[]const u8 = null;
         var cur_col: usize = 0;
         var i: usize = 0;
@@ -9154,7 +9182,7 @@ pub const TUI = struct {
             const end = wmod.nextCharEnd(line, i);
             const w = wmod.visualWidth(line[i..end]);
             // The clicked cell falls inside this grapheme?
-            if (col >= cur_col and col < cur_col + @max(w, 1)) return active;
+            if (target_col >= cur_col and target_col < cur_col + @max(w, 1)) return active;
             cur_col += @max(w, 1);
             i = end;
         }
