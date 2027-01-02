@@ -4,6 +4,8 @@ const config = @import("src/core/config.zig");
 const agent = @import("src/core/agent.zig");
 const ai = @import("src/ai/openai.zig");
 const aiprovider = @import("src/ai/provider.zig");
+const connect_guard = @import("src/ai/connect_guard.zig");
+const sse = @import("src/ai/sse.zig");
 const tools = @import("src/tools/registry.zig");
 const tool_search = @import("src/tools/tool_search.zig");
 const component = @import("src/ui/component.zig");
@@ -1076,6 +1078,22 @@ test "parseCmd: trailing newline commands still dispatch" {
     try std.testing.expect(t.menu_mode != .settings);
     t.menu_mode = .hidden;
     // And a genuinely unknown slash word still falls through (no selector).
+    // The fall-through SUBMITS the text as a message, so runPrompt fires a
+    // real request to the test model's base_url (localhost:8080). Nothing
+    // listens there in CI/dev: without a cap the connect phase burns its
+    // 30 s budget per attempt and the retry/backoff cycle multiplies it
+    // into minutes (observed: ~390 s for this one test). Cap the connect
+    // budget to 1 ms and the provider retries to 1 so the fall-through turn
+    // fails fast (connect_budget_killed short-circuits the retry loop);
+    // restore the globals afterwards so later tests keep the real values.
+    const saved_budget = connect_guard.connect_budget_ms;
+    const saved_retries = sse.provider_max_retries;
+    connect_guard.connect_budget_ms = 1;
+    sse.provider_max_retries = 1;
+    defer {
+        connect_guard.connect_budget_ms = saved_budget;
+        sse.provider_max_retries = saved_retries;
+    }
     const unknown = t.handleCommand("/definitely-not-a-cmd\n");
     _ = unknown;
     try std.testing.expect(t.menu_mode == .hidden);

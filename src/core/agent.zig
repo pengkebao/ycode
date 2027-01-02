@@ -4244,6 +4244,21 @@ fn switchTestSession(alloc: std.mem.Allocator, io: std.Io, model: *config.Config
     return Session.init(alloc, io, model, registry, provider, "test system prompt");
 }
 
+/// Per-session abort flag for a test Session returned BY VALUE from
+/// switchTestSession. installAbortFlag points abort_flag at the session's
+/// OWN storage, so it must run on the CALLER's variable (the returned copy),
+/// not inside the helper — the helper's local would dangle once it returns.
+/// WITHOUT a per-session flag the session falls back to the GLOBAL g_abort:
+/// any earlier test in the same binary that pressed stop/ESC (tui.zig calls
+/// agent.requestAbort()) leaves the global flag set, and every later
+/// execTool short-circuits on the abort gate ("aborted by user") before
+/// reaching the switched-off gate — observed polluting the switched-off test
+/// when run inside test_ui.zig. Installing isolates it both ways.
+fn isolateTestAbort(session: *Session) void {
+    session.installAbortFlag();
+    session.clearAbort();
+}
+
 fn switchTestModel(alloc: std.mem.Allocator) !config.Config.Model {
     return .{
         .provider = try alloc.dupe(u8, "test"),
@@ -4262,6 +4277,7 @@ test "a tool switched OFF in settings is rejected at execute time" {
     var registry = tools.Registry.init(alloc);
     try tools.registerAll(&registry);
     var session = try switchTestSession(alloc, io, &model, &registry);
+    isolateTestAbort(&session);
 
     // Sanity: with everything active, bash runs (this call fails on purpose
     // — an unparseable argument — but it must NOT be the "switched off" error).
@@ -4305,6 +4321,7 @@ test "findCutIndex: large context keeps the keep_recent_tokens window" {
     var model = try switchTestModel(alloc);
     var registry = tools.Registry.init(alloc);
     var session = try switchTestSession(alloc, io, &model, &registry);
+    isolateTestAbort(&session);
     defer session.deinit();
 
     // 10 messages, each ~big enough that the walk crosses keep_recent_tokens
@@ -4335,6 +4352,7 @@ test "findCutIndex: tiny context (window < keep+reserve) still finds a real cut"
     var model = try switchTestModel(alloc);
     var registry = tools.Registry.init(alloc);
     var session = try switchTestSession(alloc, io, &model, &registry);
+    isolateTestAbort(&session);
     defer session.deinit();
 
     // The bug scenario: whole context smaller than keep_recent_tokens, so the
