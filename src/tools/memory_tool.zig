@@ -62,8 +62,14 @@ pub fn install(agent_dir: []const u8, alloc: std.mem.Allocator, io: std.Io, sess
     } else |_| {}
 }
 
-/// Rebuild the system prompt's <memory> block now (long_term write/forget).
-fn refreshSystemPrompt() void {
+/// Rebuild the system prompt's <memory> block now. Public so the agent loop
+/// can call it at the turn boundary (agent_end) after a long_term write set
+/// the dirty flag — pi-memory's "Option P" KV-cache-stable injection: the
+/// system prompt stays byte-stable across the turns of one prompt, so the
+/// prefix cache survives; the rebuild lands at the next turn, where the
+/// cache is going to be rebuilt anyway. Recent writes stay visible to the
+/// model through its own tool-call history in the meantime.
+pub fn refresh() void {
     const session = g_session orelse return;
     const rebuild = g_rebuild orelse return;
     const alloc = g_alloc orelse return;
@@ -93,8 +99,10 @@ fn refreshSystemPrompt() void {
     }
 }
 
-/// Long-term writes dirty the system-prompt snapshot (the caller rebuilds
-/// it before the next turn — KV-cache-stable like pi-memory's snapshots).
+/// True (and clears) when a long_term write/forget happened since the last
+/// call. The agent loop checks this at the turn boundary (agent_end) and
+/// calls refresh() to rebuild the <memory> block — KV-cache-stable like
+/// pi-memory's snapshots: byte-stable system prompt across a prompt's turns.
 pub fn consumeDirty() bool {
     return g_dirty.swap(false, .acq_rel);
 }
@@ -216,11 +224,13 @@ fn execute(t: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionCon
             }
             return fmtErr(ctx.alloc, "write failed", e);
         };
-        // Long-term write → refresh the system prompt's <memory> block now
-        // (KV-cache boundary is this one rebuild; pi snapshot dirty parity).
+        // Long-term write → mark the system-prompt snapshot dirty; the agent
+        // loop rebuilds it at the turn boundary (agent_end), not now — the
+        // turn's remaining rounds keep the byte-stable system prompt and the
+        // prefix cache. The written text is already in the model's own
+        // tool-call history, so nothing is lost mid-turn (pi Option P).
         if (target == .long_term) {
             g_dirty.store(true, .release);
-            refreshSystemPrompt();
         }
         const note = switch (target) {
             .long_term => if (use_project)
@@ -271,7 +281,6 @@ fn execute(t: *const tools.Tool, args_json: []const u8, ctx: *tools.ExecutionCon
         };
         if (target == .long_term) {
             g_dirty.store(true, .release);
-            refreshSystemPrompt();
         }
         return .{ .content = removed, .is_error = false };
     }

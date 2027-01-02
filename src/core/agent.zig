@@ -16,6 +16,7 @@ const image_resize = @import("../tools/image_resize.zig");
 /// pointer so execTool can park a rule's "ask" on a human decision.
 pub const ApprovalChannel = @import("../ui/approval.zig").Channel;
 const todo_tool = @import("../tools/todo.zig");
+const memory_tool = @import("../tools/memory_tool.zig");
 const config = @import("config.zig");
 const goal_mod = @import("goal.zig");
 const checkpoints = @import("checkpoints.zig");
@@ -2842,6 +2843,12 @@ pub const Session = struct {
             // Checkpoint (native /rewind): commit the turn's edit set to the
             // shadow repo and persist the entry (pi git-checkpoint).
             self.commitCheckpoint();
+            // Memory snapshot boundary (pi-memory "Option P"): a long_term
+            // write/forget during this prompt only set the dirty flag; rebuild
+            // the <memory> block here, at the turn boundary, so the system
+            // prompt stayed byte-stable across this prompt's turns and the
+            // prefix cache survived. The next prompt sees the fresh block.
+            if (memory_tool.consumeDirty()) memory_tool.refresh();
         }
 
         // pi agent-loop.js runLoop:
