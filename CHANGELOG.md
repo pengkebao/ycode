@@ -5,6 +5,22 @@
 
 ## [Unreleased]
 
+## [0.5.20] - 2027-01-02
+
+### 修复
+
+- **TUI 选中复制整体右移一位（屏幕列 vs doc 列坐标系混用）**：真实鼠标拖拽报的是**屏幕列**（SGR `col-1` 转 0-based），transcript frame 行带 `output_pad`（默认 1）左边距；但 `selectionText` 拿这些屏幕列去 slice **原始 doc line**（`refreshDocCache` 存的是 scrollback block 行，**无边距**——padMargin 是 buildTranscript 阶段才加的），于是每次复制都右移一格：选 `eaa5474` 粘出 `aa5474`。高亮路径 `applySelectionToFrame` slice 的是**带边距的 frame**、用屏幕列恰好对——所以选中**看着对、复制错**。修复统一到屏幕列：`selectionText` slice doc line 时 `col -| pad`（clamp ≥0）；`selectDocWord`（双击选词）walk 用补偿列、anchor/focus 存回屏幕列；`osc8LinkAt`（点超链接）同样补偿。实证：新单测喂屏幕列（旧测试喂 doc 列碰巧过、掩盖了 bug），修复前 FAIL（`elected` vs `selected`）；PTY 驱动真实 TUI（ghostty + SGR 鼠标事件）拖拽选 `eaa5474`，OSC 52 剪贴板解码 = `eaa5474`，回退补偿复现 `aa5474`。
+- **TUI 图片部分滚出视口后整个消失**：`buildTranscript` 的 crop 搜索找到 placement 并 `cropKitty()` 后，只在 `frame.items[0].len == 0` 时才装上；而空 spacer 行经 `padMargin` 变成 `" "`（len=1）→ 条件永不成立 → cropped 图片永远被丢弃，图片一滚出可见区就消失。修复：去掉 `len==0` 条件，无条件覆盖 `frame.items[0]`（与 pi `paintBox` 语义对齐——placement 作为 floating layer 重锚定到视口顶部）。实证：PTY 驱动真实 TUI（ghostty + 2600×1400 图）捕捉到 `cropped re-anchor`（y=0、h 收敛到视口）；回退该行单测 FAIL。
+- **压缩在小 context window 上空转（findCutIndex 口径不一致）**：`findCutIndex` 的 target 用 `estimateContextTokens`（含 usage.total），而 walk 用 `estimateTokens`（chars/4）——小窗口（如 32k）下 target 偏大、cut 落在 0，compaction 每次都「压缩」出等价上下文、白白烧一轮 LLM 调用。修复：target 改用 walk 同口径 `min(keep_recent_tokens, walk_total - reserve_tokens)`。实证：E2E `cut=0`（空转）→ `cut=1`。
+
+### 优化
+
+- **全局记忆写入延迟到轮次边界重建（KV-cache 稳定）**：long_term memory 的 write/forget 之前**立即** rebuild 快照并重写 system prompt——一轮里写多条记忆就重建多次，且 prompt 变化打断 prompt cache。改为 Option P（对齐 pi-memory `snapshotDirty`）：write/forget 只置 `g_dirty`，agent 循环 `agent_end` 的 `commitCheckpoint()` 之后才 `consumeDirty()` + `refresh()` 一次。daily/scratchpad 写入不进 dirty（不进 system prompt）。实证：6 轮会话 cache 命中 100%。
+
+### 内部
+
+- **test_ui 从 7 分钟降到 47 秒 + 修既有失败测试**：`parseCmd` 测试验证「未知斜杠命令 fall-through 成消息」时真的发了 HTTP 到 `localhost:8080`（没人监听 → connect 烧满 30s budget × 重试 × backoff ≈ 390s）；测试内短路网络（`connect_budget_ms=1` + `provider_max_retries=1`）。另：`tool switched OFF` 测试的 session 没装 per-session abort flag，`isAborted()` 回退全局 `g_abort`，被同二进制里前面按过 stop/ESC 的测试污染——`isolateTestAbort` 装独立 flag。539/539 全绿。
+
 ## [0.5.19] - 2027-01-01
 
 ### 优化
